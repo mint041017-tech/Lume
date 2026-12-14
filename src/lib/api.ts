@@ -75,6 +75,16 @@ export interface JoinResult {
   group: Group;
 }
 
+export interface RtcToken {
+  appId: string;
+  channelName: string;
+  userAccount: string;
+  token: string;
+  issuedAt: number;
+  expiresAt: number;
+  ttlSeconds: number;
+}
+
 export interface LeastActiveGroup {
   id: string;
   name: string;
@@ -114,6 +124,8 @@ export const api = {
     invoke<void>("member_remove", { groupId, userId }),
   setMemberRole: (groupId: string, userId: string, role: "admin" | "member") =>
     invoke<void>("member_set_role", { groupId, userId, role }),
+  channelRtcToken: (channelId: string) =>
+    invoke<RtcToken>("channel_rtc_token", { channelId }),
 };
 
 export function normalizeError(error: unknown): ApiErrorShape {

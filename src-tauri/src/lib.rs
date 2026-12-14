@@ -53,6 +53,7 @@ pub fn run() {
             commands::groups_transfer,
             commands::member_remove,
             commands::member_set_role,
+            commands::channel_rtc_token,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Lume");

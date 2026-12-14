@@ -262,6 +262,23 @@ pub struct JoinResult {
     pub group: Group,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RtcToken {
+    pub app_id: String,
+    pub channel_name: String,
+    pub user_account: String,
+    pub token: String,
+    pub issued_at: i64,
+    pub expires_at: i64,
+    pub ttl_seconds: i64,
+}
+
+#[derive(Debug, Deserialize)]
+struct RtcTokenResponse {
+    rtc: RtcToken,
+}
+
 #[derive(Debug, Deserialize)]
 struct GroupsResponse {
     groups: Vec<Group>,
@@ -528,6 +545,22 @@ impl ApiClient {
             )
             .await?;
         Ok(())
+    }
+
+    pub async fn create_rtc_token(
+        &self,
+        token: &str,
+        channel_id: &str,
+    ) -> Result<RtcToken, ApiError> {
+        let response: RtcTokenResponse = self
+            .request(
+                Method::POST,
+                &format!("/api/channels/{}/token", url_encode(channel_id)),
+                Some(token),
+                None,
+            )
+            .await?;
+        Ok(response.rtc)
     }
 }
 

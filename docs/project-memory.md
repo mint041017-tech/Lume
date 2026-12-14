@@ -9,7 +9,7 @@
 - 功能参考：KOOK 的语音与屏幕分享，但产品范围已明显扩展为“群组 + 完整文字聊天 + 语音 + 屏幕分享”。
 - 技术栈：**Rust、C++、Tauri 2、Vue 3**。
 - 持续记忆：后续会话/Agent 开始工作前阅读本文件与根目录 `AGENTS.md`，有重大决策时更新并追加变更记录。
-- 当前阶段：**实现阶段**。2026-12-15 已创建工程并完成第 5 节第 1 步（工程骨架）与第 2 步（账号与群组闭环）；下一步为第 3 步（Agora 语音闭环，需要真实的 Agora App ID / App Certificate 与测试凭据）。
+- 当前阶段：**实现阶段**。2026-12-15 已创建工程并完成第 5 节第 1 步（工程骨架）与第 2 步（账号与群组闭环）；第 3 步（Agora 语音闭环）正在进行：服务端 Token 签发与客户端命令已完成并验证，Agora SDK 实机双向通话待真实的 Agora App ID / App Certificate 与测试凭据。
 - 工程结构（2026-12-15 落地）：
   - 根目录：Vue 3 + TypeScript + Vite 前端（`src/`、`src/assets/`、`public/`、`index.html`）。
   - `src-tauri/`：Rust 客户端核心、Tauri 2 配置；`src-tauri/native/`：C++ 补充模块（`build.rs` 用 MSVC `cl` 编译为静态库并链接，`/utf-8` 保证源文件中文注释在 CP936 下可编译）。
@@ -182,7 +182,7 @@
 
 1. 工程骨架：Tauri 2 + Vue + Rust + 原生模块；Windows 可运行、Android 可安装启动。（2026-12-15 已完成，见第 1 节验收结论）
 2. 账号与群组闭环：注册登录、建群、建频道、一次性链接、加入群组、权限校验。（2026-12-15 已完成，见第 1 节验收结论）
-3. Agora 语音闭环：Windows 与 Android 同频道双向通话，延迟与音质达标，掉线重连按规则生效。
+3. Agora 语音闭环：Windows 与 Android 同频道双向通话，延迟与音质达标，掉线重连按规则生效。（进行中：Token 签发已实现并与官方 AccessToken2 逐字节比对通过，`POST /api/channels/:id/token` 及 `channel_rtc_token` 命令已打通；尚缺真实凭据与 Agora SDK 实机接入）
 4. Token 与多设备规则：1 小时续签、换设备替换、权限撤销后的失效。
 5. 屏幕分享闭环：整屏/单窗口分享、Android 观看、多路切换、暂停与停止。
 6. 声音采集边界：系统声音、指定应用声音、音乐模式禁止分享声音 → 决定 Agora 与 C++ 分工（结论对应 A 用 Agora / C 用 C++ 补声音 / B 由 C++ 采集画面）。
@@ -214,3 +214,4 @@
 - 确定逐项技术验证顺序；用户决定**先整理设计文档**，再交由其他 Agent 进入实现。
 - 创建工程并完成第 1 步工程骨架：Tauri 2 + Vue 3 + Rust + C++ 原生模块；接入品牌 Logo/图标资源；修复 MSVC 中文注释 C4819（`/utf-8`）；完成 Windows 与 Android（x86_64 模拟器）实机验证及安全区适配。
 - 完成第 2 步账号与群组闭环：落地 Cloudflare Worker + D1 后端与 Rust API 客户端/命令、Vue 账号与群组界面；通过 13 步后端集成测试、前端类型检查与构建，以及 Windows 桌面端端到端实操验证。
+- 第 3 步准备：在 Worker 本地实现 Agora AccessToken2（Token007）签发（`server/src/agora_token.ts`，与官方 `agora-token` 输出逐字节一致并通过签名校验）；新增 `POST /api/channels/:id/token`、Rust `channel_rtc_token` 命令与前端类型封装；未配置凭据时返回 503 `agora_not_configured`。真实 Agora 凭据与 Agora SDK 语音接入尚未进行，禁止用占位凭据冒充完成验证。

@@ -9,7 +9,10 @@ use std::sync::Mutex;
 use serde::{Deserialize, Serialize};
 use tauri::State;
 
-use crate::api::{ApiClient, ApiError, AuthResponse, Channel, Group, GroupDetail, Invite, JoinResult, SearchGroup, User};
+use crate::api::{
+    ApiClient, ApiError, AuthResponse, Channel, Group, GroupDetail, Invite, JoinResult, RtcToken,
+    SearchGroup, User,
+};
 use crate::native;
 
 #[derive(Debug, Clone, Serialize)]
@@ -326,5 +329,15 @@ pub async fn member_set_role(
         .with_token(|api, token| async move {
             api.set_member_role(&token, &group_id, &user_id, &role).await
         })
+        .await
+}
+
+#[tauri::command]
+pub async fn channel_rtc_token(
+    state: State<'_, AppState>,
+    channel_id: String,
+) -> Result<RtcToken, ApiError> {
+    state
+        .with_token(|api, token| async move { api.create_rtc_token(&token, &channel_id).await })
         .await
 }

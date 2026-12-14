@@ -4,10 +4,15 @@
 // 媒体（Agora Token）与聊天消息在后续步骤接入；本文件只包含业务状态与权限。
 // 所有时间均为 Unix 毫秒；对外字段使用 camelCase。
 
+import { buildRtcToken, validateAgoraCredentials } from "./agora_token";
+
 export interface Env {
   DB: D1Database;
   MAX_GROUPS_PER_USER?: string;
   AUTH_TOKEN_TTL_DAYS?: string;
+  AGORA_APP_ID?: string;
+  AGORA_APP_CERTIFICATE?: string;
+  AGORA_TOKEN_TTL_SECONDS?: string;
 }
 
 type Role = "owner" | "admin" | "member";
@@ -70,6 +75,10 @@ function groupsLimit(env: Env): number {
 
 function tokenTtlMs(env: Env): number {
   return envInt(env.AUTH_TOKEN_TTL_DAYS, 30) * 24 * 60 * 60 * 1000;
+}
+
+function agoraTokenTtlSeconds(env: Env): number {
+  return Math.min(envInt(env.AGORA_TOKEN_TTL_SECONDS, 3600), 24 * 60 * 60);
 }
 
 // ---------------------------------------------------------------------------
@@ -758,6 +767,55 @@ async function handleCreateChannel(
   return json({ channel: { id: channelId, name, createdAt: now } }, 201);
 }
 
+async function handleCreateRtcToken(
+  request: Request,
+  env: Env,
+  channelId: string,
+): Promise<Response> {
+  const auth = await authenticate(request, env);
+  const channel = await env.DB.prepare(
+    "SELECT id, group_id, name FROM channels WHERE id = ?",
+  )
+    .bind(channelId)
+    .first<{ id: string; group_id: string; name: string }>();
+  if (!channel) {
+    throw new HttpError(404, "channel_not_found", "频道不存在或你没有访问权限");
+  }
+  await requireMember(env, channel.group_id, auth.user.id);
+
+  const appId = (env.AGORA_APP_ID ?? "").trim();
+  const appCertificate = (env.AGORA_APP_CERTIFICATE ?? "").trim();
+  if (!appId || !appCertificate) {
+    throw new HttpError(503, "agora_not_configured", "语音服务尚未配置，请联系管理员");
+  }
+  try {
+    validateAgoraCredentials(appId, appCertificate);
+  } catch (error) {
+    console.error("Invalid Agora configuration:", error);
+    throw new HttpError(503, "agora_not_configured", "语音服务尚未配置，请联系管理员");
+  }
+
+  const ttlSeconds = agoraTokenTtlSeconds(env);
+  const result = await buildRtcToken({
+    appId,
+    appCertificate,
+    channelName: channel.id,
+    userAccount: auth.user.id,
+    ttlSeconds,
+  });
+  return json({
+    rtc: {
+      appId,
+      channelName: channel.id,
+      userAccount: auth.user.id,
+      token: result.token,
+      issuedAt: result.issuedAt,
+      expiresAt: result.expiresAt,
+      ttlSeconds,
+    },
+  });
+}
+
 async function handleCreateInvite(
   request: Request,
   env: Env,
@@ -1062,6 +1120,15 @@ async function route(request: Request, env: Env): Promise<Response> {
 
   if (segments[1] === "invites" && method === "POST" && segments.length === 4 && segments[3] === "redeem") {
     return handleRedeemInvite(request, env, segments[2]);
+  }
+
+  if (
+    segments[1] === "channels" &&
+    method === "POST" &&
+    segments.length === 4 &&
+    segments[3] === "token"
+  ) {
+    return handleCreateRtcToken(request, env, segments[2]);
   }
 
   if (segments[1] === "groups") {

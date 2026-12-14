@@ -1650,6 +1650,151 @@ async function main() {
     assert.equal(r.status, 404);
   });
 
+  await step("群组解散预告、撤销、完整归档导出与成员退出", async () => {
+    let r = await api("POST", "/api/groups", {
+      token: state.aliceToken,
+      body: { name: `解散测试_${runId}`.slice(0, 20), visibility: "private" },
+    });
+    assert.equal(r.status, 201, JSON.stringify(r.data));
+    const groupId = r.data.group.id;
+    assert.equal(r.data.group.dissolveAt, null);
+    r = await api("POST", `/api/groups/${groupId}/invites`, { token: state.aliceToken });
+    const code = r.data.invite.code;
+    r = await api("POST", `/api/groups/${groupId}/invites`, { token: state.aliceToken });
+    const pendingInviteCode = r.data.invite.code;
+    r = await api("POST", `/api/invites/${code}/redeem`, { token: state.carolToken });
+    assert.equal(r.status, 200, JSON.stringify(r.data));
+    r = await api("GET", `/api/groups/${groupId}`, { token: state.aliceToken });
+    const channelId = r.data.channels[0].id;
+    const carolId = r.data.members.find((m) => m.username === carolName).id;
+
+    const form = new FormData();
+    form.append("content", "归档消息");
+    form.append("files", new Blob(["归档附件内容"], { type: "text/plain" }), "归档.txt");
+    r = await api("POST", `/api/channels/${channelId}/messages`, {
+      token: state.aliceToken,
+      form,
+    });
+    assert.equal(r.status, 201, JSON.stringify(r.data));
+    const attachmentId = r.data.message.attachments[0].id;
+
+    r = await api("POST", `/api/groups/${groupId}/members/${carolId}/role`, {
+      token: state.aliceToken,
+      body: { role: "admin" },
+    });
+    assert.equal(r.status, 200);
+
+    r = await api("POST", `/api/channels/${channelId}/token`, { token: state.carolToken });
+    assert.equal(r.status, 200, JSON.stringify(r.data));
+    const leaseId = r.data.rtc.leaseId;
+    r = await api("POST", `/api/channels/${channelId}/voice/leave`, {
+      token: state.carolToken,
+      body: { leaseId },
+    });
+    assert.equal(r.status, 200);
+
+    r = await api("POST", `/api/groups/${groupId}/dissolve`, {
+      token: state.carolToken,
+      body: { durationSeconds: 3600 },
+    });
+    assert.equal(r.status, 403);
+    r = await api("POST", `/api/groups/${groupId}/dissolve`, {
+      token: state.aliceToken,
+      body: { durationSeconds: 123 },
+    });
+    assert.equal(r.status, 400);
+    r = await api("POST", `/api/groups/${groupId}/dissolve`, {
+      token: state.aliceToken,
+      body: { durationSeconds: 3600 },
+    });
+    assert.equal(r.status, 200, JSON.stringify(r.data));
+    assert.ok(r.data.dissolveAt > Date.now() + 3500 * 1000);
+    r = await api("POST", `/api/groups/${groupId}/dissolve`, {
+      token: state.aliceToken,
+      body: { durationSeconds: 86400 },
+    });
+    assert.equal(r.status, 409);
+    assert.equal(r.data.error.code, "dissolve_already_scheduled");
+    r = await api("POST", `/api/groups/${groupId}/invites`, { token: state.aliceToken });
+    assert.equal(r.status, 409);
+    assert.equal(r.data.error.code, "group_dissolving");
+    r = await api("POST", `/api/invites/${pendingInviteCode}/redeem`, { token: state.bobToken });
+    assert.equal(r.status, 409);
+    assert.equal(r.data.error.code, "group_dissolving");
+    r = await api("POST", "/api/groups", {
+      token: state.aliceToken,
+      body: { name: `公开解散_${runId}`.slice(0, 20), visibility: "public" },
+    });
+    assert.equal(r.status, 201, JSON.stringify(r.data));
+    const publicDissolveGroupId = r.data.group.id;
+    r = await api("POST", `/api/groups/${publicDissolveGroupId}/dissolve`, {
+      token: state.aliceToken,
+      body: { durationSeconds: 3600 },
+    });
+    assert.equal(r.status, 200, JSON.stringify(r.data));
+    r = await api("POST", `/api/groups/${publicDissolveGroupId}/join`, { token: state.bobToken });
+    assert.equal(r.status, 409);
+    assert.equal(r.data.error.code, "group_dissolving");
+
+    r = await api("GET", `/api/groups/${groupId}`, { token: state.carolToken });
+    assert.equal(r.status, 200);
+    assert.ok(r.data.group.dissolveAt > Date.now());
+    assert.equal(r.data.group.canRevokeDissolve, true);
+
+    r = await api("POST", `/api/groups/${groupId}/dissolve/cancel`, { token: state.carolToken });
+    assert.equal(r.status, 403);
+    r = await api("POST", `/api/groups/${groupId}/dissolve/cancel`, { token: state.aliceToken });
+    assert.equal(r.status, 200);
+    r = await api("POST", `/api/groups/${groupId}/dissolve/cancel`, { token: state.aliceToken });
+    assert.equal(r.status, 409);
+    assert.equal(r.data.error.code, "no_dissolve_scheduled");
+
+    r = await api("POST", `/api/groups/${groupId}/dissolve`, {
+      token: state.aliceToken,
+      body: { durationSeconds: 86400 },
+    });
+    assert.equal(r.status, 200);
+    r = await api("POST", `/api/groups/${groupId}/dissolve/cancel`, { token: state.aliceToken });
+    assert.equal(r.status, 409);
+    assert.equal(r.data.error.code, "dissolve_revoke_exhausted");
+
+    r = await api("GET", `/api/groups/${groupId}/archive`, { token: state.carolToken });
+    assert.equal(r.status, 403);
+    r = await api("GET", `/api/groups/${groupId}/archive`, { token: state.aliceToken });
+    assert.equal(r.status, 200, JSON.stringify(r.data));
+    const archive = r.data;
+    assert.equal(archive.formatVersion, 1);
+    assert.equal(archive.group.id, groupId);
+    assert.ok(archive.group.dissolveAt > Date.now());
+    assert.ok(archive.channels.some((c) => c.id === channelId));
+    assert.ok(archive.members.some((m) => m.id === carolId && m.role === "admin"));
+    assert.ok(
+      archive.messages.some(
+        (m) =>
+          m.content === "归档消息" &&
+          m.attachments.length === 1 &&
+          m.attachments[0].id === attachmentId,
+      ),
+    );
+    assert.ok(archive.systemEvents.some((e) => e.type === "dissolve_scheduled"));
+    assert.ok(archive.systemEvents.some((e) => e.type === "dissolve_revoked"));
+    assert.ok(
+      archive.roleHistory.some(
+        (e) => e.type === "member_role" && e.targetId === carolId && e.role === "admin",
+      ),
+    );
+    assert.ok(archive.voice.history.some((e) => e.action === "joined" && e.userId === carolId));
+    assert.ok(archive.voice.history.some((e) => e.action === "left" && e.userId === carolId));
+
+    r = await api("POST", `/api/groups/${groupId}/leave`, { token: state.carolToken });
+    assert.equal(r.status, 200);
+    r = await api("GET", `/api/groups/${groupId}`, { token: state.carolToken });
+    assert.equal(r.status, 404);
+    r = await api("GET", `/api/groups/${groupId}/archive`, { token: state.aliceToken });
+    assert.equal(r.status, 200);
+    assert.ok(!r.data.members.some((m) => m.id === carolId));
+  });
+
   await step("退出登录后令牌失效", async () => {
     let r = await api("POST", "/api/auth/logout", { token: state.bobToken });
     assert.equal(r.status, 200);

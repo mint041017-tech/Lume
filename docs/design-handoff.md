@@ -1,7 +1,7 @@
 # Lume 设计概览与实现交接
 
 > 完整决策见 `docs/project-memory.md`。本文面向接手实现的 Agent，只给出总体结构、模块边界与阅读顺序。
-> 当前状态：**实现阶段（2026-12-15）**。第 1 步工程骨架、第 2 步账号/群组闭环、在线状态（四种状态、隐身/勿扰、隐藏“语音中”）、群组禁言（§2.4）、群组举报与处理记录（§2.4）、第 2.5 步好友与私聊（含桌面独立私聊窗口）、第 4 步语音会话租约（服务端 + 客户端）与第 7 步文字聊天与文件已完成并验证；第 3 步「Agora 语音闭环」进行中：Token 签发、Windows 与 Android 原生 Agora SDK 适配、Android 前台服务与 Discord 风格前端界面已落地，两端均通过测试向量端到端验证到 Agora 返回 110，真实双向通话等待真实 Agora 凭据。
+> 当前状态：**实现阶段（2026-12-15）**。第 1 步工程骨架、第 2 步账号/群组闭环、在线状态（四种状态、隐身/勿扰、隐藏“语音中”）、群组禁言（§2.4）、群组举报与处理记录（§2.4）、群组解散预告与本机完整归档（§2.4）、第 2.5 步好友与私聊（含桌面独立私聊窗口）、第 4 步语音会话租约（服务端 + 客户端）与第 7 步文字聊天与文件已完成并验证；第 3 步「Agora 语音闭环」进行中：Token 签发、Windows 与 Android 原生 Agora SDK 适配、Android 前台服务与 Discord 风格前端界面已落地，两端均通过测试向量端到端验证到 Agora 返回 110，真实双向通话等待真实 Agora 凭据。
 >
 > **UI 与交互基线（2026-12-15 用户确认）**：界面布局和操作逻辑尽可能对齐 Discord：最左群组图标栏、频道侧栏、主内容区、右侧成员列表，语音频道下展示语音成员与加入入口，底部语音状态条提供静音/离开等控制。
 
@@ -62,7 +62,7 @@ Agora RTC
 
 - 前端：`src/App.vue`（会话恢复、群组工作台、语音事件与租约事件处理、Toast）；`src/components/AuthScreen.vue`、`GroupRail.vue`（最左群组图标栏）、`ChannelSidebar.vue`（频道列表、语音参与者、底部语音/用户面板）、`GroupPanel.vue`（主内容区、语音舞台、成员列表与邀请/建群/退出/转让/管理弹窗）、`CreateGroupDialog.vue`、`JoinGroupDialog.vue`、`Modal.vue`、`Icon.vue`；`src/discord.css`（Discord 风格视觉与移动端单列/成员抽屉布局）；`src/lib/api.ts`（全部 Tauri Command 封装、类型与错误归一化）、`src/lib/voice.ts`（语音命令封装）。旧 `GroupSidebar.vue`、`VoiceDock.vue` 已移除。
 - 客户端核心：`src-tauri/src/api.rs`（reqwest API 客户端，按平台选择 `LUME_API_BASE`，Android 默认 `http://10.0.2.2:8787`）；`src-tauri/src/commands.rs`（会话持久化到 app data 的 `session.json`、全部命令与语音事件/续签）；`src-tauri/src/agora/{mod.rs,native.rs,android.rs}`（统一事件协议、Windows 与 Android 后端）、`src-tauri/native/{include/lume_agora.h,src/lume_agora.cpp}`（Agora Windows SDK 适配）；`src-tauri/src/lib.rs`（状态注入与命令注册）。
-- 后端：`server/src/index.ts`（Worker 路由）、`server/migrations/0001_init.sql`（users/sessions/groups/group_members/channels/invite_links/group_events/bans 等表）、`server/migrations/0002_voice_sessions.sql`（voice_sessions 表）、`server/migrations/0003_chat.sql`（messages 扩展 reply_to_id/expired_at 与游标索引、attachments 表）、`server/migrations/0006_moderation.sql`（group_members.muted_until 与索引）、`server/migrations/0007_reports.sql`（group_reports 与 group_moderation_log 表）、`server/test/api.test.mjs`（当前 25 步集成测试，含语音会话租约、聊天与附件、保留期限、好友/私聊、在线状态、群组禁言与举报处理记录）。
+- 后端：`server/src/index.ts`（Worker 路由）、`server/migrations/0001_init.sql`（users/sessions/groups/group_members/channels/invite_links/group_events/bans 等表）、`server/migrations/0002_voice_sessions.sql`（voice_sessions 表）、`server/migrations/0003_chat.sql`（messages 扩展 reply_to_id/expired_at 与游标索引、attachments 表）、`server/migrations/0006_moderation.sql`（group_members.muted_until 与索引）、`server/migrations/0007_reports.sql`（group_reports 与 group_moderation_log 表）、`server/migrations/0008_dissolution.sql`（groups.dissolve_at/dissolve_requested_at/dissolve_revoked 与 voice_history 表）、`server/test/api.test.mjs`（当前 26 步集成测试，含语音会话租约、聊天与附件、保留期限、好友/私聊、在线状态、群组禁言、举报处理记录与解散归档）。
 - 约定：API `/api` 前缀；错误体 `{ error: { code, message, ... } }`；群主不能直接退出，必须先转让；被移除成员进入黑名单；每用户最多加入 100 个群组，超限返回最不活跃群组列表；普通成员与管理员都可生成一次性入群链接。
 
 ### 第 2.5 步好友与私聊已落地部分（2026-12-15）
@@ -119,7 +119,7 @@ Agora RTC
 - 客户端 Rust：`api.rs` 的 `Member.muted_until`、`mute_member` / `unmute_member`；`commands.rs` 与 `lib.rs` 注册 `member_mute` / `member_unmute`；语音租约监控把 `muted` 映射为 `voiceLeaseEnded`（“你已被禁言，语音连接已断开”）。
 - 前端：`GroupPanel.vue` 成员状态行展示“禁言中 · 剩余 …”，成员操作菜单提供“禁言 1 小时 / 24 小时 / 7 天”或“解除禁言”，本人被禁言时“加入语音”按钮禁用并显示“禁言中”；`ChatPanel.vue` 在输入区上方显示禁言横幅与剩余时间并禁用附件、输入框和发送；`App.vue` 在进入被禁言状态或禁言到期时弹出私下 Toast 并静默刷新群组详情；`discord.css` 增加对应样式，无悬停设备常显成员操作入口。
 - 验证：服务端 24 步集成测试、`pnpm build`、`cargo check`、`cargo test`（6 项）通过；Windows 桌面端 CDP 实测群主禁言/解除禁言与被禁言成员视图，Android x86_64 模拟器实测成员禁言标记、成员操作菜单、被禁言成员登录提示、语音按钮禁用与输入区禁言提示。
-- 已知未完成：群组解散预告与本地归档；角色权限/禁言完整规则见 `docs/project-memory.md` 第 2.4 节。
+- 已知未完成：角色权限/禁言完整规则见 `docs/project-memory.md` 第 2.4 节；群组解散预告与本机归档已实现，见下一节。
 
 ### 群组举报与处理记录（§2.4，2026-12-15）
 
@@ -127,6 +127,13 @@ Agora RTC
 - 客户端 Rust：`api.rs` 新增 `ReportCreated`、`GroupModeration`、`GroupReport`、`ModerationLogEntry` 等类型与 `create_report` / `group_moderation` / `resolve_report` / `add_moderation_note`；`commands.rs` 与 `lib.rs` 注册 `member_report` / `group_moderation` / `report_resolve` / `moderation_note`。
 - 前端：`ChatPanel.vue` 非本人消息操作区新增“举报”；`GroupPanel.vue` 顶栏群主/管理员显示“处理记录”，成员操作菜单新增“举报”与“添加处理备注”，实现举报弹窗（分类 chips、补充说明）、处理备注弹窗与处理记录宽弹窗（待处理/已处理举报、决定与禁言时长、处理说明、处理日志，含刷新）；`src/lib/api.ts` 增加类型、方法与标签函数；`Icon.vue` 增加 `flag`/`shield`/`note`；`discord.css` 追加举报/处理记录样式及移动端 `.modal-backdrop` 底部安全区（`calc(12px + max(env(safe-area-inset-bottom, 0px), 48px))`）。
 - 验证：`server/test/api.test.mjs` 25 步全部通过；`pnpm build`、`cargo check`、`cargo test`（6 项）通过；Windows 桌面端 CDP 实测成员举报、群主添加处理备注、群主从消息举报成员、处理记录面板、以“禁言 1 小时”处理举报并解除禁言、被禁言成员视图；Android x86_64 模拟器实测成员端举报弹窗提交与群主端处理记录面板/“无需处理”流程。
+
+### 群组解散预告与本机完整归档（§2.4，2026-12-15）
+
+- 服务端：`server/migrations/0008_dissolution.sql` 为 `groups` 增加 `dissolve_at`、`dissolve_requested_at`、`dissolve_revoked`，并新建 `voice_history`（`action` 为 `joined/left/replaced`，随群组删除级联清理），在语音加入/离开/替换时记录历史。路由：`POST /api/groups/:id/dissolve`（仅群主，`{ durationSeconds }` 仅 3600/86400/604800，已排期返回 409 `dissolve_already_scheduled`，写 `dissolve_scheduled` 群事件）、`POST /api/groups/:id/dissolve/cancel`（仅群主；未排期或已撤销过返回 409；撤销后 `dissolve_revoked` 永久为真，可重新排期但不能再撤销，写 `dissolve_revoked` 事件）、`GET /api/groups/:id/archive`（仅群主，返回群组、频道、成员、消息（含已移除成员历史消息与过期占位）、角色记录、系统事件与语音历史的完整清单，供客户端在本机生成归档；服务端不保存归档）。解散预告期间创建邀请、兑换邀请与公开加入返回 409 `group_dissolving`，成员仍可退出。到期后由 `requireMember` 惰性触发 `purgeGroup`（删除 R2 附件并删除 `groups` 行，外键级联清空成员/频道/消息/举报/语音历史）或 `scheduled` 调用 `purgeDueGroups` 清理；`handleGetGroup` 等接口返回 404 `group_not_found`。
+- 客户端 Rust：`api.rs` 新增 `schedule_group_dissolve`、`cancel_group_dissolve`、`export_group_archive` 与 `GroupDissolveResult`、`GroupArchive` 等类型；`commands.rs` 与 `lib.rs` 注册 `group_schedule_dissolve`、`group_cancel_dissolve`、`group_archive_export`。`group_archive_export` 请求归档清单后在客户端本机生成目录 `Downloads/Lume-Archive-<群名>-<时间戳>/`（`download_dir` 不可用时回退 app data 目录），写入 `lume-group-archive.json`（`formatVersion`、`exportedAt`、`group`、`channels`、`members`、`messages`、`roleHistory`、`systemEvents`、`voice`）并保存所有附件到 `attachments/`；归档仅保存在本机，群组删除后客户端本地缓存与消息随界面状态清空。
+- 前端：`GroupPanel.vue` 顶栏新增“群组”按钮打开群组管理弹窗（仅群主可用），展示当前解散预告倒计时与历史，提供发起解散预告（1 小时/24 小时/7 天，需二次确认勾选）、撤销解散预告、导出完整归档到本机（显示保存路径与附件成功数）并说明本机归档边界；`Group` 类型新增 `dissolveAt/dissolveRevoked/canRevokeDissolve`。群组详情顶部新增解散预告横幅（倒计时、无撤销入口或按权限显示撤销按钮），到期后自动刷新并离开该群组。`ChannelSidebar.vue` 在群名旁显示“待解散”，群组菜单与顶栏“邀请”在预告期间禁用；`App.vue` 在群组到期刷新时切回可用群组或空状态。
+- 验证：`server/test/api.test.mjs` 26 步全部通过；`pnpm build`、`cargo test`（6 项）通过；Windows 桌面端经 CDP 实测群主发起 1 小时预告（二次确认、群组事件）、撤销预告并验证仅可撤销一次、重新排期后普通成员视角无撤销按钮、成员随时退出群组、群组管理弹窗导出归档（`lume-group-archive.json` 含消息/系统事件/成员/频道/角色记录/语音历史与 `attachments/`）、倒计时到点后界面自动移除该群组且 D1/R2 清理完成。Android x86_64 模拟器手工复验通过：群组管理弹窗、预告横幅、归档导出（`Android/data/com.lume.client.debug/files/Download/Lume-Archive-<群名>-<时间戳>/`）与撤销预告后群组恢复；并修复 Android 状态栏覆盖页头的问题（`MainActivity.kt` 根布局按 `systemBars()` 设置上/左/右 padding）。已知限制：归档中系统事件保留原始 JSON 载荷，前端文案解码留待后续优化；归档暂不支持在应用内重新导入/回放。
 
 ## 6. 实现前必须先读
 
@@ -137,6 +144,6 @@ Agora RTC
 
 ## 7. 第一件事
 
-**群组举报与处理记录**（§2.4 举报、处理备注、处理记录、警告/固定时长禁言/移除/无需处理）已完成并在桌面端与 Android 模拟器验证。下一步按第 5 节顺序继续：第 2.4 剩余**群组解散预告与本地归档**（1h/24h/7d 预告、二次确认、预告期间正常使用、成员可退出、仅可撤销一次、本地完整归档导出）；第 3 步仍受真实 Agora App ID 与 App Certificate 阻塞，凭据到位后验证 Windows↔Android 同频道双向通话、延迟/音质与掉线重连，以及 Android 后台保活与真实语音会话中的租约替换/权限撤销推送；然后依次推进第 5 步屏幕分享闭环、§2.7 录音/设备/回放确认、§2.8/§2.9 悬浮层与 Android 通知等。
+**群组解散预告与本机完整归档**（§2.4 1h/24h/7d 预告、二次确认、撤销一次、到期清理、群主本机归档）也已完成并在桌面端与 Android 模拟器验证。下一步按第 5 节顺序继续：第 2.4 剩余实时主持能力（语音内移出、服务器禁音、共享权限、录制规则等，需结合真实 Agora 凭据）；第 3 步仍受真实 Agora App ID 与 App Certificate 阻塞，凭据到位后验证 Windows↔Android 同频道双向通话、延迟/音质与掉线重连，以及 Android 后台保活与真实语音会话中的租约替换/权限撤销推送；然后依次推进第 5 步屏幕分享闭环、§2.7 录音/设备/回放确认、§2.8/§2.9 悬浮层与 Android 通知等。
 
 第 3 步需要真实的 Agora App ID 与 App Certificate（用于 Cloudflare 本地签发 Token）。当前工程与文档中未提供凭据，开始前需由用户提供或确认测试项目；不要用占位凭据假装完成语音验证。

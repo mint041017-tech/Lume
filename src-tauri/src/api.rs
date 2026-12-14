@@ -239,6 +239,12 @@ pub struct Group {
     pub last_active_at: Option<i64>,
     #[serde(default)]
     pub retention_days: Option<i64>,
+    #[serde(default)]
+    pub dissolve_at: Option<i64>,
+    #[serde(default)]
+    pub dissolve_revoked: bool,
+    #[serde(default)]
+    pub can_revoke_dissolve: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -381,6 +387,15 @@ pub struct GroupDetail {
     pub channels: Vec<Channel>,
     pub members: Vec<Member>,
     pub events: Vec<GroupEvent>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DissolveResult {
+    #[serde(default)]
+    pub dissolve_at: Option<i64>,
+    #[serde(default)]
+    pub dissolve_revoked: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -900,6 +915,50 @@ impl ApiClient {
         self.request(
             Method::GET,
             &format!("/api/groups/{}", url_encode(group_id)),
+            Some(token),
+            None,
+        )
+        .await
+    }
+
+    pub async fn schedule_dissolution(
+        &self,
+        token: &str,
+        group_id: &str,
+        duration_seconds: i64,
+    ) -> Result<DissolveResult, ApiError> {
+        let payload = serde_json::json!({ "durationSeconds": duration_seconds });
+        self.request(
+            Method::POST,
+            &format!("/api/groups/{}/dissolve", url_encode(group_id)),
+            Some(token),
+            Some(&payload),
+        )
+        .await
+    }
+
+    pub async fn cancel_dissolution(
+        &self,
+        token: &str,
+        group_id: &str,
+    ) -> Result<DissolveResult, ApiError> {
+        self.request(
+            Method::POST,
+            &format!("/api/groups/{}/dissolve/cancel", url_encode(group_id)),
+            Some(token),
+            None,
+        )
+        .await
+    }
+
+    pub async fn export_group_archive(
+        &self,
+        token: &str,
+        group_id: &str,
+    ) -> Result<Value, ApiError> {
+        self.request(
+            Method::GET,
+            &format!("/api/groups/{}/archive", url_encode(group_id)),
             Some(token),
             None,
         )

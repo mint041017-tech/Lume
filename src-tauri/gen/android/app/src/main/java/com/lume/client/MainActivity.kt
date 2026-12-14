@@ -20,13 +20,14 @@ class MainActivity : TauriActivity() {
     val root = findViewById<ViewGroup>(android.R.id.content)
     ViewCompat.setOnApplyWindowInsetsListener(root) { view, insets ->
       val ime = insets.getInsets(WindowInsetsCompat.Type.ime())
-      val nav = insets.getInsets(WindowInsetsCompat.Type.navigationBars())
-      // 页面底部已通过 safe-area 预留导航栏高度，这里只补足键盘多出的部分。
+      val bars = insets.getInsets(WindowInsetsCompat.Type.systemBars())
+      // Android WebView 不解析 env(safe-area-inset-top)，由原生根布局统一让出状态栏/挖孔区域；
+      // 页面底部已有 48px 预留，这里只补足键盘高出系统栏的部分。
       view.setPadding(
-        view.paddingLeft,
-        view.paddingTop,
-        view.paddingRight,
-        (ime.bottom - nav.bottom).coerceAtLeast(0),
+        bars.left,
+        bars.top,
+        bars.right,
+        (ime.bottom - bars.bottom).coerceAtLeast(0),
       )
       insets
     }

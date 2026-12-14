@@ -87,12 +87,22 @@ function pick(action: "invite" | "create" | "leave") {
         @click="menuOpen = !menuOpen"
       >
         <span class="dc-side-name">{{ group?.name ?? "Lume" }}</span>
+        <span v-if="group?.dissolveAt" class="dc-side-dissolving" title="群组解散预告中">
+          待解散
+        </span>
         <Icon v-if="group" name="chevron-down" :size="16" />
       </button>
 
       <div v-if="menuOpen && group" class="dc-menu-scrim" @click="menuOpen = false"></div>
       <div v-if="menuOpen && group" class="dc-group-menu" role="menu">
-        <button class="dc-menu-item" type="button" role="menuitem" @click="pick('invite')">
+        <button
+          class="dc-menu-item"
+          type="button"
+          role="menuitem"
+          :disabled="!!group.dissolveAt"
+          :title="group.dissolveAt ? '群组即将解散，无法邀请新成员' : undefined"
+          @click="pick('invite')"
+        >
           <Icon name="user-plus" :size="16" />
           <span>邀请链接</span>
         </button>

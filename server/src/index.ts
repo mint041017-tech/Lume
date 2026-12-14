@@ -417,6 +417,13 @@ async function getMembership(
   return row ? { role: row.role, mutedUntil: row.muted_until ?? null } : null;
 }
 
+async function getUserDisplayName(env: Env, userId: string): Promise<string> {
+  const row = await env.DB.prepare("SELECT display_name FROM users WHERE id = ?")
+    .bind(userId)
+    .first<{ display_name: string }>();
+  return row?.display_name ?? "成员";
+}
+
 function activeMuteUntil(
   membership: { mutedUntil: number | null } | null | undefined,
   now = Date.now(),
@@ -441,17 +448,60 @@ async function isBanned(env: Env, groupId: string, userId: string): Promise<bool
   return Boolean(row);
 }
 
+// ---------------------------------------------------------------------------
+// 群组解散预告（第 2.4 步）
+// ---------------------------------------------------------------------------
+
+async function deleteGroupObjects(env: Env, groupId: string): Promise<void> {
+  const attachments = await env.DB.prepare(
+    "SELECT storage_key FROM attachments WHERE group_id = ?",
+  )
+    .bind(groupId)
+    .all<{ storage_key: string }>();
+  for (const attachment of attachments.results ?? []) {
+    try {
+      await env.FILES.delete(attachment.storage_key);
+    } catch (error) {
+      console.error("dissolve: failed to delete attachment object", attachment.storage_key, error);
+    }
+  }
+}
+
+async function purgeGroup(env: Env, groupId: string): Promise<void> {
+  await deleteGroupObjects(env, groupId);
+  await env.DB.prepare("DELETE FROM groups WHERE id = ?").bind(groupId).run();
+}
+
+async function purgeDueGroups(env: Env): Promise<void> {
+  const now = Date.now();
+  const due = await env.DB.prepare(
+    "SELECT id FROM groups WHERE dissolve_at IS NOT NULL AND dissolve_at <= ?",
+  )
+    .bind(now)
+    .all<{ id: string }>();
+  for (const row of due.results ?? []) {
+    await purgeGroup(env, row.id);
+  }
+}
+
 async function requireMember(
   env: Env,
   groupId: string,
   userId: string,
 ): Promise<{ role: Role; mutedUntil: number | null; group: GroupRow }> {
   const group = await env.DB.prepare(
-    "SELECT id, name, description, visibility, owner_id, created_at, retention_days FROM groups WHERE id = ?",
+    `SELECT id, name, description, visibility, owner_id, created_at, retention_days,
+            dissolve_at, dissolve_revoked
+       FROM groups WHERE id = ?`,
   )
     .bind(groupId)
     .first<GroupRow>();
   if (!group) {
+    throw new HttpError(404, "group_not_found", "群组不存在或你没有访问权限");
+  }
+  if (group.dissolve_at !== null && group.dissolve_at <= Date.now()) {
+    // 到期即视为已解散：删除云端数据并保持「群组不存在」的统一返回。
+    await purgeGroup(env, groupId);
     throw new HttpError(404, "group_not_found", "群组不存在或你没有访问权限");
   }
   const membership = await getMembership(env, groupId, userId);
@@ -511,6 +561,8 @@ interface GroupRow {
   owner_id: string;
   created_at: number;
   retention_days: number | null;
+  dissolve_at: number | null;
+  dissolve_revoked: number;
 }
 
 async function groupSummary(
@@ -520,6 +572,7 @@ async function groupSummary(
 ): Promise<Record<string, unknown>> {
   const row = await env.DB.prepare(
     `SELECT g.id, g.name, g.description, g.visibility, g.owner_id, g.created_at, g.retention_days,
+            g.dissolve_at, g.dissolve_revoked,
             gm.role, gm.joined_at,
             (SELECT COUNT(*) FROM group_members m2 WHERE m2.group_id = g.id) AS member_count,
             (SELECT COUNT(*) FROM channels c WHERE c.group_id = g.id) AS channel_count
@@ -535,6 +588,8 @@ async function groupSummary(
       owner_id: string;
       created_at: number;
       retention_days: number | null;
+      dissolve_at: number | null;
+      dissolve_revoked: number;
       role: Role;
       joined_at: number;
       member_count: number;
@@ -555,6 +610,8 @@ async function groupSummary(
     joinedAt: row.joined_at,
     createdAt: row.created_at,
     retentionDays: row.retention_days,
+    dissolveAt: row.dissolve_at ?? null,
+    dissolveRevoked: Boolean(row.dissolve_revoked),
   };
 }
 
@@ -1260,8 +1317,10 @@ async function handleUpdatePresence(request: Request, env: Env): Promise<Respons
 
 async function handleListGroups(request: Request, env: Env): Promise<Response> {
   const auth = await authenticate(request, env);
+  await purgeDueGroups(env);
   const rows = await env.DB.prepare(
     `SELECT g.id, g.name, g.description, g.visibility, g.owner_id, g.created_at,
+            g.dissolve_at, g.dissolve_revoked,
             gm.role, gm.joined_at, gm.last_active_at,
             (SELECT COUNT(*) FROM group_members m2 WHERE m2.group_id = g.id) AS member_count,
             (SELECT COUNT(*) FROM channels c WHERE c.group_id = g.id) AS channel_count
@@ -1278,6 +1337,8 @@ async function handleListGroups(request: Request, env: Env): Promise<Response> {
       visibility: Visibility;
       owner_id: string;
       created_at: number;
+      dissolve_at: number | null;
+      dissolve_revoked: number;
       role: Role;
       joined_at: number;
       last_active_at: number;
@@ -1296,6 +1357,8 @@ async function handleListGroups(request: Request, env: Env): Promise<Response> {
       joinedAt: row.joined_at,
       lastActiveAt: row.last_active_at,
       createdAt: row.created_at,
+      dissolveAt: row.dissolve_at ?? null,
+      dissolveRevoked: Boolean(row.dissolve_revoked),
     };
   });
   return json({ groups });
@@ -1338,6 +1401,7 @@ async function handleCreateGroup(request: Request, env: Env): Promise<Response> 
 
 async function handleSearchGroups(request: Request, env: Env, url: URL): Promise<Response> {
   const auth = await authenticate(request, env);
+  await purgeDueGroups(env);
   const q = (url.searchParams.get("q") ?? "").trim();
   if (q.length === 0) {
     return json({ groups: [] });
@@ -1436,6 +1500,9 @@ async function handleGetGroup(request: Request, env: Env, groupId: string): Prom
       memberCount: countResult?.count ?? 0,
       createdAt: group.created_at,
       retentionDays: group.retention_days,
+      dissolveAt: group.dissolve_at ?? null,
+      dissolveRevoked: Boolean(group.dissolve_revoked),
+      canRevokeDissolve: group.dissolve_at !== null && !group.dissolve_revoked,
     },
     channels: (channelsResult.results ?? []).map((channel) => ({
       id: channel.id,
@@ -1469,6 +1536,317 @@ async function handleGetGroup(request: Request, env: Env, groupId: string): Prom
       content: event.content,
       createdAt: event.created_at,
     })),
+  });
+}
+
+const DISSOLVE_DURATIONS = new Set([3600, 86400, 604800]);
+
+async function handleScheduleDissolution(
+  request: Request,
+  env: Env,
+  groupId: string,
+): Promise<Response> {
+  const auth = await authenticate(request, env);
+  const { role, group } = await requireMember(env, groupId, auth.user.id);
+  if (role !== "owner") {
+    throw new HttpError(403, "forbidden", "仅群主可以设置群组解散预告");
+  }
+  if (group.dissolve_at !== null) {
+    throw new HttpError(409, "dissolve_already_scheduled", "该群组已设置解散预告");
+  }
+  const body = await readJson(request);
+  const durationSeconds = body.durationSeconds;
+  if (
+    typeof durationSeconds !== "number" ||
+    !Number.isInteger(durationSeconds) ||
+    !DISSOLVE_DURATIONS.has(durationSeconds)
+  ) {
+    throw new HttpError(400, "validation_error", "解散预告时长只能是 1 小时、24 小时或 7 天");
+  }
+  const now = Date.now();
+  const dissolveAt = now + durationSeconds * 1000;
+  const result = await env.DB.prepare(
+    `UPDATE groups
+        SET dissolve_at = ?, dissolve_requested_at = ?
+      WHERE id = ? AND dissolve_at IS NULL`,
+  )
+    .bind(dissolveAt, now, groupId)
+    .run();
+  const changes = Number((result.meta as { changes?: number } | undefined)?.changes ?? 0);
+  if (changes === 0) {
+    throw new HttpError(409, "dissolve_already_scheduled", "该群组已设置解散预告");
+  }
+  await addSystemMessage(env, groupId, auth.user.id, {
+    type: "dissolve_scheduled",
+    actorId: auth.user.id,
+    actorName: auth.user.displayName,
+    durationSeconds,
+    dissolveAt,
+  });
+  return json({
+    ok: true,
+    dissolveAt,
+    dissolveRevoked: Boolean(group.dissolve_revoked),
+  });
+}
+
+async function handleCancelDissolution(
+  request: Request,
+  env: Env,
+  groupId: string,
+): Promise<Response> {
+  const auth = await authenticate(request, env);
+  const { role, group } = await requireMember(env, groupId, auth.user.id);
+  if (role !== "owner") {
+    throw new HttpError(403, "forbidden", "仅群主可以撤销群组解散预告");
+  }
+  if (group.dissolve_at === null) {
+    throw new HttpError(409, "no_dissolve_scheduled", "当前没有解散预告");
+  }
+  if (group.dissolve_revoked) {
+    throw new HttpError(409, "dissolve_revoke_exhausted", "解散预告只能撤销一次，无法再次撤销");
+  }
+  const result = await env.DB.prepare(
+    `UPDATE groups
+        SET dissolve_at = NULL, dissolve_requested_at = NULL, dissolve_revoked = 1
+      WHERE id = ? AND dissolve_at IS NOT NULL AND dissolve_revoked = 0`,
+  )
+    .bind(groupId)
+    .run();
+  const changes = Number((result.meta as { changes?: number } | undefined)?.changes ?? 0);
+  if (changes === 0) {
+    throw new HttpError(409, "dissolve_revoke_exhausted", "解散预告只能撤销一次，无法再次撤销");
+  }
+  await addSystemMessage(env, groupId, auth.user.id, {
+    type: "dissolve_revoked",
+    actorId: auth.user.id,
+    actorName: auth.user.displayName,
+  });
+  return json({ ok: true, dissolveAt: null, dissolveRevoked: true });
+}
+
+async function handleExportArchive(
+  request: Request,
+  env: Env,
+  groupId: string,
+): Promise<Response> {
+  const auth = await authenticate(request, env);
+  const { role, group } = await requireMember(env, groupId, auth.user.id);
+  if (role !== "owner") {
+    throw new HttpError(403, "forbidden", "仅群主可以导出完整群组归档");
+  }
+  const now = Date.now();
+  const [channelsResult, membersResult, messagesResult, attachmentsResult, voiceResult, historyResult] =
+    await Promise.all([
+      env.DB.prepare(
+        `SELECT c.id, c.name, c.created_at, c.created_by, u.username AS creator_username,
+                u.display_name AS creator_display_name
+           FROM channels c LEFT JOIN users u ON u.id = c.created_by
+          WHERE c.group_id = ?
+          ORDER BY c.created_at ASC, c.rowid ASC`,
+      )
+        .bind(groupId)
+        .all<{
+          id: string;
+          name: string;
+          created_at: number;
+          created_by: string | null;
+          creator_username: string | null;
+          creator_display_name: string | null;
+        }>(),
+      env.DB.prepare(
+        `SELECT u.id, u.username, u.display_name, gm.role, gm.joined_at, gm.muted_until
+           FROM group_members gm JOIN users u ON u.id = gm.user_id
+          WHERE gm.group_id = ?
+          ORDER BY CASE gm.role WHEN 'owner' THEN 0 WHEN 'admin' THEN 1 ELSE 2 END,
+                   u.display_name COLLATE NOCASE ASC`,
+      )
+        .bind(groupId)
+        .all<{
+          id: string;
+          username: string;
+          display_name: string;
+          role: Role;
+          joined_at: number;
+          muted_until: number | null;
+        }>(),
+      env.DB.prepare(
+        `SELECT m.id, m.channel_id, m.author_id, m.kind, m.content, m.created_at,
+                m.reply_to_id, m.expired_at,
+                u.username AS author_username, u.display_name AS author_display_name
+           FROM messages m LEFT JOIN users u ON u.id = m.author_id
+          WHERE m.group_id = ?
+          ORDER BY m.created_at ASC, m.rowid ASC`,
+      )
+        .bind(groupId)
+        .all<{
+          id: string;
+          channel_id: string;
+          author_id: string | null;
+          kind: string;
+          content: string;
+          created_at: number;
+          reply_to_id: string | null;
+          expired_at: number | null;
+          author_username: string | null;
+          author_display_name: string | null;
+        }>(),
+      env.DB.prepare(
+        `SELECT a.id, a.message_id, a.file_name, a.content_type, a.size_bytes
+           FROM attachments a JOIN messages m ON m.id = a.message_id
+          WHERE m.group_id = ?
+          ORDER BY a.created_at ASC, a.rowid ASC`,
+      )
+        .bind(groupId)
+        .all<{
+          id: string;
+          message_id: string;
+          file_name: string;
+          content_type: string;
+          size_bytes: number;
+        }>(),
+      env.DB.prepare(
+        `SELECT vs.channel_id, vs.user_id, vs.joined_at, vs.expires_at,
+                u.username, u.display_name
+           FROM voice_sessions vs JOIN users u ON u.id = vs.user_id
+          WHERE vs.group_id = ? AND vs.expires_at > ?
+          ORDER BY vs.joined_at ASC`,
+      )
+        .bind(groupId, Math.floor(now / 1000))
+        .all<{
+          channel_id: string;
+          user_id: string;
+          joined_at: number;
+          expires_at: number;
+          username: string;
+          display_name: string;
+        }>(),
+      env.DB.prepare(
+        `SELECT vh.id, vh.channel_id, vh.user_id, vh.action, vh.at,
+                c.name AS channel_name, u.username, u.display_name
+           FROM voice_history vh
+           LEFT JOIN channels c ON c.id = vh.channel_id
+           LEFT JOIN users u ON u.id = vh.user_id
+          WHERE vh.group_id = ?
+          ORDER BY vh.at ASC, vh.rowid ASC`,
+      )
+        .bind(groupId)
+        .all<{
+          id: string;
+          channel_id: string;
+          user_id: string | null;
+          action: string;
+          at: number;
+          channel_name: string | null;
+          username: string | null;
+          display_name: string | null;
+        }>(),
+    ]);
+
+  const attachmentsByMessage = new Map<string, Array<Record<string, unknown>>>();
+  for (const attachment of attachmentsResult.results ?? []) {
+    const list = attachmentsByMessage.get(attachment.message_id) ?? [];
+    list.push({
+      id: attachment.id,
+      fileName: attachment.file_name,
+      contentType: attachment.content_type,
+      sizeBytes: attachment.size_bytes,
+      localPath: null,
+    });
+    attachmentsByMessage.set(attachment.message_id, list);
+  }
+  const messages = (messagesResult.results ?? []).map((message) => ({
+    id: message.id,
+    channelId: message.channel_id,
+    authorId: message.author_id,
+    authorUsername: message.author_username,
+    authorDisplayName: message.author_display_name,
+    kind: message.kind,
+    content: message.content,
+    createdAt: message.created_at,
+    replyToId: message.reply_to_id,
+    expiredAt: message.expired_at,
+    attachments: attachmentsByMessage.get(message.id) ?? [],
+  }));
+  const systemEvents = (messagesResult.results ?? [])
+    .filter((message) => message.kind === "system")
+    .map((message) => {
+      let payload: Record<string, unknown> = {};
+      try {
+        const parsed: unknown = JSON.parse(message.content);
+        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+          payload = parsed as Record<string, unknown>;
+        }
+      } catch {
+        payload = { raw: message.content };
+      }
+      return {
+        id: message.id,
+        channelId: message.channel_id,
+        createdAt: message.created_at,
+        type: typeof payload.type === "string" ? payload.type : "unknown",
+        ...payload,
+      };
+    });
+  const roleHistory = systemEvents.filter((event) =>
+    ["member_role", "ownership_transfer", "invite_joined", "public_joined", "dissolve_scheduled", "dissolve_revoked"].includes(
+      event.type,
+    ),
+  );
+  return json({
+    formatVersion: 1,
+    exportedAt: now,
+    group: {
+      id: group.id,
+      name: group.name,
+      description: group.description,
+      visibility: group.visibility,
+      ownerId: group.owner_id,
+      createdAt: group.created_at,
+      retentionDays: group.retention_days,
+      dissolveAt: group.dissolve_at ?? null,
+      dissolveRevoked: Boolean(group.dissolve_revoked),
+    },
+    channels: (channelsResult.results ?? []).map((channel) => ({
+      id: channel.id,
+      name: channel.name,
+      createdAt: channel.created_at,
+      createdBy: channel.created_by,
+      createdByUsername: channel.creator_username,
+      createdByDisplayName: channel.creator_display_name,
+    })),
+    members: (membersResult.results ?? []).map((member) => ({
+      id: member.id,
+      username: member.username,
+      displayName: member.display_name,
+      role: member.role,
+      joinedAt: member.joined_at,
+      mutedUntil:
+        member.muted_until !== null && member.muted_until > now ? member.muted_until : null,
+    })),
+    messages,
+    systemEvents,
+    roleHistory,
+    voice: {
+      sessions: (voiceResult.results ?? []).map((session) => ({
+        channelId: session.channel_id,
+        userId: session.user_id,
+        username: session.username,
+        displayName: session.display_name,
+        joinedAt: session.joined_at,
+        expiresAt: session.expires_at,
+      })),
+      history: (historyResult.results ?? []).map((entry) => ({
+        id: entry.id,
+        channelId: entry.channel_id,
+        channelName: entry.channel_name,
+        userId: entry.user_id,
+        username: entry.username,
+        displayName: entry.display_name,
+        action: entry.action,
+        at: entry.at,
+      })),
+    },
   });
 }
 
@@ -1550,12 +1928,33 @@ async function handleCreateRtcToken(
   let leaseId: string;
   let replaced = false;
   let leftChannelId: string | null = null;
+  const historyStatements: D1PreparedStatement[] = [];
+  const recordHistory = (historyChannelId: string, action: "joined" | "left" | "replaced") =>
+    env.DB.prepare(
+      `INSERT INTO voice_history (id, group_id, channel_id, user_id, action, at)
+       VALUES (?, ?, ?, ?, ?, ?)`,
+    ).bind(
+      crypto.randomUUID(),
+      channel.group_id,
+      historyChannelId,
+      auth.user.id,
+      action,
+      now,
+    );
   if (existing && existing.channel_id === channel.id && existing.session_hash === auth.tokenHash) {
     leaseId = existing.lease_id;
   } else {
     leaseId = crypto.randomUUID();
     replaced = Boolean(existing && existing.channel_id === channel.id);
     leftChannelId = existing && existing.channel_id !== channel.id ? existing.channel_id : null;
+    if (existing && existing.channel_id !== channel.id) {
+      historyStatements.push(recordHistory(existing.channel_id, "left"));
+      historyStatements.push(recordHistory(channel.id, "joined"));
+    } else if (replaced) {
+      historyStatements.push(recordHistory(channel.id, "replaced"));
+    } else {
+      historyStatements.push(recordHistory(channel.id, "joined"));
+    }
   }
   await env.DB.batch([
     env.DB.prepare("DELETE FROM voice_sessions WHERE user_id = ? AND channel_id <> ?").bind(
@@ -1586,6 +1985,7 @@ async function handleCreateRtcToken(
       result.expiresAt,
       now,
     ),
+    ...historyStatements,
   ]);
   return json({
     rtc: {
@@ -1653,6 +2053,12 @@ async function handleVoiceState(
     )
       .bind(channel.id, auth.user.id, row.lease_id)
       .run();
+    await env.DB.prepare(
+      `INSERT INTO voice_history (id, group_id, channel_id, user_id, action, at)
+       VALUES (?, ?, ?, ?, 'left', ?)`,
+    )
+      .bind(crypto.randomUUID(), channel.group_id, channel.id, auth.user.id, Date.now())
+      .run();
     return json({ active: false, reason: "expired" });
   }
   return json({
@@ -1671,11 +2077,23 @@ async function handleVoiceLeave(
   const auth = await authenticate(request, env);
   const body = await readJson(request);
   const leaseId = requireString(body, "leaseId", "语音会话", { min: 1, max: 64 });
-  await env.DB.prepare(
+  const channel = await env.DB.prepare("SELECT group_id FROM channels WHERE id = ?")
+    .bind(channelId)
+    .first<{ group_id: string }>();
+  const result = await env.DB.prepare(
     "DELETE FROM voice_sessions WHERE channel_id = ? AND user_id = ? AND lease_id = ?",
   )
     .bind(channelId, auth.user.id, leaseId)
     .run();
+  const changes = Number((result.meta as { changes?: number } | undefined)?.changes ?? 0);
+  if (changes > 0 && channel) {
+    await env.DB.prepare(
+      `INSERT INTO voice_history (id, group_id, channel_id, user_id, action, at)
+       VALUES (?, ?, ?, ?, 'left', ?)`,
+    )
+      .bind(crypto.randomUUID(), channel.group_id, channelId, auth.user.id, Date.now())
+      .run();
+  }
   return json({ ok: true });
 }
 
@@ -1686,7 +2104,10 @@ async function handleCreateInvite(
 ): Promise<Response> {
   const auth = await authenticate(request, env);
   // 所有群组成员都可以创建一次性入群链接
-  await requireMember(env, groupId, auth.user.id);
+  const { group } = await requireMember(env, groupId, auth.user.id);
+  if (group.dissolve_at !== null) {
+    throw new HttpError(409, "group_dissolving", "群组已设置解散预告，无法创建邀请");
+  }
   const now = Date.now();
   const inviteId = crypto.randomUUID();
   const code = randomToken(18);
@@ -1715,6 +2136,7 @@ async function handleRedeemInvite(
   code: string,
 ): Promise<Response> {
   const auth = await authenticate(request, env);
+  await purgeDueGroups(env);
   const invite = await env.DB.prepare(
     `SELECT id, code, group_id, created_by, created_at, used_by, used_at, revoked_at
        FROM invite_links WHERE code = ?`,
@@ -1739,9 +2161,9 @@ async function handleRedeemInvite(
   if (invite.used_at !== null) {
     throw new HttpError(410, "invite_used", "邀请链接已被使用");
   }
-  const group = await env.DB.prepare("SELECT id, name FROM groups WHERE id = ?")
+  const group = await env.DB.prepare("SELECT id, name, dissolve_at FROM groups WHERE id = ?")
     .bind(invite.group_id)
-    .first<{ id: string; name: string }>();
+    .first<{ id: string; name: string; dissolve_at: number | null }>();
   if (!group) {
     throw new HttpError(404, "group_not_found", "群组不存在");
   }
@@ -1752,6 +2174,9 @@ async function handleRedeemInvite(
   if (membership) {
     const summary = await groupSummary(env, invite.group_id, auth.user.id);
     return json({ alreadyMember: true, group: summary });
+  }
+  if (group.dissolve_at !== null) {
+    throw new HttpError(409, "group_dissolving", "群组已设置解散预告，无法加入");
   }
   await ensureGroupQuota(env, auth.user.id);
 
@@ -1797,11 +2222,12 @@ async function handleJoinPublic(
   groupId: string,
 ): Promise<Response> {
   const auth = await authenticate(request, env);
+  await purgeDueGroups(env);
   const group = await env.DB.prepare(
-    "SELECT id, name, visibility FROM groups WHERE id = ?",
+    "SELECT id, name, visibility, dissolve_at FROM groups WHERE id = ?",
   )
     .bind(groupId)
-    .first<{ id: string; name: string; visibility: Visibility }>();
+    .first<{ id: string; name: string; visibility: Visibility; dissolve_at: number | null }>();
   if (!group || group.visibility !== "public") {
     throw new HttpError(404, "group_not_found", "群组不存在或不是公开群组");
   }
@@ -1811,6 +2237,9 @@ async function handleJoinPublic(
   if (await getMembership(env, groupId, auth.user.id)) {
     const summary = await groupSummary(env, groupId, auth.user.id);
     return json({ alreadyMember: true, group: summary });
+  }
+  if (group.dissolve_at !== null) {
+    throw new HttpError(409, "group_dissolving", "群组已设置解散预告，无法加入");
   }
   await ensureGroupQuota(env, auth.user.id);
   const now = Date.now();
@@ -1884,6 +2313,13 @@ async function handleTransferOwnership(
     ).bind(groupId, auth.user.id),
     env.DB.prepare("UPDATE groups SET owner_id = ? WHERE id = ?").bind(targetId, groupId),
   ]);
+  await addSystemMessage(env, groupId, auth.user.id, {
+    type: "ownership_transfer",
+    actorId: auth.user.id,
+    actorName: auth.user.displayName,
+    targetId,
+    targetName: await getUserDisplayName(env, targetId),
+  });
   return json({ ok: true });
 }
 
@@ -1961,6 +2397,14 @@ async function handleSetMemberRole(
   )
     .bind(nextRole, groupId, targetUserId)
     .run();
+  await addSystemMessage(env, groupId, auth.user.id, {
+    type: "member_role",
+    actorId: auth.user.id,
+    actorName: auth.user.displayName,
+    targetId: targetUserId,
+    targetName: await getUserDisplayName(env, targetUserId),
+    role: nextRole,
+  });
   return json({ ok: true, role: nextRole });
 }
 
@@ -3545,6 +3989,20 @@ async function route(request: Request, env: Env): Promise<Response> {
       if (method === "POST" && action === "moderation-notes") {
         return handleAddModerationNote(request, env, groupId);
       }
+      if (method === "POST" && action === "dissolve") {
+        return handleScheduleDissolution(request, env, groupId);
+      }
+      if (method === "GET" && action === "archive") {
+        return handleExportArchive(request, env, groupId);
+      }
+    }
+    if (
+      segments.length === 5 &&
+      segments[3] === "dissolve" &&
+      segments[4] === "cancel" &&
+      method === "POST"
+    ) {
+      return handleCancelDissolution(request, env, segments[2]);
     }
     if (segments.length === 5 && segments[3] === "members" && method === "DELETE") {
       return handleRemoveMember(request, env, segments[2], segments[4]);
@@ -3593,6 +4051,7 @@ export default {
     }
   },
   async scheduled(_controller, env, ctx) {
+    await purgeDueGroups(env);
     const rows = await env.DB.prepare(
       "SELECT id, retention_days FROM groups WHERE retention_days IS NOT NULL",
     ).all<{ id: string; retention_days: number }>();

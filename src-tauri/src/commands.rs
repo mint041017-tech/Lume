@@ -6,17 +6,19 @@ use std::fs;
 use std::path::PathBuf;
 use std::sync::mpsc::TryRecvError;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use base64::Engine as _;
+use serde_json::Value;
 use serde::{Deserialize, Serialize};
-use tauri::{AppHandle, Emitter, State};
+use tauri::{AppHandle, Emitter, Manager, State};
 
 use crate::agora::{AgoraEngine, AgoraError, AgoraEvent, AgoraEventKind};
 use crate::api::{
     ApiClient, ApiError, AppConfig, AttachmentInput, AuthResponse, AuthSettings, Channel,
     ChatMessage, DownloadedAttachment, DmMessage, DmMessagePage, DmReadResult, DmThread,
-    FriendGroup, FriendRequestEntry, FriendUpdateResult, FriendsResponse, Group, GroupDetail,
-    GroupModeration, Invite, JoinResult, ListMessagesQuery, MeResponse, MessagePage,
+    DissolveResult, FriendGroup, FriendRequestEntry, FriendUpdateResult, FriendsResponse, Group,
+    GroupDetail, GroupModeration, Invite, JoinResult, ListMessagesQuery, MeResponse, MessagePage,
     PresenceSettings, ReportCreated, RtcToken, SearchGroup, SearchUser, User, UserProfile,
 };
 use crate::native;
@@ -29,6 +31,15 @@ pub struct AppInfo {
     pub platform: &'static str,
     pub arch: &'static str,
     pub debug: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ArchiveExportResult {
+    pub path: String,
+    pub file_count: usize,
+    pub attachment_count: usize,
+    pub failed_attachments: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -675,6 +686,154 @@ pub async fn group_detail(
     state
         .with_token(|api, token| async move { api.get_group(&token, &group_id).await })
         .await
+}
+
+#[tauri::command]
+pub async fn group_schedule_dissolve(
+    state: State<'_, AppState>,
+    group_id: String,
+    duration_seconds: i64,
+) -> Result<DissolveResult, ApiError> {
+    state
+        .with_token(|api, token| async move {
+            api.schedule_dissolution(&token, &group_id, duration_seconds)
+                .await
+        })
+        .await
+}
+
+#[tauri::command]
+pub async fn group_cancel_dissolve(
+    state: State<'_, AppState>,
+    group_id: String,
+) -> Result<DissolveResult, ApiError> {
+    state
+        .with_token(|api, token| async move { api.cancel_dissolution(&token, &group_id).await })
+        .await
+}
+
+fn sanitize_archive_file_name(raw: &str, fallback: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .filter(|ch| !ch.is_control() && !matches!(ch, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|'))
+        .take(80)
+        .collect();
+    let trimmed = cleaned.trim().trim_matches('.').trim();
+    if trimmed.is_empty() {
+        fallback.to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+#[tauri::command]
+pub async fn group_archive_export(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    group_id: String,
+) -> Result<ArchiveExportResult, ApiError> {
+    let token = state.token()?;
+    let mut archive = state.api.export_group_archive(&token, &group_id).await?;
+    let group_name = archive
+        .pointer("/group/name")
+        .and_then(Value::as_str)
+        .unwrap_or("group");
+    let base_dir = app
+        .path()
+        .download_dir()
+        .or_else(|_| app.path().app_data_dir())
+        .map_err(|_| ApiError::new("archive_io_error", "无法确定归档保存目录"))?;
+    let millis = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let folder = format!(
+        "Lume-Archive-{}-{}",
+        sanitize_archive_file_name(group_name, "group"),
+        millis
+    );
+    let root = base_dir.join(folder);
+    let attachments_dir = root.join("attachments");
+    fs::create_dir_all(&attachments_dir)
+        .map_err(|e| ApiError::new("archive_io_error", format!("无法创建归档目录：{e}")))?;
+
+    let mut pending: Vec<(usize, usize, String, String)> = Vec::new();
+    if let Some(messages) = archive.get("messages").and_then(Value::as_array) {
+        for (message_index, message) in messages.iter().enumerate() {
+            if let Some(attachments) = message.get("attachments").and_then(Value::as_array) {
+                for (attachment_index, attachment) in attachments.iter().enumerate() {
+                    let Some(id) = attachment.get("id").and_then(Value::as_str) else {
+                        continue;
+                    };
+                    let file_name = attachment
+                        .get("fileName")
+                        .and_then(Value::as_str)
+                        .unwrap_or("attachment");
+                    pending.push((
+                        message_index,
+                        attachment_index,
+                        id.to_string(),
+                        file_name.to_string(),
+                    ));
+                }
+            }
+        }
+    }
+
+    let attachment_count = pending.len();
+    let mut file_count = 0usize;
+    let mut failed_attachments: Vec<String> = Vec::new();
+    for (message_index, attachment_index, id, file_name) in pending {
+        let id_part: String = id
+            .chars()
+            .filter(|ch| ch.is_ascii_alphanumeric() || *ch == '-' || *ch == '_')
+            .collect();
+        let safe_name = sanitize_archive_file_name(&file_name, "attachment");
+        let disk_name = format!("{}-{}", id_part, safe_name);
+        let downloaded = match state.api.download_attachment(&token, &id, &file_name).await {
+            Ok(value) => value,
+            Err(err) => {
+                failed_attachments.push(format!("{}（{}）", file_name, err.message));
+                continue;
+            }
+        };
+        let bytes = match base64::engine::general_purpose::STANDARD
+            .decode(downloaded.data_base64.trim())
+        {
+            Ok(bytes) => bytes,
+            Err(_) => {
+                failed_attachments.push(format!("{}（附件数据无效）", file_name));
+                continue;
+            }
+        };
+        if let Err(err) = fs::write(attachments_dir.join(&disk_name), &bytes) {
+            failed_attachments.push(format!("{}（写入失败：{}）", file_name, err));
+            continue;
+        }
+        if let Some(slot) =
+            archive.pointer_mut(&format!("/messages/{}/attachments/{}", message_index, attachment_index))
+        {
+            if let Some(object) = slot.as_object_mut() {
+                object.insert(
+                    "localPath".to_string(),
+                    Value::String(format!("attachments/{}", disk_name)),
+                );
+            }
+        }
+        file_count += 1;
+    }
+
+    let manifest = serde_json::to_string_pretty(&archive)
+        .map_err(|e| ApiError::new("archive_io_error", format!("归档序列化失败：{e}")))?;
+    fs::write(root.join("lume-group-archive.json"), manifest)
+        .map_err(|e| ApiError::new("archive_io_error", format!("无法写入归档文件：{e}")))?;
+
+    Ok(ArchiveExportResult {
+        path: root.to_string_lossy().to_string(),
+        file_count,
+        attachment_count,
+        failed_attachments,
+    })
 }
 
 #[tauri::command]

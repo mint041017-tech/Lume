@@ -14,6 +14,7 @@ import {
   reportCategoryLabel,
   roleLabel,
   visibilityLabel,
+  type ArchiveExportResult,
   type GroupDetail,
   type GroupModeration,
   type GroupReport,
@@ -72,6 +73,14 @@ const confirmLeave = ref(false);
 const showRetention = ref(false);
 const retentionDays = ref<number | null>(null);
 const retentionBusy = ref(false);
+const showGroupManage = ref(false);
+const dissolveChoice = ref<number>(3600);
+const dissolveArmed = ref(false);
+const dissolveBusy = ref(false);
+const archiveBusy = ref(false);
+const archiveResult = ref<ArchiveExportResult | null>(null);
+let dissolveArmTimer: ReturnType<typeof setTimeout> | null = null;
+let dissolveExpiryTimer: ReturnType<typeof setTimeout> | null = null;
 
 const memberMenuId = ref<string | null>(null);
 const mobileMembersOpen = ref(false);
@@ -92,6 +101,11 @@ const DECISION_OPTIONS = [
   { value: "mute", label: "禁言" },
   { value: "remove", label: "移除成员" },
   { value: "no_action", label: "无需处理" },
+] as const;
+const DISSOLVE_OPTIONS = [
+  { duration: 3600, label: "1 小时后", hint: "最短预告期，适合立刻处理" },
+  { duration: 86400, label: "24 小时后", hint: "给成员一天的安排与告别时间" },
+  { duration: 604800, label: "7 天后", hint: "最长预告期，适合长期群组收尾" },
 ] as const;
 
 const reportTarget = ref<{ userId: string; displayName: string; username: string } | null>(null);
@@ -131,6 +145,15 @@ function resetLocal() {
   confirmLeave.value = false;
   showRetention.value = false;
   retentionBusy.value = false;
+  showGroupManage.value = false;
+  dissolveArmed.value = false;
+  dissolveBusy.value = false;
+  archiveBusy.value = false;
+  archiveResult.value = null;
+  if (dissolveArmTimer) {
+    clearTimeout(dissolveArmTimer);
+    dissolveArmTimer = null;
+  }
   memberMenuId.value = null;
   mobileMembersOpen.value = false;
   reportTarget.value = null;
@@ -147,6 +170,13 @@ watch(
 );
 
 watch(
+  () => props.detail?.group.dissolveAt,
+  () => {
+    now.value = Date.now();
+  },
+);
+
+watch(
   () => props.selectedChannelId,
   () => {
     memberMenuId.value = null;
@@ -157,14 +187,42 @@ watch(
 onBeforeUnmount(() => {
   if (confirmTimer) clearTimeout(confirmTimer);
   if (copiedTimer) clearTimeout(copiedTimer);
+  if (dissolveArmTimer) clearTimeout(dissolveArmTimer);
+  if (dissolveExpiryTimer) clearTimeout(dissolveExpiryTimer);
   if (clockTimer) clearInterval(clockTimer);
 });
 
 onMounted(() => {
+  armDissolveExpiry();
   clockTimer = setInterval(() => {
     now.value = Date.now();
   }, 15000);
 });
+
+function armDissolveExpiry() {
+  if (dissolveExpiryTimer) {
+    clearTimeout(dissolveExpiryTimer);
+    dissolveExpiryTimer = null;
+  }
+  const current = props.detail?.group;
+  if (!current?.dissolveAt) return;
+  const delay = current.dissolveAt - Date.now();
+  if (delay <= 0) {
+    now.value = Date.now();
+    emit("refresh");
+    return;
+  }
+  dissolveExpiryTimer = setTimeout(() => {
+    dissolveExpiryTimer = null;
+    now.value = Date.now();
+    emit("refresh");
+  }, delay + 500);
+}
+
+watch(
+  () => [props.detail?.group.id, props.detail?.group.dissolveAt],
+  () => armDissolveExpiry(),
+);
 
 const group = computed(() => props.detail?.group ?? null);
 const role = computed(() => group.value?.role ?? "member");
@@ -173,6 +231,7 @@ const isManager = computed(() => role.value === "owner" || role.value === "admin
 const retentionLabel = computed(() =>
   group.value?.retentionDays ? `${group.value.retentionDays} 天` : "永久",
 );
+const dissolveRemainingLabel = computed(() => remainingLabel(group.value?.dissolveAt ?? null));
 
 const channels = computed(() => props.detail?.channels ?? []);
 const selectedChannel = computed(
@@ -222,11 +281,21 @@ const eventViews = computed<EventView[]>(() => {
   return events.map((event) => {
     let text = event.content;
     try {
-      const payload = JSON.parse(event.content) as { type?: string; actorName?: string };
+      const payload = JSON.parse(event.content) as {
+        type?: string;
+        actorName?: string;
+        dissolveAt?: number;
+      };
       if (payload.type === "invite_joined") {
         text = `${payload.actorName ?? "新成员"} 通过一次性邀请链接加入了群组`;
       } else if (payload.type === "public_joined") {
         text = `${payload.actorName ?? "新成员"} 通过公开搜索加入了群组`;
+      } else if (payload.type === "dissolve_scheduled") {
+        text = `${payload.actorName ?? "群主"} 发起了群组解散预告${
+          payload.dissolveAt ? `，群组将在 ${formatDateTime(payload.dissolveAt)} 解散` : ""
+        }`;
+      } else if (payload.type === "dissolve_revoked" || payload.type === "dissolve_canceled") {
+        text = `${payload.actorName ?? "群主"} 撤销了群组解散预告`;
       }
     } catch {
       // 保留原始内容
@@ -328,6 +397,22 @@ function durationShortLabel(seconds: number | null | undefined): string {
   if (!seconds) return "";
   if (seconds % 86400 === 0) return `${seconds / 86400} 天`;
   return `${Math.round(seconds / 3600)} 小时`;
+}
+
+function remainingLabel(target: number | null): string {
+  if (typeof target !== "number") return "";
+  const ms = target - now.value;
+  if (ms <= 0) return "即将解散";
+  const totalMinutes = Math.max(1, Math.ceil(ms / 60000));
+  if (totalMinutes < 60) return `${totalMinutes} 分钟`;
+  const totalHours = Math.floor(totalMinutes / 60);
+  const minutes = totalMinutes % 60;
+  if (totalHours < 24) {
+    return minutes > 0 ? `${totalHours} 小时 ${minutes} 分钟` : `${totalHours} 小时`;
+  }
+  const days = Math.floor(totalHours / 24);
+  const hours = totalHours % 24;
+  return hours > 0 ? `${days} 天 ${hours} 小时` : `${days} 天`;
 }
 
 function openReportDialog(userId: string, messageId?: string) {
@@ -710,6 +795,88 @@ async function saveRetention() {
   }
 }
 
+function openGroupManage() {
+  if (!group.value || !isOwner.value) return;
+  clearActionError();
+  dissolveChoice.value = 3600;
+  dissolveArmed.value = false;
+  archiveResult.value = null;
+  showGroupManage.value = true;
+}
+
+function closeGroupManage() {
+  if (dissolveBusy.value || archiveBusy.value) return;
+  showGroupManage.value = false;
+  dissolveArmed.value = false;
+  clearActionError();
+}
+
+async function scheduleDissolve() {
+  if (!group.value || !isOwner.value || dissolveBusy.value) return;
+  clearActionError();
+  if (!dissolveArmed.value) {
+    dissolveArmed.value = true;
+    if (dissolveArmTimer) clearTimeout(dissolveArmTimer);
+    dissolveArmTimer = setTimeout(() => {
+      dissolveArmed.value = false;
+      dissolveArmTimer = null;
+    }, 4000);
+    return;
+  }
+  if (dissolveArmTimer) {
+    clearTimeout(dissolveArmTimer);
+    dissolveArmTimer = null;
+  }
+  dissolveArmed.value = false;
+  dissolveBusy.value = true;
+  const option = DISSOLVE_OPTIONS.find((item) => item.duration === dissolveChoice.value);
+  try {
+    await api.scheduleDissolve(group.value.id, dissolveChoice.value);
+    showGroupManage.value = false;
+    emit("toast", `已发起解散预告，群组将在${option?.label ?? "稍后"}解散`, "ok");
+    emit("refresh");
+  } catch (error) {
+    fail(error, "发起解散预告失败");
+  } finally {
+    dissolveBusy.value = false;
+  }
+}
+
+async function revokeDissolve() {
+  if (!group.value || !isOwner.value || dissolveBusy.value) return;
+  dissolveBusy.value = true;
+  clearActionError();
+  try {
+    await api.cancelDissolve(group.value.id);
+    showGroupManage.value = false;
+    emit("toast", "已撤销群组解散预告", "ok");
+    emit("refresh");
+  } catch (error) {
+    fail(error, "撤销解散预告失败");
+  } finally {
+    dissolveBusy.value = false;
+  }
+}
+
+async function exportArchive() {
+  if (!group.value || !isOwner.value || archiveBusy.value) return;
+  archiveBusy.value = true;
+  clearActionError();
+  archiveResult.value = null;
+  try {
+    archiveResult.value = await api.exportGroupArchive(group.value.id);
+    emit(
+      "toast",
+      `归档已保存到本机（附件 ${archiveResult.value.fileCount}/${archiveResult.value.attachmentCount}）`,
+      archiveResult.value.failedAttachments.length ? "bad" : "ok",
+    );
+  } catch (error) {
+    fail(error, "导出归档失败");
+  } finally {
+    archiveBusy.value = false;
+  }
+}
+
 async function leaveGroup() {
   if (!group.value || busy.value || isOwner.value) return;
   busy.value = true;
@@ -770,6 +937,16 @@ defineExpose({ openInvite, openCreateChannel, requestLeave });
         </div>
         <div class="dc-head-actions">
           <button
+            v-if="isOwner"
+            class="dc-head-btn"
+            type="button"
+            title="群组管理与归档"
+            @click="openGroupManage"
+          >
+            <Icon name="settings" :size="16" />
+            <span>群组</span>
+          </button>
+          <button
             v-if="isManager"
             class="dc-head-btn"
             type="button"
@@ -789,7 +966,13 @@ defineExpose({ openInvite, openCreateChannel, requestLeave });
             <Icon name="settings" :size="16" />
             <span>保留</span>
           </button>
-          <button class="dc-head-btn" type="button" title="邀请好友" @click="openInvite">
+          <button
+            class="dc-head-btn"
+            type="button"
+            :title="group.dissolveAt ? '群组即将解散，无法邀请新成员' : '邀请好友'"
+            :disabled="!!group.dissolveAt"
+            @click="openInvite"
+          >
             <Icon name="user-plus" :size="16" />
             <span>邀请</span>
           </button>
@@ -807,8 +990,31 @@ defineExpose({ openInvite, openCreateChannel, requestLeave });
         </div>
       </header>
 
+      <section v-if="group.dissolveAt" class="dc-dissolve-banner" role="status">
+        <Icon name="clock" :size="18" />
+        <div class="dc-dissolve-text">
+          <strong>群组即将解散</strong>
+          <p>
+            将于 {{ formatDateTime(group.dissolveAt ?? 0) }} 永久解散（剩余
+            {{ dissolveRemainingLabel }}）。预告期间成员可以随时退出群组；到期后群组、文字消息、文件与频道结构会被永久删除。
+          </p>
+          <p v-if="isOwner && group.dissolveRevoked" class="dc-dissolve-locked">
+            解散预告已撤销过一次，无法再次撤销。
+          </p>
+        </div>
+        <button
+          v-if="isOwner && group.canRevokeDissolve"
+          class="btn ghost sm"
+          type="button"
+          :disabled="dissolveBusy"
+          @click="revokeDissolve"
+        >
+          {{ dissolveBusy ? "撤销中…" : "撤销预告" }}
+        </button>
+      </section>
+
       <p
-        v-if="actionError && !showChannelForm && !invite && !inviteBusy && !confirmLeave && !showRetention"
+        v-if="actionError && !showChannelForm && !invite && !inviteBusy && !confirmLeave && !showRetention && !showGroupManage"
         class="form-error dc-banner"
         role="alert"
       >
@@ -1248,6 +1454,121 @@ defineExpose({ openInvite, openCreateChannel, requestLeave });
         </button>
         <button class="btn primary" type="button" :disabled="retentionBusy" @click="saveRetention">
           {{ retentionBusy ? "保存中…" : "保存" }}
+        </button>
+      </template>
+    </Modal>
+
+    <Modal
+      v-if="showGroupManage && group && isOwner"
+      title="群组管理"
+      subtitle="仅群主可用。解散预告只能撤销一次；归档只保存到当前设备。"
+      wide
+      @close="closeGroupManage"
+    >
+      <div class="dc-group-manage">
+        <section class="dc-manage-section">
+          <h3>解散群组</h3>
+          <template v-if="group.dissolveAt">
+            <p class="dc-manage-note">
+              已发起解散预告：<strong>{{ formatDateTime(group.dissolveAt ?? 0) }}</strong>
+              （剩余 {{ dissolveRemainingLabel }}）。
+            </p>
+            <p class="hint">
+              解散预告只能撤销一次。{{
+                group.dissolveRevoked
+                  ? "你已使用过撤销机会，当前预告无法撤销。"
+                  : "撤销后群组将恢复正常。"
+              }}预告期间成员可以随时退出群组；到期后群组、文字消息、文件与频道结构会被永久删除。
+            </p>
+            <button
+              v-if="group.canRevokeDissolve"
+              class="btn ghost"
+              type="button"
+              :disabled="dissolveBusy"
+              @click="revokeDissolve"
+            >
+              {{ dissolveBusy ? "撤销中…" : "撤销解散预告" }}
+            </button>
+          </template>
+          <template v-else>
+            <p class="dc-manage-note">
+              发起后群组会立即向所有成员显示解散预告，倒计时结束后永久删除群组、文字消息、文件与频道结构，无法恢复。
+            </p>
+            <div class="retention-options">
+              <button
+                v-for="option in DISSOLVE_OPTIONS"
+                :key="option.duration"
+                type="button"
+                class="retention-option"
+                :class="{ active: dissolveChoice === option.duration }"
+                :disabled="dissolveBusy"
+                @click="dissolveChoice = option.duration; dissolveArmed = false"
+              >
+                <strong>{{ option.label }}</strong>
+                <span>{{ option.hint }}</span>
+              </button>
+            </div>
+            <p class="hint">
+              预告发出后成员可随时退出群组，且只能撤销一次。建议先导出完整归档，再发起解散预告。
+            </p>
+            <p v-if="group.dissolveRevoked" class="hint dc-dissolve-warning" role="alert">
+              该群组已使用过唯一一次撤销机会。再次发起预告后无法撤销，到期将永久解散。
+            </p>
+            <button
+              class="btn danger"
+              type="button"
+              :disabled="dissolveBusy"
+              @click="scheduleDissolve"
+            >
+              {{
+                dissolveBusy
+                  ? "提交中…"
+                  : dissolveArmed
+                    ? "再次点击确认发起解散预告"
+                    : "发起解散预告"
+              }}
+            </button>
+          </template>
+        </section>
+
+        <section class="dc-manage-section">
+          <h3>本机归档导出</h3>
+          <p class="dc-manage-note">
+            导出当前群组的完整文字消息、附件文件、频道结构、成员列表、角色与处理记录、语音频道历史状态，并写入一份可读的 JSON 清单。
+          </p>
+          <p class="hint">
+            归档只在当前设备生成，服务端不留存归档文件；群组删除后客户端本地缓存与消息会被清空，请先妥善保存导出的归档。
+          </p>
+          <button
+            class="btn primary"
+            type="button"
+            :disabled="archiveBusy"
+            @click="exportArchive"
+          >
+            {{ archiveBusy ? "正在导出归档…" : "导出完整归档到本机" }}
+          </button>
+          <div v-if="archiveResult" class="dc-archive-result">
+            <strong>已保存到本机</strong>
+            <code>{{ archiveResult.path }}</code>
+            <p>
+              附件：成功 {{ archiveResult.fileCount }} / {{ archiveResult.attachmentCount }} 个 · 清单
+              lume-group-archive.json
+            </p>
+            <p v-if="archiveResult.failedAttachments.length" class="form-error" role="alert">
+              以下附件导出失败：{{ archiveResult.failedAttachments.join("、") }}
+            </p>
+          </div>
+        </section>
+      </div>
+      <p v-if="actionError" class="form-error" role="alert">{{ actionError }}</p>
+      <template #footer>
+        <button
+          class="btn ghost"
+          type="button"
+          :disabled="dissolveBusy || archiveBusy"
+          @click="closeGroupManage"
+        >
+          关闭
         </button>
       </template>
     </Modal>

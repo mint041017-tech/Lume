@@ -164,6 +164,21 @@ export interface Group {
   joinedAt?: number;
   lastActiveAt?: number;
   retentionDays?: number | null;
+  dissolveAt?: number | null;
+  dissolveRevoked?: boolean;
+  canRevokeDissolve?: boolean;
+}
+
+export interface DissolveResult {
+  dissolveAt?: number | null;
+  dissolveRevoked: boolean;
+}
+
+export interface ArchiveExportResult {
+  path: string;
+  fileCount: number;
+  attachmentCount: number;
+  failedAttachments: string[];
 }
 
 export interface Channel {
@@ -443,6 +458,12 @@ export const api = {
   appConfig: () => invoke<AppConfig>("app_config"),
   setRetention: (groupId: string, retentionDays: number | null) =>
     invoke<Group>("group_set_retention", { groupId, retentionDays }),
+  scheduleDissolve: (groupId: string, durationSeconds: number) =>
+    invoke<DissolveResult>("group_schedule_dissolve", { groupId, durationSeconds }),
+  cancelDissolve: (groupId: string) =>
+    invoke<DissolveResult>("group_cancel_dissolve", { groupId }),
+  exportGroupArchive: (groupId: string) =>
+    invoke<ArchiveExportResult>("group_archive_export", { groupId }),
   searchGroups: (query: string) => invoke<SearchGroup[]>("groups_search", { query }),
   groupDetail: (groupId: string) => invoke<GroupDetail>("group_detail", { groupId }),
   createChannel: (groupId: string, name: string) =>

@@ -25,6 +25,7 @@ export interface Group {
   channelCount?: number;
   joinedAt?: number;
   lastActiveAt?: number;
+  retentionDays?: number | null;
 }
 
 export interface Channel {
@@ -85,6 +86,74 @@ export interface RtcToken {
   ttlSeconds: number;
 }
 
+export interface MessageAuthor {
+  id: string;
+  username: string;
+  displayName: string;
+}
+
+export interface ReplyTo {
+  id: string;
+  expired?: boolean;
+  authorName?: string | null;
+  preview?: string | null;
+  createdAt?: number | null;
+}
+
+export interface AttachmentInfo {
+  id: string;
+  fileName: string;
+  contentType: string;
+  sizeBytes: number;
+}
+
+export interface ChatMessage {
+  id: string;
+  channelId: string;
+  groupId: string;
+  kind: string;
+  content?: string | null;
+  system?: Record<string, unknown> | null;
+  author?: MessageAuthor | null;
+  replyTo?: ReplyTo | null;
+  attachments: AttachmentInfo[];
+  createdAt: number;
+}
+
+export interface MessagePage {
+  messages: ChatMessage[];
+  nextCursor?: string | null;
+  hasMore: boolean;
+}
+
+export interface AppConfig {
+  messageMaxBytes: number;
+  messageMaxChars: number;
+  retentionOptions: number[];
+}
+
+export interface ListMessagesQuery {
+  q?: string;
+  authorId?: string;
+  from?: number;
+  to?: number;
+  before?: string;
+  after?: string;
+  limit?: number;
+}
+
+export interface AttachmentInput {
+  fileName: string;
+  contentType?: string;
+  dataBase64: string;
+}
+
+export interface DownloadedAttachment {
+  fileName: string;
+  contentType: string;
+  dataBase64: string;
+}
+
 export interface LeastActiveGroup {
   id: string;
   name: string;
@@ -108,8 +177,15 @@ export const api = {
   login: (input: { username: string; password: string }) => invoke<User>("auth_login", { input }),
   logout: () => invoke<void>("auth_logout"),
   listGroups: () => invoke<Group[]>("groups_list"),
-  createGroup: (input: { name: string; description: string; visibility: Visibility }) =>
-    invoke<Group>("groups_create", { input }),
+  createGroup: (input: {
+    name: string;
+    description: string;
+    visibility: Visibility;
+    retentionDays?: number | null;
+  }) => invoke<Group>("groups_create", { input }),
+  appConfig: () => invoke<AppConfig>("app_config"),
+  setRetention: (groupId: string, retentionDays: number | null) =>
+    invoke<Group>("group_set_retention", { groupId, retentionDays }),
   searchGroups: (query: string) => invoke<SearchGroup[]>("groups_search", { query }),
   groupDetail: (groupId: string) => invoke<GroupDetail>("group_detail", { groupId }),
   createChannel: (groupId: string, name: string) =>
@@ -126,6 +202,22 @@ export const api = {
     invoke<void>("member_set_role", { groupId, userId, role }),
   channelRtcToken: (channelId: string) =>
     invoke<RtcToken>("channel_rtc_token", { channelId }),
+  listMessages: (channelId: string, query: ListMessagesQuery = {}) =>
+    invoke<MessagePage>("chat_messages", { channelId, query }),
+  sendMessage: (input: {
+    channelId: string;
+    content: string;
+    replyToId?: string | null;
+    attachments: AttachmentInput[];
+  }) =>
+    invoke<ChatMessage>("chat_send_message", {
+      channelId: input.channelId,
+      content: input.content,
+      replyToId: input.replyToId ?? null,
+      attachments: input.attachments,
+    }),
+  downloadAttachment: (attachmentId: string, fileName: string) =>
+    invoke<DownloadedAttachment>("chat_download_attachment", { attachmentId, fileName }),
 };
 
 export function normalizeError(error: unknown): ApiErrorShape {

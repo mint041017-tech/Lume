@@ -1,7 +1,7 @@
 # Lume 设计概览与实现交接
 
 > 完整决策见 `docs/project-memory.md`。本文面向接手实现的 Agent，只给出总体结构、模块边界与阅读顺序。
-> 当前状态：**实现阶段（2026-12-15）**。第 1 步工程骨架、第 2 步账号/群组闭环与第 4 步语音会话租约（服务端 + 客户端）已完成并验证；第 3 步「Agora 语音闭环」进行中：Token 签发、Windows 与 Android 原生 Agora SDK 适配、Android 前台服务与 Discord 风格前端界面已落地，两端均通过测试向量端到端验证到 Agora 返回 110，真实双向通话等待真实 Agora 凭据。
+> 当前状态：**实现阶段（2026-12-15）**。第 1 步工程骨架、第 2 步账号/群组闭环、第 4 步语音会话租约（服务端 + 客户端）与第 7 步文字聊天与文件已完成并验证；第 3 步「Agora 语音闭环」进行中：Token 签发、Windows 与 Android 原生 Agora SDK 适配、Android 前台服务与 Discord 风格前端界面已落地，两端均通过测试向量端到端验证到 Agora 返回 110，真实双向通话等待真实 Agora 凭据。
 >
 > **UI 与交互基线（2026-12-15 用户确认）**：界面布局和操作逻辑尽可能对齐 Discord：最左群组图标栏、频道侧栏、主内容区、右侧成员列表，语音频道下展示语音成员与加入入口，底部语音状态条提供静音/离开等控制。
 
@@ -62,7 +62,7 @@ Agora RTC
 
 - 前端：`src/App.vue`（会话恢复、群组工作台、语音事件与租约事件处理、Toast）；`src/components/AuthScreen.vue`、`GroupRail.vue`（最左群组图标栏）、`ChannelSidebar.vue`（频道列表、语音参与者、底部语音/用户面板）、`GroupPanel.vue`（主内容区、语音舞台、成员列表与邀请/建群/退出/转让/管理弹窗）、`CreateGroupDialog.vue`、`JoinGroupDialog.vue`、`Modal.vue`、`Icon.vue`；`src/discord.css`（Discord 风格视觉与移动端单列/成员抽屉布局）；`src/lib/api.ts`（全部 Tauri Command 封装、类型与错误归一化）、`src/lib/voice.ts`（语音命令封装）。旧 `GroupSidebar.vue`、`VoiceDock.vue` 已移除。
 - 客户端核心：`src-tauri/src/api.rs`（reqwest API 客户端，按平台选择 `LUME_API_BASE`，Android 默认 `http://10.0.2.2:8787`）；`src-tauri/src/commands.rs`（会话持久化到 app data 的 `session.json`、全部命令与语音事件/续签）；`src-tauri/src/agora/{mod.rs,native.rs,android.rs}`（统一事件协议、Windows 与 Android 后端）、`src-tauri/native/{include/lume_agora.h,src/lume_agora.cpp}`（Agora Windows SDK 适配）；`src-tauri/src/lib.rs`（状态注入与命令注册）。
-- 后端：`server/src/index.ts`（Worker 路由）、`server/migrations/0001_init.sql`（users/sessions/groups/group_members/channels/invite_links/group_events/bans 等表）、`server/migrations/0002_voice_sessions.sql`（voice_sessions 表）、`server/test/api.test.mjs`（14 步集成测试，含语音会话租约）。
+- 后端：`server/src/index.ts`（Worker 路由）、`server/migrations/0001_init.sql`（users/sessions/groups/group_members/channels/invite_links/group_events/bans 等表）、`server/migrations/0002_voice_sessions.sql`（voice_sessions 表）、`server/migrations/0003_chat.sql`（messages 扩展 reply_to_id/expired_at 与游标索引、attachments 表）、`server/test/api.test.mjs`（18 步集成测试，含语音会话租约、聊天与附件、保留期限）。
 - 约定：API `/api` 前缀；错误体 `{ error: { code, message, ... } }`；群主不能直接退出，必须先转让；被移除成员进入黑名单；每用户最多加入 100 个群组，超限返回最不活跃群组列表；普通成员与管理员都可生成一次性入群链接。
 
 ### 第 3 步已落地部分（2026-12-15，进行中）
@@ -88,6 +88,15 @@ Agora RTC
 - 保活与权限：`LumeVoiceService.kt` 为 `microphone` 类型前台服务，语音期间常驻通知、离开时停止；`AgoraVoice.kt` 在 join 时启动、离开/失败时停止。`AndroidManifest.xml` 增加 `RECORD_AUDIO`（已有）、`FOREGROUND_SERVICE`、`FOREGROUND_SERVICE_MICROPHONE`、`POST_NOTIFICATIONS`、`MODIFY_AUDIO_SETTINGS` 等权限与 service 声明；`MainActivity.kt` 一次性请求麦克风与通知权限（Android 13+）。`AuthScreen.vue` 文案更新为“第 3 步 · 语音闭环”。
 - 验证：`pnpm tauri android build --debug --apk -t x86_64` 通过（APK `src-tauri/gen/android/app/build/outputs/apk/universal/debug/app-universal-debug.apk`）；`citro_test` x86_64 模拟器安装登录（测试账号）并点击“加入语音”：签发 Token → Agora Android SDK 初始化 → 返回错误 110 → 前端提示“语音令牌失效，请重新加入语音”，前台服务已停止；Discord 改版后的移动端验证了登录、频道单列切换、成员抽屉、返回按钮，并修复了 Android 三键导航栏覆盖底部区域的问题（`.dc-app`、弹窗底栏与 Toast 均加入底部安全区兜底 48px，已实机验证退出登录 Toast 位于导航栏上方）。Windows 桌面构建与 `cargo test` 6 项仍通过。真实 Agora 凭据缺失，双向通话/音质/延迟/重连与 Android 长时后台保活尚未验证。
 
+### 第 7 步已落地部分（2026-12-15）
+
+- 数据：`server/migrations/0003_chat.sql` 为 `messages` 增加 `reply_to_id`（`REFERENCES messages(id)`）、`expired_at` 与 `idx_messages_channel_cursor`、`idx_messages_reply`，新增 `attachments` 表；`server/wrangler.toml` 增加 R2 绑定 `FILES`（桶 `lume-files`）。
+- 服务端 `server/src/index.ts`：`GET /api/config` 返回 `{ messageMaxBytes, messageMaxChars, retentionOptions }`（默认 25 MiB / 4000 字符 / `[30, 90]`，`MESSAGE_MAX_BYTES` 可覆盖）；`GET /api/channels/:id/messages` 支持 `before/after/limit` 游标分页、`q` 关键词（`content LIKE`）、`authorId`、`from/to` 时间范围与 `hasFile` 筛选，返回 `{ messages, hasMore }`（消息 DTO 含 `replyTo` 摘要，过期引用 `expired: true`，附件列表含 `id/fileName/contentType/sizeBytes/url`）；`POST /api/channels/:id/messages` 同时接受 JSON（`content`、`replyToId` 可选）与 `multipart/form-data`（`content` + 多个 `files`，消息与附件合计大小默认上限 25 MiB，0 字节文件拒绝，文本或附件至少一项），群内禁言/权限校验后写入 D1 与 R2；`GET /api/attachments/:id` 按群成员权限从 R2 返回附件；`POST /api/groups/:id/retention`（群主/管理员，body `{ retentionDays: number | null }`，仅允许 30/90/`null`）立即调用 `cleanupGroupMessages` 清理过期消息并写群事件 `retention_changed`；`scheduled` 定时任务遍历设置了保留期限的群组执行清理。`cleanupGroupMessages` 分批 200 条：删除 R2 对象与附件记录、将过期消息 `content` 置空并写 `expired_at`，保留行以支撑引用占位；过期消息不可再被回复（404 `reply_not_found`），`GET /api/groups/:id/events` 过滤过期消息事件。
+- 客户端 Rust：`src-tauri/src/api.rs` 新增 `get_app_config`、`set_group_retention`、`list_messages`（`MessageQuery`：`before/after/limit/q/authorId/from/to`）、`send_message`（无附件 JSON，有附件 multipart，用 `MessageDraft` 描述待上传文件）、`download_attachment`；`src-tauri/src/commands.rs` 新增 `AppConfig`、`AttachmentDownload` 以及 `app_config`、`group_set_retention`、`chat_messages`、`chat_send_message`、`chat_download_attachment` 命令（下载经 Tauri 保存对话框写入用户选择路径），并注册到 `src-tauri/src/lib.rs`；`Cargo.toml` 为 reqwest 开启 `multipart`、新增 `base64`。
+- 客户端 Vue：`src/components/ChatPanel.vue`（消息列表与按日期分隔、4 秒轮询同步（`after` 游标）、新消息悬浮提示与点击回底、加载更早消息保持滚动位置、搜索面板含关键词/发送者/日期、筛选提示条、回复预览与点击定位、附件待发送列表与上传进度/错误、附件下载、Enter 发送与 Shift+Enter 换行、`expose` 的 `reload`/`refresh`）；`src/components/GroupPanel.vue` 接入 `ChatPanel`（作为主内容滚动区的 `chat` 插槽）、群顶部保留期限入口与弹窗、`CreateGroupDialog.vue` 支持建群时选择保留期限（默认永久）、`src/lib/api.ts` 增加聊天/配置/保留期限命令封装与类型、`Icon.vue` 增加图标、`src/discord.css` 增加聊天与保留期限样式并改为引用 `src/assets/lume-icon.png` 作为群组栏 Logo；`src/discord.css` 移动端单列下聊天视图复用现有布局。
+- 验证：`server/test/api.test.mjs` 扩展至 18 步并全部通过（含私聊/权限、回复、附件上传下载、搜索与保留期限、过期引用）；另有专项验证脚本（`.qa/chat-retention-check.mjs`，未入库）覆盖到期清理；`pnpm build`、`cargo test`（6 项）通过；Windows 桌面端经 CDP 实测发送/回复/附件上传下载/搜索/轮询同步与未读提示/历史分页/保留期限切换，移动宽度（390×844）布局正常；Android x86_64 模拟器安装 APK 并实测登录、进入频道查看历史消息、输入并发送文本消息，修复了软键盘弹出时输入区被遮挡的问题（`MainActivity.kt` 在 `android.R.id.content` 上监听 `WindowInsetsCompat.Type.ime()`，按 `max(0, ime.bottom - navigationBars.bottom)` 设置底部 padding，WebView 随键盘缩小且输入区紧贴键盘上方；移动端隐藏“Enter 发送”提示）。
+- 已知限制与待确认：单条消息大小上限暂定默认 25 MiB（`MESSAGE_MAX_BYTES` 可覆盖），保留期限默认永久、可选 30/90 天，大小上限数值待用户确认；聊天实时同步当前采用 4 秒轮询 `after` 游标而非 WebSocket；群组事件写入了 `retention_changed` 但尚未展示在界面。
+
 ## 6. 实现前必须先读
 
 1. `docs/project-memory.md` 第 2 节（已确认产品决策）。
@@ -97,6 +106,6 @@ Agora RTC
 
 ## 7. 第一件事
 
-第 2 步**账号与群组闭环**与第 4 步语音会话租约的**服务端 + 客户端逻辑**已完成；第 3 步 Windows 与 Android 侧均已接入 Agora SDK 并完成失败路径端到端验证；Discord 风格界面改版已在桌面端与 Android 模拟器验证。下一步按第 5 节顺序继续第 3 步：需要真实的 Agora App ID 与 App Certificate 验证 Windows↔Android 同频道双向通话、延迟/音质与掉线重连，以及 Android 后台保活与真实语音会话中的租约替换/权限撤销推送；通过后进入第 5 步屏幕分享闭环。
+第 2 步**账号与群组闭环**、第 4 步语音会话租约的**服务端 + 客户端逻辑**与第 7 步**文字聊天与文件**已完成；第 3 步 Windows 与 Android 侧均已接入 Agora SDK 并完成失败路径端到端验证；Discord 风格界面改版已在桌面端与 Android 模拟器验证。下一步按第 5 节顺序继续第 3 步：需要真实的 Agora App ID 与 App Certificate 验证 Windows↔Android 同频道双向通话、延迟/音质与掉线重连，以及 Android 后台保活与真实语音会话中的租约替换/权限撤销推送；通过后进入第 5 步屏幕分享闭环。
 
 第 3 步需要真实的 Agora App ID 与 App Certificate（用于 Cloudflare 本地签发 Token）。当前工程与文档中未提供凭据，开始前需由用户提供或确认测试项目；不要用占位凭据假装完成语音验证。

@@ -13,8 +13,9 @@ use tauri::{AppHandle, Emitter, State};
 
 use crate::agora::{AgoraEngine, AgoraError, AgoraEvent, AgoraEventKind};
 use crate::api::{
-    ApiClient, ApiError, AuthResponse, Channel, Group, GroupDetail, Invite, JoinResult, RtcToken,
-    SearchGroup, User,
+    ApiClient, ApiError, AppConfig, AttachmentInput, AuthResponse, Channel, ChatMessage,
+    DownloadedAttachment, Group, GroupDetail, Invite, JoinResult, ListMessagesQuery, MessagePage,
+    RtcToken, SearchGroup, User,
 };
 use crate::native;
 
@@ -182,6 +183,7 @@ pub struct CreateGroupInput {
     pub name: String,
     pub description: String,
     pub visibility: String,
+    pub retention_days: Option<i64>,
 }
 
 #[tauri::command]
@@ -208,6 +210,11 @@ pub fn native_self_test() -> Result<native::NativeSelfTest, String> {
 #[tauri::command]
 pub fn api_base_url(state: State<'_, AppState>) -> String {
     state.api.base_url().to_owned()
+}
+
+#[tauri::command]
+pub async fn app_config(state: State<'_, AppState>) -> Result<AppConfig, ApiError> {
+    state.api.get_config().await
 }
 
 #[tauri::command]
@@ -278,7 +285,75 @@ pub async fn groups_create(
 ) -> Result<Group, ApiError> {
     state
         .with_token(|api, token| async move {
-            api.create_group(&token, &input.name, &input.description, &input.visibility)
+            api.create_group(
+                &token,
+                &input.name,
+                &input.description,
+                &input.visibility,
+                input.retention_days,
+            )
+            .await
+        })
+        .await
+}
+
+#[tauri::command]
+pub async fn group_set_retention(
+    state: State<'_, AppState>,
+    group_id: String,
+    retention_days: Option<i64>,
+) -> Result<Group, ApiError> {
+    state
+        .with_token(|api, token| async move {
+            api.set_group_retention(&token, &group_id, retention_days)
+                .await
+        })
+        .await
+}
+
+#[tauri::command]
+pub async fn chat_messages(
+    state: State<'_, AppState>,
+    channel_id: String,
+    query: Option<ListMessagesQuery>,
+) -> Result<MessagePage, ApiError> {
+    let query = query.unwrap_or_default();
+    state
+        .with_token(|api, token| async move { api.list_messages(&token, &channel_id, &query).await })
+        .await
+}
+
+#[tauri::command]
+pub async fn chat_send_message(
+    state: State<'_, AppState>,
+    channel_id: String,
+    content: String,
+    reply_to_id: Option<String>,
+    attachments: Vec<AttachmentInput>,
+) -> Result<ChatMessage, ApiError> {
+    state
+        .with_token(|api, token| async move {
+            api.send_chat_message(
+                &token,
+                &channel_id,
+                &content,
+                reply_to_id.as_deref(),
+                &attachments,
+            )
+            .await
+        })
+        .await
+}
+
+#[tauri::command]
+pub async fn chat_download_attachment(
+    state: State<'_, AppState>,
+    attachment_id: String,
+    file_name: String,
+) -> Result<DownloadedAttachment, ApiError> {
+    state
+        .with_token(|api, token| async move {
+            api.download_attachment(&token, &attachment_id, &file_name)
                 .await
         })
         .await

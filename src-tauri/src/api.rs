@@ -4,6 +4,7 @@
 
 use std::time::Duration;
 
+use base64::Engine as _;
 use reqwest::{Client, Method, StatusCode};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -67,6 +68,16 @@ impl std::fmt::Display for ApiError {
 
 impl std::error::Error for ApiError {}
 
+fn transport_error(error: reqwest::Error) -> ApiError {
+    if error.is_timeout() {
+        ApiError::new("network_timeout", "连接 Lume 服务超时，请稍后重试")
+    } else if error.is_connect() {
+        ApiError::new("network_unreachable", "无法连接 Lume 服务，请确认网络或服务状态")
+    } else {
+        ApiError::new("network_error", format!("请求 Lume 服务失败：{error}"))
+    }
+}
+
 pub fn resolve_base_url() -> String {
     if let Ok(value) = std::env::var("LUME_API_BASE") {
         let trimmed = value.trim().trim_end_matches('/');
@@ -106,6 +117,42 @@ impl ApiClient {
         &self.base_url
     }
 
+    fn status_error(status: StatusCode, value: Value) -> ApiError {
+        if value.is_object() {
+            let mut error = ApiError::from_server(value);
+            if status == StatusCode::UNAUTHORIZED && error.code == "internal_error" {
+                error.code = "unauthorized".to_owned();
+            }
+            return error;
+        }
+        ApiError::new(
+            "http_error",
+            format!("服务返回异常状态（HTTP {}）", status.as_u16()),
+        )
+    }
+
+    async fn send<T: DeserializeOwned>(
+        &self,
+        builder: reqwest::RequestBuilder,
+    ) -> Result<T, ApiError> {
+        let response = builder.send().await.map_err(transport_error)?;
+
+        let status = response.status();
+        let text = response.text().await.unwrap_or_default();
+        let value: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
+
+        if !status.is_success() {
+            return Err(Self::status_error(status, value));
+        }
+
+        serde_json::from_value::<T>(value).map_err(|error| {
+            ApiError::new(
+                "invalid_response",
+                format!("服务响应格式不符合预期：{error}"),
+            )
+        })
+    }
+
     async fn request<T: DeserializeOwned>(
         &self,
         method: Method,
@@ -124,40 +171,7 @@ impl ApiClient {
         if let Some(body) = body {
             builder = builder.json(body);
         }
-        let response = builder.send().await.map_err(|error| {
-            if error.is_timeout() {
-                ApiError::new("network_timeout", "连接 Lume 服务超时，请稍后重试")
-            } else if error.is_connect() {
-                ApiError::new("network_unreachable", "无法连接 Lume 服务，请确认网络或服务状态")
-            } else {
-                ApiError::new("network_error", format!("请求 Lume 服务失败：{error}"))
-            }
-        })?;
-
-        let status = response.status();
-        let text = response.text().await.unwrap_or_default();
-        let value: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
-
-        if !status.is_success() {
-            if value.is_object() {
-                let mut error = ApiError::from_server(value);
-                if status == StatusCode::UNAUTHORIZED && error.code == "internal_error" {
-                    error.code = "unauthorized".to_owned();
-                }
-                return Err(error);
-            }
-            return Err(ApiError::new(
-                "http_error",
-                format!("服务返回异常状态（HTTP {}）", status.as_u16()),
-            ));
-        }
-
-        serde_json::from_value::<T>(value).map_err(|error| {
-            ApiError::new(
-                "invalid_response",
-                format!("服务响应格式不符合预期：{error}"),
-            )
-        })
+        self.send(builder).await
     }
 }
 
@@ -198,6 +212,8 @@ pub struct Group {
     pub joined_at: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_active_at: Option<i64>,
+    #[serde(default)]
+    pub retention_days: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -298,6 +314,116 @@ struct RtcTokenResponse {
     rtc: RtcToken,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MessageAuthor {
+    pub id: String,
+    pub username: String,
+    pub display_name: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReplyTo {
+    pub id: String,
+    #[serde(default)]
+    pub expired: bool,
+    #[serde(default)]
+    pub author_name: Option<String>,
+    #[serde(default)]
+    pub preview: Option<String>,
+    #[serde(default)]
+    pub created_at: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AttachmentInfo {
+    pub id: String,
+    pub file_name: String,
+    pub content_type: String,
+    pub size_bytes: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChatMessage {
+    pub id: String,
+    pub channel_id: String,
+    pub group_id: String,
+    pub kind: String,
+    #[serde(default)]
+    pub content: Option<String>,
+    #[serde(default)]
+    pub system: Option<Value>,
+    #[serde(default)]
+    pub author: Option<MessageAuthor>,
+    #[serde(default)]
+    pub reply_to: Option<ReplyTo>,
+    #[serde(default)]
+    pub attachments: Vec<AttachmentInfo>,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MessagePage {
+    pub messages: Vec<ChatMessage>,
+    #[serde(default)]
+    pub next_cursor: Option<String>,
+    #[serde(default)]
+    pub has_more: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AppConfig {
+    pub message_max_bytes: i64,
+    pub message_max_chars: i64,
+    pub retention_options: Vec<i64>,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct ListMessagesQuery {
+    #[serde(default)]
+    pub q: Option<String>,
+    #[serde(default)]
+    pub author_id: Option<String>,
+    #[serde(default)]
+    pub from: Option<i64>,
+    #[serde(default)]
+    pub to: Option<i64>,
+    #[serde(default)]
+    pub before: Option<String>,
+    #[serde(default)]
+    pub after: Option<String>,
+    #[serde(default)]
+    pub limit: Option<i64>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AttachmentInput {
+    pub file_name: String,
+    #[serde(default)]
+    pub content_type: Option<String>,
+    pub data_base64: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DownloadedAttachment {
+    pub file_name: String,
+    pub content_type: String,
+    pub data_base64: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct MessageResponse {
+    message: ChatMessage,
+}
+
 #[derive(Debug, Deserialize)]
 struct GroupsResponse {
     groups: Vec<Group>,
@@ -348,6 +474,7 @@ struct CreateGroupPayload<'a> {
     name: &'a str,
     description: &'a str,
     visibility: &'a str,
+    retention_days: Option<i64>,
 }
 
 // ---------------------------------------------------------------------------
@@ -412,11 +539,13 @@ impl ApiClient {
         name: &str,
         description: &str,
         visibility: &str,
+        retention_days: Option<i64>,
     ) -> Result<Group, ApiError> {
         let payload = to_value(&CreateGroupPayload {
             name,
             description,
             visibility,
+            retention_days,
         });
         let response: GroupResponse = self
             .request(Method::POST, "/api/groups", Some(token), Some(&payload))
@@ -617,6 +746,172 @@ impl ApiClient {
             )
             .await?;
         Ok(())
+    }
+
+    pub async fn get_config(&self) -> Result<AppConfig, ApiError> {
+        self.request(Method::GET, "/api/config", None, None).await
+    }
+
+    pub async fn set_group_retention(
+        &self,
+        token: &str,
+        group_id: &str,
+        retention_days: Option<i64>,
+    ) -> Result<Group, ApiError> {
+        let payload = serde_json::json!({ "retentionDays": retention_days });
+        let response: GroupResponse = self
+            .request(
+                Method::POST,
+                &format!("/api/groups/{}/retention", url_encode(group_id)),
+                Some(token),
+                Some(&payload),
+            )
+            .await?;
+        Ok(response.group)
+    }
+
+    pub async fn list_messages(
+        &self,
+        token: &str,
+        channel_id: &str,
+        query: &ListMessagesQuery,
+    ) -> Result<MessagePage, ApiError> {
+        let mut params: Vec<String> = Vec::new();
+        if let Some(q) = query.q.as_deref().map(str::trim).filter(|q| !q.is_empty()) {
+            params.push(format!("q={}", url_encode(q)));
+        }
+        if let Some(author) = query
+            .author_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        {
+            params.push(format!("authorId={}", url_encode(author)));
+        }
+        if let Some(from) = query.from {
+            params.push(format!("from={from}"));
+        }
+        if let Some(to) = query.to {
+            params.push(format!("to={to}"));
+        }
+        if let Some(before) = query
+            .before
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        {
+            params.push(format!("before={}", url_encode(before)));
+        }
+        if let Some(after) = query
+            .after
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        {
+            params.push(format!("after={}", url_encode(after)));
+        }
+        if let Some(limit) = query.limit {
+            params.push(format!("limit={limit}"));
+        }
+        let path = if params.is_empty() {
+            format!("/api/channels/{}/messages", url_encode(channel_id))
+        } else {
+            format!(
+                "/api/channels/{}/messages?{}",
+                url_encode(channel_id),
+                params.join("&")
+            )
+        };
+        self.request(Method::GET, &path, Some(token), None).await
+    }
+
+    pub async fn send_chat_message(
+        &self,
+        token: &str,
+        channel_id: &str,
+        content: &str,
+        reply_to_id: Option<&str>,
+        attachments: &[AttachmentInput],
+    ) -> Result<ChatMessage, ApiError> {
+        let url = format!(
+            "{}/api/channels/{}/messages",
+            self.base_url,
+            url_encode(channel_id)
+        );
+        let mut builder = self
+            .http
+            .post(&url)
+            .header("accept", "application/json")
+            .bearer_auth(token);
+        if attachments.is_empty() {
+            let mut payload = serde_json::json!({ "content": content });
+            if let Some(reply) = reply_to_id.filter(|value| !value.is_empty()) {
+                payload["replyToId"] = Value::String(reply.to_owned());
+            }
+            builder = builder.json(&payload);
+        } else {
+            let mut form = reqwest::multipart::Form::new().text("content", content.to_owned());
+            if let Some(reply) = reply_to_id.filter(|value| !value.is_empty()) {
+                form = form.text("replyToId", reply.to_owned());
+            }
+            for attachment in attachments {
+                let bytes = base64::engine::general_purpose::STANDARD
+                    .decode(attachment.data_base64.trim())
+                    .map_err(|_| ApiError::new("invalid_attachment", "附件数据无法解析"))?;
+                let content_type = attachment
+                    .content_type
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+                    .unwrap_or("application/octet-stream");
+                let part = reqwest::multipart::Part::bytes(bytes)
+                    .file_name(attachment.file_name.clone())
+                    .mime_str(content_type)
+                    .map_err(|_| ApiError::new("invalid_attachment", "附件类型无效"))?;
+                form = form.part("files", part);
+            }
+            builder = builder.multipart(form);
+        }
+        let response: MessageResponse = self.send(builder).await?;
+        Ok(response.message)
+    }
+
+    pub async fn download_attachment(
+        &self,
+        token: &str,
+        attachment_id: &str,
+        file_name: &str,
+    ) -> Result<DownloadedAttachment, ApiError> {
+        let url = format!(
+            "{}/api/attachments/{}",
+            self.base_url,
+            url_encode(attachment_id)
+        );
+        let response = self
+            .http
+            .get(&url)
+            .bearer_auth(token)
+            .send()
+            .await
+            .map_err(transport_error)?;
+        let status = response.status();
+        if !status.is_success() {
+            let text = response.text().await.unwrap_or_default();
+            let value: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
+            return Err(Self::status_error(status, value));
+        }
+        let content_type = response
+            .headers()
+            .get("content-type")
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or("application/octet-stream")
+            .to_owned();
+        let bytes = response.bytes().await.map_err(transport_error)?;
+        Ok(DownloadedAttachment {
+            file_name: file_name.to_owned(),
+            content_type,
+            data_base64: base64::engine::general_purpose::STANDARD.encode(bytes),
+        })
     }
 }
 

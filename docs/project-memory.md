@@ -9,7 +9,7 @@
 - 功能参考：KOOK 的语音与屏幕分享，但产品范围已明显扩展为“群组 + 完整文字聊天 + 语音 + 屏幕分享”。
 - 技术栈：**Rust、C++、Tauri 2、Vue 3**。
 - 持续记忆：后续会话/Agent 开始工作前阅读本文件与根目录 `AGENTS.md`，有重大决策时更新并追加变更记录。
-- 当前阶段：**实现阶段**。2026-12-15 已创建工程并完成第 5 节第 1 步（工程骨架）、第 2 步（账号与群组闭环）与第 4 步的语音会话租约（服务端 + 客户端 + 测试）；第 3 步（Agora 语音闭环）进行中：Token 签发、Windows 与 Android 原生 Agora SDK 接入、Android 前台服务、前端 Discord 风格界面与语音入口均已落地，Windows 与 Android 端到端链路均已用测试向量凭据验证到 Agora 加入并正确暴露 110 无效 Token；真实双向通话仍待真实的 Agora App ID / App Certificate。
+- 当前阶段：**实现阶段**。2026-12-15 已创建工程并完成第 5 节第 1 步（工程骨架）、第 2 步（账号与群组闭环）、第 4 步的语音会话租约（服务端 + 客户端 + 测试）与第 7 步的文字聊天与文件（服务端 + 客户端 + 测试）；第 3 步（Agora 语音闭环）进行中：Token 签发、Windows 与 Android 原生 Agora SDK 接入、Android 前台服务、前端 Discord 风格界面与语音入口均已落地，Windows 与 Android 端到端链路均已用测试向量凭据验证到 Agora 加入并正确暴露 110 无效 Token；真实双向通话仍待真实的 Agora App ID / App Certificate。
 - 工程结构（2026-12-15 落地）：
   - 根目录：Vue 3 + TypeScript + Vite 前端（`src/`、`src/assets/`、`public/`、`index.html`）。
   - `src-tauri/`：Rust 客户端核心、Tauri 2 配置；`src-tauri/native/`：C++ 补充模块及 Agora Windows SDK 的薄 C ABI 适配层（`build.rs` 用 MSVC `cl` 编译为静态库并链接，`/utf-8` 保证源文件中文注释在 CP936 下可编译）。
@@ -189,14 +189,14 @@
 4. Token 与多设备规则：1 小时续签、换设备替换、权限撤销后的失效。
 5. 屏幕分享闭环：整屏/单窗口分享、Android 观看、多路切换、暂停与停止。
 6. 声音采集边界：系统声音、指定应用声音、音乐模式禁止分享声音 → 决定 Agora 与 C++ 分工（结论对应 A 用 Agora / C 用 C++ 补声音 / B 由 C++ 采集画面）。
-7. 聊天与文件：游标分页、搜索筛选、保留期限清理、附件上传。
+7. 聊天与文件：游标分页、搜索筛选、保留期限清理、附件上传。（2026-12-15 已完成服务端与客户端：D1 消息/附件表与 R2 附件存储、`GET/POST /api/channels/:id/messages`、`GET /api/attachments/:id`、`POST /api/groups/:id/retention`、`GET /api/config` 与定时清理；Rust 命令与 Vue `ChatPanel.vue` 已接入；服务端 18 步集成测试、`pnpm build`、`cargo test` 通过，桌面端 CDP 验证了发送/回复/附件上传下载/搜索/轮询同步/新消息提示/历史分页/保留期限切换，移动宽度布局正常。单条消息上限暂定默认 25 MiB（服务端 `MESSAGE_MAX_BYTES` 可覆盖），保留期限默认永久（30/90 天可选），大小上限数值待用户确认）
 8. 悬浮层与 Android 后台：窗口化游戏覆盖、前台服务、来电处理。
 
 ## 6. 待决策（尚未讨论或未定）
 
 - 语音端到端延迟、加入房间延迟、分享首帧延迟、内存/CPU 的具体验收数值。
 - 最低支持的系统版本（Windows / Android）。
-- 单条消息大小上限的具体数值。
+- 单条消息大小上限的具体数值（当前实现暂定默认 25 MiB，服务端 `MESSAGE_MAX_BYTES` 可覆盖，待用户确认）。
 - 服务端资源不足时“拒绝 / 排队 / 降级”的优先级与用户提示文案。
 - 举报处理流程的具体界面与状态流转。
 - 快捷键清单与悬浮层折叠形态。
@@ -223,3 +223,4 @@
 - 第 3 步 Android 语音接入：Rust Agora 模块拆分为 `src-tauri/src/agora/{mod.rs,native.rs,android.rs}`（Android 走 JNI 轮询 Kotlin `com.lume.client.AgoraVoice`，通过 `Context.getClassLoader().loadClass(...)` 解决原生线程 `FindClass` 找不到应用类的问题；JNI 异常转成可读错误）；Android 工程接入 `io.agora.rtc:voice-rtc-basic:4.6.4`，新增 `AgoraVoice.kt`、`LumeVoiceService.kt`（前台服务保活）、Manifest 权限与 `MainActivity.kt` 权限请求；登录页文案更新为“第 3 步 · 语音闭环”。Android x86_64 debug APK 构建、模拟器安装登录、加入语音到 Agora 返回 110 的失败路径验证通过，前台服务启动/停止正常。真实凭据下的通话仍未验证，Android 后台保活的实际长时表现待真实验证。
 - 第 4 步语音会话租约（2026-12-15 已完成服务端与客户端，真实通话下的租约替换待真实凭据）：服务端新增 `server/migrations/0002_voice_sessions.sql` 与 `GET /api/channels/:id/voice/state`、`POST /api/channels/:id/voice/leave`；`POST /api/channels/:id/token` 返回 `leaseId/replaced/leftChannelId`，Token 绑定当前登录设备会话（相同设备续签复用租约，新设备加入同频道替换旧租约，同账号切换频道自动离开旧频道）；退出登录、退出群组、被移出群组时清除语音租约，权限撤销后状态接口返回 403 `voice_revoked`。Rust `api.rs` / `commands.rs` 接入 `create_voice_state` / `voice_leave` 与 `VoiceSession` 的 `lease_id` / `replaced` / `left_channel_id` 字段，`voice_join` 重新加入时清理旧租约并启动后台租约监控（每 5 秒查询 `voice/state`，`replaced` / `expired` / `voice_revoked` 时结束本地语音并推送 `voiceLeaseEnded` 或 `unauthorized` 事件）；退出登录 / 退出群组 / 被移出时立即上报离开。服务端集成测试 14 步全部通过（含设备绑定、换设备替换、跨频道清理、权限撤销、登出与租约越权校验）；本地 API 实测同会话复用租约、另一登录替换旧租约、旧租约返回 `replaced`、离开后返回 `left`。因无真实 Agora 凭据，Windows/Android 客户端仅验证到加入失败（110）后的清理与界面提示，未能在真实语音会话中触发替换/撤销推送。
 - **UI 与交互对齐 Discord**（用户确认，2026-12-15 已完成桌面与移动端改版并验证）：采用最左群组图标栏（`GroupRail.vue`）、频道侧栏（`ChannelSidebar.vue`）、主内容区（`GroupPanel.vue`）、右侧成员列表的三栏 + 成员栏布局，底部用户面板包含静音/离开/退出等操作；新增 `src/discord.css` 作为 Discord 风格视觉层（覆盖认证页、弹窗、表单与按钮），删除旧的 `GroupSidebar.vue` 与 `VoiceDock.vue`。移动端（≤860px）为单列导航：群组栏 + 频道栏切换主内容区，顶部返回按钮回到频道栏，成员列表改为右侧抽屉；安全区适配加入底部 `max(env(safe-area-inset-bottom), 48px)` 兜底以避开 Android 三键导航栏（App 内容、弹窗底栏与 Toast 均已适配并实机验证）。Windows 桌面端已通过 CDP 实机验证：登录/登出、群组界面、邀请弹窗、加入语音（测试向量凭据下返回 110 并提示且保持空闲态）；Android x86_64 模拟器已验证登录、频道单列切换、成员抽屉、返回、加入语音失败提示与退出登录 Toast 位置。
+- 第 7 步 Android 复验与软键盘修复（2026-12-15）：`citro_test` x86_64 模拟器安装 debug APK，登录测试账号、进入频道、加载并发送文本消息成功；发现软键盘弹出时遮挡输入区，原因是 edge-to-edge 下 WebView 不随输入法缩小。修复：`src-tauri/gen/android/app/src/main/java/com/lume/client/MainActivity.kt` 在 `android.R.id.content` 上设置 `ViewCompat.setOnApplyWindowInsetsListener`，按 `max(0, ime.bottom - navigationBars.bottom)` 设置底部 padding（页面通过 safe-area 预留导航栏高度，只补足键盘多出的部分），键盘打开时 WebView 高度随输入法收缩、输入区保持可见，收起后 padding 归零；实测输入区紧贴键盘上方。移动端隐藏仅适用于物理键盘的“Enter 发送 · Shift+Enter 换行”提示（`discord.css` `.chat-composer-hint` 在移动断点 `display:none`），发送以发送按钮为准。

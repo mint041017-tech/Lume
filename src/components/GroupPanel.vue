@@ -15,6 +15,7 @@ import {
   type User,
 } from "../lib/api";
 import type { VoiceConnection, VoiceParticipantView } from "../lib/voice";
+import ChatPanel from "./ChatPanel.vue";
 import Icon from "./Icon.vue";
 import Modal from "./Modal.vue";
 
@@ -60,6 +61,9 @@ const channelBusy = ref(false);
 const confirmRemoveId = ref<string | null>(null);
 const confirmTransferId = ref<string | null>(null);
 const confirmLeave = ref(false);
+const showRetention = ref(false);
+const retentionDays = ref<number | null>(null);
+const retentionBusy = ref(false);
 
 const memberMenuId = ref<string | null>(null);
 const mobileMembersOpen = ref(false);
@@ -77,6 +81,8 @@ function resetLocal() {
   confirmRemoveId.value = null;
   confirmTransferId.value = null;
   confirmLeave.value = false;
+  showRetention.value = false;
+  retentionBusy.value = false;
   memberMenuId.value = null;
   mobileMembersOpen.value = false;
 }
@@ -103,6 +109,9 @@ const group = computed(() => props.detail?.group ?? null);
 const role = computed(() => group.value?.role ?? "member");
 const isOwner = computed(() => role.value === "owner");
 const isManager = computed(() => role.value === "owner" || role.value === "admin");
+const retentionLabel = computed(() =>
+  group.value?.retentionDays ? `${group.value.retentionDays} 天` : "永久",
+);
 
 const channels = computed(() => props.detail?.channels ?? []);
 const selectedChannel = computed(
@@ -373,6 +382,39 @@ function requestLeave() {
   confirmLeave.value = true;
 }
 
+function forwardToast(message: string, tone?: "ok" | "bad") {
+  emit("toast", message, tone);
+}
+
+function openRetention() {
+  if (!group.value || !isManager.value) return;
+  clearActionError();
+  retentionDays.value = group.value.retentionDays ?? null;
+  showRetention.value = true;
+}
+
+function closeRetention() {
+  if (retentionBusy.value) return;
+  showRetention.value = false;
+  clearActionError();
+}
+
+async function saveRetention() {
+  if (!group.value || retentionBusy.value) return;
+  retentionBusy.value = true;
+  clearActionError();
+  try {
+    await api.setRetention(group.value.id, retentionDays.value);
+    showRetention.value = false;
+    emit("toast", `消息保留期限已设为 ${retentionDays.value ? `${retentionDays.value} 天` : "永久"}`, "ok");
+    emit("refresh");
+  } catch (error) {
+    fail(error, "保存保留期限失败");
+  } finally {
+    retentionBusy.value = false;
+  }
+}
+
 async function leaveGroup() {
   if (!group.value || busy.value || isOwner.value) return;
   busy.value = true;
@@ -427,10 +469,21 @@ defineExpose({ openInvite, openCreateChannel, requestLeave });
           <h1>{{ selectedChannel?.name ?? group.name }}</h1>
           <span>
             {{ visibilityLabel(group.visibility) }}群组 · {{ group.memberCount }} 位成员
+            · 消息保留 {{ retentionLabel }}
             <em class="dc-head-role" :class="group.role">{{ roleLabel(group.role) }}</em>
           </span>
         </div>
         <div class="dc-head-actions">
+          <button
+            v-if="isManager"
+            class="dc-head-btn"
+            type="button"
+            title="消息保留期限"
+            @click="openRetention"
+          >
+            <Icon name="settings" :size="16" />
+            <span>保留</span>
+          </button>
           <button class="dc-head-btn" type="button" title="邀请好友" @click="openInvite">
             <Icon name="user-plus" :size="16" />
             <span>邀请</span>
@@ -450,7 +503,7 @@ defineExpose({ openInvite, openCreateChannel, requestLeave });
       </header>
 
       <p
-        v-if="actionError && !showChannelForm && !invite && !inviteBusy && !confirmLeave"
+        v-if="actionError && !showChannelForm && !invite && !inviteBusy && !confirmLeave && !showRetention"
         class="form-error dc-banner"
         role="alert"
       >
@@ -459,7 +512,17 @@ defineExpose({ openInvite, openCreateChannel, requestLeave });
 
       <div class="dc-body">
         <div class="dc-chat-col">
-          <div class="dc-feed">
+          <ChatPanel
+            v-if="selectedChannel"
+            :channel-id="selectedChannel.id"
+            :channel-name="selectedChannel.name"
+            :group="group"
+            :user="user"
+            :members="detail.members"
+            @toast="forwardToast"
+            @unauthorized="emit('unauthorized')"
+          >
+            <template #top>
             <section class="dc-welcome">
               <div class="dc-welcome-mark" aria-hidden="true">
                 <Icon name="hash" :size="32" />
@@ -562,29 +625,22 @@ defineExpose({ openInvite, openCreateChannel, requestLeave });
               </button>
             </section>
 
-            <section class="dc-events">
-              <h3>群组动态 <span>{{ eventViews.length }}</span></h3>
-              <ol v-if="eventViews.length">
-                <li v-for="event in eventViews" :key="event.id">
-                  <span class="dc-event-dot" aria-hidden="true"></span>
-                  <p>{{ event.text }}</p>
-                  <time>{{ formatDateTime(event.time) }}</time>
-                </li>
-              </ol>
-              <p v-else class="dc-empty-line">
-                还没有动态。成员通过邀请链接或公开搜索加入时会在这里显示系统消息。
-              </p>
-            </section>
-          </div>
-
-          <div class="dc-composer" aria-hidden="true">
-            <div class="dc-composer-box">
-              <button class="dc-composer-plus" type="button" disabled title="附件将在后续步骤接入">
-                <Icon name="plus" :size="18" />
-              </button>
-              <input type="text" disabled placeholder="文字聊天将在后续步骤接入" />
-            </div>
-            <p class="dc-composer-note">当前阶段：语音频道可用 · 文字消息尚未接入</p>
+            <details v-if="eventViews.length" class="dc-events-fold">
+              <summary>群组动态 <span>{{ eventViews.length }}</span></summary>
+              <section class="dc-events">
+                <ol>
+                  <li v-for="event in eventViews" :key="event.id">
+                    <span class="dc-event-dot" aria-hidden="true"></span>
+                    <p>{{ event.text }}</p>
+                    <time>{{ formatDateTime(event.time) }}</time>
+                  </li>
+                </ol>
+              </section>
+            </details>
+            </template>
+          </ChatPanel>
+          <div v-else class="dc-stage">
+            <p>该群组还没有频道，请先创建一个频道。</p>
           </div>
         </div>
 
@@ -767,6 +823,58 @@ defineExpose({ openInvite, openCreateChannel, requestLeave });
         </button>
         <button class="btn danger" type="button" :disabled="busy || isOwner" @click="leaveGroup">
           {{ busy ? "退出中…" : "确认退出" }}
+        </button>
+      </template>
+    </Modal>
+
+    <Modal
+      v-if="showRetention && group && isManager"
+      title="消息保留期限"
+      subtitle="到期后自动清理该群组的历史消息正文、搜索索引与附件，引用中会显示「消息已过期」。"
+      @close="closeRetention"
+    >
+      <div class="retention-options">
+        <button
+          type="button"
+          class="retention-option"
+          :class="{ active: retentionDays === 30 }"
+          :disabled="retentionBusy"
+          @click="retentionDays = 30"
+        >
+          <strong>30 天</strong>
+          <span>保留最近 30 天的消息与附件</span>
+        </button>
+        <button
+          type="button"
+          class="retention-option"
+          :class="{ active: retentionDays === 90 }"
+          :disabled="retentionBusy"
+          @click="retentionDays = 90"
+        >
+          <strong>90 天</strong>
+          <span>保留最近 90 天的消息与附件</span>
+        </button>
+        <button
+          type="button"
+          class="retention-option"
+          :class="{ active: retentionDays === null }"
+          :disabled="retentionBusy"
+          @click="retentionDays = null"
+        >
+          <strong>永久</strong>
+          <span>不自动清理历史消息</span>
+        </button>
+      </div>
+      <p class="hint">
+        保存后会立即清理已经超过新期限的历史消息，且无法恢复；其他成员下次打开频道时生效。
+      </p>
+      <p v-if="actionError" class="form-error" role="alert">{{ actionError }}</p>
+      <template #footer>
+        <button class="btn ghost" type="button" :disabled="retentionBusy" @click="closeRetention">
+          取消
+        </button>
+        <button class="btn primary" type="button" :disabled="retentionBusy" @click="saveRetention">
+          {{ retentionBusy ? "保存中…" : "保存" }}
         </button>
       </template>
     </Modal>

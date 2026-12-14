@@ -6,14 +6,20 @@ import assert from "node:assert/strict";
 const BASE = process.env.LUME_API_BASE ?? "http://127.0.0.1:8787";
 const runId = Date.now().toString(36);
 
-async function api(method, path, { token, body } = {}) {
+async function api(method, path, { token, body, form } = {}) {
   const headers = {};
   if (token) headers.authorization = `Bearer ${token}`;
-  if (body !== undefined) headers["content-type"] = "application/json";
+  let payload;
+  if (form !== undefined) {
+    payload = form;
+  } else if (body !== undefined) {
+    headers["content-type"] = "application/json";
+    payload = JSON.stringify(body);
+  }
   const response = await fetch(`${BASE}${path}`, {
     method,
     headers,
-    body: body === undefined ? undefined : JSON.stringify(body),
+    body: payload,
   });
   const text = await response.text();
   let data = null;
@@ -561,6 +567,353 @@ async function main() {
     r = await api("GET", `/api/channels/${channel2}/voice/state?leaseId=${leaseHelper}`, { token: helperToken2 });
     assert.equal(r.status, 200);
     assert.deepEqual(r.data, { active: false, reason: "left" });
+  });
+
+  await step("文字聊天：发送、引用、校验与非成员隔离", async () => {
+    const chatOwner = {
+      username: shortName("chatown"),
+      password: "ChatOwner_2026!",
+      displayName: "聊天群主",
+    };
+    const chatMember = {
+      username: shortName("chatmem"),
+      password: "ChatMember_2026!",
+      displayName: "聊天成员",
+    };
+    const chatOutsider = {
+      username: shortName("chatout"),
+      password: "ChatOutsider_2026!",
+      displayName: "局外人",
+    };
+    let r = await api("POST", "/api/auth/register", { body: chatOwner });
+    assert.equal(r.status, 201);
+    state.chatOwnerToken = r.data.token;
+    state.chatOwnerId = r.data.user.id;
+    r = await api("POST", "/api/auth/register", { body: chatMember });
+    assert.equal(r.status, 201);
+    state.chatMemberToken = r.data.token;
+    state.chatMemberId = r.data.user.id;
+    r = await api("POST", "/api/auth/register", { body: chatOutsider });
+    assert.equal(r.status, 201);
+    state.chatOutsiderToken = r.data.token;
+
+    r = await api("GET", "/api/config");
+    assert.equal(r.status, 200);
+    assert.equal(r.data.messageMaxChars, 4000);
+    assert.ok(r.data.messageMaxBytes >= 1024);
+    assert.deepEqual(r.data.retentionOptions, [30, 90]);
+
+    r = await api("POST", "/api/groups", {
+      token: state.chatOwnerToken,
+      body: { name: "聊天测试群", retentionDays: 30 },
+    });
+    assert.equal(r.status, 201, JSON.stringify(r.data));
+    assert.equal(r.data.group.retentionDays, 30);
+    state.chatGroupId = r.data.group.id;
+
+    r = await api("POST", `/api/groups/${state.chatGroupId}/invites`, {
+      token: state.chatOwnerToken,
+    });
+    assert.equal(r.status, 201);
+    r = await api("POST", `/api/invites/${r.data.invite.code}/redeem`, {
+      token: state.chatMemberToken,
+    });
+    assert.equal(r.status, 200);
+
+    r = await api("GET", `/api/groups/${state.chatGroupId}`, { token: state.chatOwnerToken });
+    assert.equal(r.status, 200);
+    state.chatChannelId = r.data.channels[0].id;
+    const channelPath = `/api/channels/${state.chatChannelId}/messages`;
+
+    r = await api("GET", channelPath);
+    assert.equal(r.status, 401);
+    r = await api("GET", channelPath, { token: state.chatOutsiderToken });
+    assert.equal(r.status, 404);
+    assert.equal(r.data.error.code, "channel_not_found");
+    r = await api("POST", channelPath, {
+      token: state.chatOutsiderToken,
+      body: { content: "我不在群里" },
+    });
+    assert.equal(r.status, 404);
+
+    r = await api("POST", channelPath, { token: state.chatOwnerToken, body: { content: "" } });
+    assert.equal(r.status, 400);
+    r = await api("POST", channelPath, {
+      token: state.chatOwnerToken,
+      body: { content: "x".repeat(4001) },
+    });
+    assert.equal(r.status, 400);
+
+    r = await api("POST", channelPath, {
+      token: state.chatOwnerToken,
+      body: { content: "第一条消息" },
+    });
+    assert.equal(r.status, 201);
+    const first = r.data.message;
+    state.chatFirstMessageId = first.id;
+    assert.equal(first.kind, "user");
+    assert.equal(first.content, "第一条消息");
+    assert.equal(first.author.id, state.chatOwnerId);
+    assert.equal(first.author.displayName, "聊天群主");
+    assert.equal(first.channelId, state.chatChannelId);
+    assert.equal(first.groupId, state.chatGroupId);
+    assert.equal(first.replyTo, null);
+    assert.deepEqual(first.attachments, []);
+    assert.equal(typeof first.createdAt, "number");
+
+    r = await api("POST", channelPath, {
+      token: state.chatMemberToken,
+      body: { content: "收到，引用第一条", replyToId: first.id },
+    });
+    assert.equal(r.status, 201);
+    const reply = r.data.message;
+    state.chatReplyId = reply.id;
+    assert.equal(reply.replyTo.id, first.id);
+    assert.equal(reply.replyTo.expired, false);
+    assert.equal(reply.replyTo.authorName, "聊天群主");
+    assert.equal(reply.replyTo.preview, "第一条消息");
+    assert.equal(reply.replyTo.createdAt, first.createdAt);
+
+    r = await api("POST", channelPath, {
+      token: state.chatMemberToken,
+      body: { content: "引用不存在的消息", replyToId: "00000000-0000-0000-0000-000000000000" },
+    });
+    assert.equal(r.status, 404);
+    assert.equal(r.data.error.code, "reply_not_found");
+  });
+
+  await step("聊天分页游标、搜索与发送者/时间筛选", async () => {
+    const channelPath = `/api/channels/${state.chatChannelId}/messages`;
+    const sent = [];
+    for (let index = 3; index <= 7; index += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 5));
+      const token = index % 2 === 1 ? state.chatOwnerToken : state.chatMemberToken;
+      const r = await api("POST", channelPath, {
+        token,
+        body: { content: `分页消息 ${index}` },
+      });
+      assert.equal(r.status, 201);
+      sent.push(r.data.message);
+    }
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    let r = await api("POST", channelPath, {
+      token: state.chatOwnerToken,
+      body: { content: "折扣 100% 到了" },
+    });
+    assert.equal(r.status, 201);
+    const percentMessage = r.data.message;
+
+    r = await api("GET", `${channelPath}?limit=2`, { token: state.chatOwnerToken });
+    assert.equal(r.status, 200);
+    assert.equal(r.data.messages.length, 2);
+    assert.deepEqual(
+      r.data.messages.map((message) => message.content),
+      ["分页消息 7", "折扣 100% 到了"],
+    );
+    assert.equal(r.data.hasMore, true);
+    assert.equal(r.data.nextCursor, r.data.messages[0].id);
+    const latestPage = r.data.messages;
+
+    r = await api("GET", `${channelPath}?limit=2&before=${latestPage[0].id}`, {
+      token: state.chatOwnerToken,
+    });
+    assert.equal(r.status, 200);
+    assert.equal(r.data.messages.length, 2);
+    assert.equal(r.data.messages[0].content, "分页消息 5");
+    assert.equal(r.data.messages[1].content, "分页消息 6");
+    assert.equal(r.data.hasMore, true);
+    assert.equal(r.data.nextCursor, r.data.messages[0].id);
+
+    r = await api("GET", `${channelPath}?limit=2&after=${state.chatFirstMessageId}`, {
+      token: state.chatOwnerToken,
+    });
+    assert.equal(r.status, 200);
+    assert.deepEqual(
+      r.data.messages.map((message) => message.content),
+      ["收到，引用第一条", "分页消息 3"],
+    );
+    assert.equal(r.data.nextCursor, null);
+    assert.equal(r.data.hasMore, true);
+
+    r = await api("GET", `${channelPath}?limit=2&after=${sent[4].id}`, {
+      token: state.chatOwnerToken,
+    });
+    assert.equal(r.status, 200);
+    assert.deepEqual(
+      r.data.messages.map((message) => message.content),
+      ["折扣 100% 到了"],
+    );
+    assert.equal(r.data.hasMore, false);
+
+    r = await api("GET", `${channelPath}?before=${state.chatFirstMessageId}&after=${state.chatFirstMessageId}`, {
+      token: state.chatOwnerToken,
+    });
+    assert.equal(r.status, 400);
+    r = await api("GET", `${channelPath}?before=missing`, { token: state.chatOwnerToken });
+    assert.equal(r.status, 400);
+    assert.equal(r.data.error.code, "invalid_cursor");
+
+    r = await api("GET", `${channelPath}?q=${encodeURIComponent("分页消息")}&limit=50`, {
+      token: state.chatOwnerToken,
+    });
+    assert.equal(r.status, 200);
+    assert.deepEqual(
+      r.data.messages.map((message) => message.content),
+      ["分页消息 3", "分页消息 4", "分页消息 5", "分页消息 6", "分页消息 7"],
+    );
+
+    r = await api(
+      "GET",
+      `${channelPath}?q=${encodeURIComponent("分页消息")}&authorId=${state.chatOwnerId}&limit=50`,
+      { token: state.chatOwnerToken },
+    );
+    assert.equal(r.status, 200);
+    assert.deepEqual(
+      r.data.messages.map((message) => message.content),
+      ["分页消息 3", "分页消息 5", "分页消息 7"],
+    );
+
+    r = await api("GET", `${channelPath}?q=${encodeURIComponent("%")}&limit=50`, {
+      token: state.chatOwnerToken,
+    });
+    assert.equal(r.status, 200);
+    assert.deepEqual(
+      r.data.messages.map((message) => message.id),
+      [percentMessage.id],
+    );
+
+    r = await api(
+      "GET",
+      `${channelPath}?from=${sent[1].createdAt}&to=${sent[3].createdAt}&limit=50`,
+      { token: state.chatOwnerToken },
+    );
+    assert.equal(r.status, 200);
+    assert.deepEqual(
+      r.data.messages.map((message) => message.content),
+      ["分页消息 4", "分页消息 5", "分页消息 6"],
+    );
+  });
+
+  await step("附件：multipart 上传、引用预览、组成员下载与越权拒绝", async () => {
+    const channelPath = `/api/channels/${state.chatChannelId}/messages`;
+    const blob = new Blob(["hello lume 附件"], { type: "text/plain" });
+    const form = new FormData();
+    form.append("content", "看看这个文件");
+    form.append("replyToId", state.chatFirstMessageId);
+    form.append("files", blob, "测试 文件.txt");
+    let r = await api("POST", channelPath, {
+      token: state.chatMemberToken,
+      form,
+    });
+    assert.equal(r.status, 201, JSON.stringify(r.data));
+    const fileMessage = r.data.message;
+    state.chatFileMessageId = fileMessage.id;
+    assert.equal(fileMessage.content, "看看这个文件");
+    assert.equal(fileMessage.attachments.length, 1);
+    const attachment = fileMessage.attachments[0];
+    state.chatAttachmentId = attachment.id;
+    assert.equal(attachment.fileName, "测试 文件.txt");
+    assert.equal(attachment.contentType, "text/plain");
+    assert.equal(attachment.sizeBytes, blob.size);
+    assert.equal(fileMessage.replyTo.id, state.chatFirstMessageId);
+    assert.equal(fileMessage.replyTo.preview, "第一条消息");
+
+    const download = await fetch(`${BASE}/api/attachments/${attachment.id}`, {
+      headers: { authorization: `Bearer ${state.chatMemberToken}` },
+    });
+    assert.equal(download.status, 200);
+    assert.equal(await download.text(), "hello lume 附件");
+    assert.match(download.headers.get("content-type") ?? "", /text\/plain/);
+    assert.match(download.headers.get("content-disposition") ?? "", /^attachment;/);
+    assert.match(download.headers.get("content-disposition") ?? "", /filename\*=UTF-8''/);
+    assert.equal(download.headers.get("cache-control"), "private, no-store");
+
+    const denied = await fetch(`${BASE}/api/attachments/${attachment.id}`, {
+      headers: { authorization: `Bearer ${state.chatOutsiderToken}` },
+    });
+    assert.equal(denied.status, 404);
+    const anonymous = await fetch(`${BASE}/api/attachments/${attachment.id}`);
+    assert.equal(anonymous.status, 401);
+
+    const onlyFileForm = new FormData();
+    onlyFileForm.append(
+      "files",
+      new Blob([new Uint8Array([1, 2, 3, 4])], { type: "application/octet-stream" }),
+      "binary.bin",
+    );
+    r = await api("POST", channelPath, {
+      token: state.chatOwnerToken,
+      form: onlyFileForm,
+    });
+    assert.equal(r.status, 201);
+    const onlyFileMessage = r.data.message;
+    assert.equal(onlyFileMessage.content, "");
+    assert.equal(onlyFileMessage.attachments.length, 1);
+    assert.equal(onlyFileMessage.attachments[0].fileName, "binary.bin");
+
+    r = await api("POST", channelPath, {
+      token: state.chatOwnerToken,
+      body: { content: "引用纯附件消息", replyToId: onlyFileMessage.id },
+    });
+    assert.equal(r.status, 201);
+    assert.equal(r.data.message.replyTo.preview, "[附件]");
+
+    const emptyForm = new FormData();
+    emptyForm.append(
+      "files",
+      new Blob([new Uint8Array([])], { type: "text/plain" }),
+      "empty.txt",
+    );
+    r = await api("POST", channelPath, { token: state.chatOwnerToken, form: emptyForm });
+    assert.equal(r.status, 400);
+    assert.equal(r.data.error.code, "validation_error");
+
+    const emptyWithText = new FormData();
+    emptyWithText.append("content", "有文字但附件为空");
+    emptyWithText.append(
+      "files",
+      new Blob([new Uint8Array([])], { type: "text/plain" }),
+      "empty2.txt",
+    );
+    r = await api("POST", channelPath, { token: state.chatOwnerToken, form: emptyWithText });
+    assert.equal(r.status, 400);
+  });
+
+  await step("消息保留期限：权限、取值校验与立即清理已过期消息", async () => {
+    const path = `/api/groups/${state.chatGroupId}/retention`;
+    let r = await api("POST", path, {
+      token: state.chatMemberToken,
+      body: { retentionDays: 90 },
+    });
+    assert.equal(r.status, 403);
+    assert.equal(r.data.error.code, "forbidden");
+
+    r = await api("POST", path, {
+      token: state.chatOwnerToken,
+      body: { retentionDays: 7 },
+    });
+    assert.equal(r.status, 400);
+    assert.equal(r.data.error.code, "validation_error");
+
+    r = await api("POST", path, { token: state.chatOwnerToken, body: {} });
+    assert.equal(r.status, 400);
+
+    r = await api("POST", path, {
+      token: state.chatOwnerToken,
+      body: { retentionDays: 90 },
+    });
+    assert.equal(r.status, 200);
+    assert.equal(r.data.group.retentionDays, 90);
+
+    r = await api("GET", `/api/groups/${state.chatGroupId}`, { token: state.chatOwnerToken });
+    assert.equal(r.data.group.retentionDays, 90);
+
+    r = await api("POST", path, {
+      token: state.chatOwnerToken,
+      body: { retentionDays: null },
+    });
+    assert.equal(r.status, 200);
+    assert.equal(r.data.group.retentionDays, null);
   });
 
   await step("退出登录后令牌失效", async () => {

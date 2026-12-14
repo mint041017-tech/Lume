@@ -8,11 +8,13 @@ import { buildRtcToken, validateAgoraCredentials } from "./agora_token";
 
 export interface Env {
   DB: D1Database;
+  FILES?: R2Bucket;
   MAX_GROUPS_PER_USER?: string;
   AUTH_TOKEN_TTL_DAYS?: string;
   AGORA_APP_ID?: string;
   AGORA_APP_CERTIFICATE?: string;
   AGORA_TOKEN_TTL_SECONDS?: string;
+  MESSAGE_MAX_BYTES?: string;
 }
 
 type Role = "owner" | "admin" | "member";
@@ -79,6 +81,21 @@ function tokenTtlMs(env: Env): number {
 
 function agoraTokenTtlSeconds(env: Env): number {
   return Math.min(envInt(env.AGORA_TOKEN_TTL_SECONDS, 3600), 24 * 60 * 60);
+}
+
+const MESSAGE_MAX_CHARS = 4000;
+const MESSAGE_PAGE_DEFAULT = 30;
+const MESSAGE_PAGE_MAX = 50;
+
+function messageMaxBytes(env: Env): number {
+  return envInt(env.MESSAGE_MAX_BYTES, 25 * 1024 * 1024);
+}
+
+function parseRetentionDays(value: unknown): number | null {
+  if (value === undefined || value === null || value === "" || value === "forever") return null;
+  const parsed = typeof value === "string" ? Number.parseInt(value, 10) : value;
+  if (parsed === 30 || parsed === 90) return parsed;
+  throw new HttpError(400, "validation_error", "消息保留期限只能是 30 天、90 天或永久");
 }
 
 // ---------------------------------------------------------------------------
@@ -326,7 +343,7 @@ async function requireMember(
   userId: string,
 ): Promise<{ role: Role; group: GroupRow }> {
   const group = await env.DB.prepare(
-    "SELECT id, name, description, visibility, owner_id, created_at FROM groups WHERE id = ?",
+    "SELECT id, name, description, visibility, owner_id, created_at, retention_days FROM groups WHERE id = ?",
   )
     .bind(groupId)
     .first<GroupRow>();
@@ -389,6 +406,7 @@ interface GroupRow {
   visibility: Visibility;
   owner_id: string;
   created_at: number;
+  retention_days: number | null;
 }
 
 async function groupSummary(
@@ -397,7 +415,7 @@ async function groupSummary(
   userId: string,
 ): Promise<Record<string, unknown>> {
   const row = await env.DB.prepare(
-    `SELECT g.id, g.name, g.description, g.visibility, g.owner_id, g.created_at,
+    `SELECT g.id, g.name, g.description, g.visibility, g.owner_id, g.created_at, g.retention_days,
             gm.role, gm.joined_at,
             (SELECT COUNT(*) FROM group_members m2 WHERE m2.group_id = g.id) AS member_count,
             (SELECT COUNT(*) FROM channels c WHERE c.group_id = g.id) AS channel_count
@@ -412,6 +430,7 @@ async function groupSummary(
       visibility: Visibility;
       owner_id: string;
       created_at: number;
+      retention_days: number | null;
       role: Role;
       joined_at: number;
       member_count: number;
@@ -431,6 +450,7 @@ async function groupSummary(
     channelCount: row.channel_count,
     joinedAt: row.joined_at,
     createdAt: row.created_at,
+    retentionDays: row.retention_days,
   };
 }
 
@@ -463,6 +483,527 @@ async function addSystemMessage(
 
 function escapeLike(value: string): string {
   return value.replace(/[\\%_]/g, (char) => `\\${char}`);
+}
+
+// ---------------------------------------------------------------------------
+// 文字聊天、引用、附件与保留期限（第 7 步）
+// ---------------------------------------------------------------------------
+
+interface ChannelRow {
+  id: string;
+  group_id: string;
+  name: string;
+}
+
+interface MessageQueryRow {
+  id: string;
+  group_id: string;
+  channel_id: string;
+  author_id: string | null;
+  kind: "user" | "system";
+  content: string;
+  created_at: number;
+  reply_to_id: string | null;
+  expired_at: number | null;
+  author_name: string | null;
+  author_username: string | null;
+  reply_id: string | null;
+  reply_kind: string | null;
+  reply_content: string | null;
+  reply_expired_at: number | null;
+  reply_created_at: number | null;
+  reply_author_name: string | null;
+}
+
+interface AttachmentRow {
+  id: string;
+  message_id: string;
+  file_name: string;
+  content_type: string;
+  size_bytes: number;
+}
+
+const MESSAGE_SELECT = `
+  SELECT m.id, m.group_id, m.channel_id, m.author_id, m.kind, m.content, m.created_at,
+         m.reply_to_id, m.expired_at,
+         u.display_name AS author_name, u.username AS author_username,
+         r.id AS reply_id, r.kind AS reply_kind, r.content AS reply_content,
+         r.expired_at AS reply_expired_at, r.created_at AS reply_created_at,
+         ru.display_name AS reply_author_name
+    FROM messages m
+    LEFT JOIN users u ON u.id = m.author_id
+    LEFT JOIN messages r ON r.id = m.reply_to_id
+    LEFT JOIN users ru ON ru.id = r.author_id`;
+
+async function requireChannel(
+  env: Env,
+  channelId: string,
+  userId: string,
+): Promise<{ channel: ChannelRow; role: Role; group: GroupRow }> {
+  const channel = await env.DB.prepare(
+    "SELECT id, group_id, name FROM channels WHERE id = ?",
+  )
+    .bind(channelId)
+    .first<ChannelRow>();
+  if (!channel) {
+    throw new HttpError(404, "channel_not_found", "频道不存在或你没有访问权限");
+  }
+  try {
+    const membership = await requireMember(env, channel.group_id, userId);
+    return { channel, ...membership };
+  } catch (error) {
+    if (error instanceof HttpError && error.status === 404) {
+      throw new HttpError(404, "channel_not_found", "频道不存在或你没有访问权限");
+    }
+    throw error;
+  }
+}
+
+function safeJson(content: string): unknown {
+  try {
+    return JSON.parse(content);
+  } catch {
+    return null;
+  }
+}
+
+function truncatePreview(content: string, max = 140): string {
+  const normalized = content.replace(/\s+/g, " ").trim();
+  return normalized.length > max ? `${normalized.slice(0, max)}…` : normalized;
+}
+
+function messageDto(row: MessageQueryRow, attachments: AttachmentRow[]): Record<string, unknown> {
+  let replyTo: Record<string, unknown> | null = null;
+  if (row.reply_to_id) {
+    if (row.reply_id === null || row.reply_expired_at !== null) {
+      replyTo = { id: row.reply_to_id, expired: true };
+    } else {
+      replyTo = {
+        id: row.reply_to_id,
+        expired: false,
+        authorName: row.reply_author_name,
+        preview:
+          row.reply_kind === "system"
+            ? "系统消息"
+            : truncatePreview(row.reply_content ?? "") || "[附件]",
+        createdAt: row.reply_created_at,
+      };
+    }
+  }
+  return {
+    id: row.id,
+    channelId: row.channel_id,
+    groupId: row.group_id,
+    kind: row.kind,
+    content: row.kind === "user" ? row.content : null,
+    system: row.kind === "system" ? safeJson(row.content) : null,
+    author: row.author_id
+      ? {
+          id: row.author_id,
+          username: row.author_username ?? "",
+          displayName: row.author_name ?? "",
+        }
+      : null,
+    replyTo,
+    attachments: attachments.map((attachment) => ({
+      id: attachment.id,
+      fileName: attachment.file_name,
+      contentType: attachment.content_type,
+      sizeBytes: attachment.size_bytes,
+    })),
+    createdAt: row.created_at,
+  };
+}
+
+async function attachmentsByMessage(
+  env: Env,
+  messageIds: string[],
+): Promise<Map<string, AttachmentRow[]>> {
+  const result = new Map<string, AttachmentRow[]>();
+  if (messageIds.length === 0) return result;
+  const placeholders = messageIds.map(() => "?").join(", ");
+  const rows = await env.DB.prepare(
+    `SELECT id, message_id, file_name, content_type, size_bytes
+       FROM attachments WHERE message_id IN (${placeholders})
+      ORDER BY created_at ASC, rowid ASC`,
+  )
+    .bind(...messageIds)
+    .all<AttachmentRow>();
+  for (const row of rows.results ?? []) {
+    const list = result.get(row.message_id) ?? [];
+    list.push(row);
+    result.set(row.message_id, list);
+  }
+  return result;
+}
+
+async function getMessageById(env: Env, messageId: string): Promise<Record<string, unknown> | null> {
+  const row = await env.DB.prepare(`${MESSAGE_SELECT} WHERE m.id = ?`)
+    .bind(messageId)
+    .first<MessageQueryRow>();
+  if (!row) return null;
+  const attachments = await attachmentsByMessage(env, [row.id]);
+  return messageDto(row, attachments.get(row.id) ?? []);
+}
+
+async function cleanupGroupMessages(
+  env: Env,
+  groupId: string,
+  retentionDays: number,
+): Promise<void> {
+  const cutoff = Date.now() - retentionDays * 24 * 60 * 60 * 1000;
+  for (;;) {
+    const expired = await env.DB.prepare(
+      "SELECT id FROM messages WHERE group_id = ? AND created_at < ? AND expired_at IS NULL LIMIT 200",
+    )
+      .bind(groupId, cutoff)
+      .all<{ id: string }>();
+    const ids = (expired.results ?? []).map((row) => row.id);
+    if (ids.length === 0) break;
+    const placeholders = ids.map(() => "?").join(", ");
+    const attachments = await env.DB.prepare(
+      `SELECT storage_key FROM attachments WHERE message_id IN (${placeholders})`,
+    )
+      .bind(...ids)
+      .all<{ storage_key: string }>();
+    const keys = (attachments.results ?? []).map((row) => row.storage_key);
+    if (env.FILES && keys.length > 0) {
+      await env.FILES.delete(keys);
+    }
+    await env.DB.batch([
+      env.DB.prepare(`DELETE FROM attachments WHERE message_id IN (${placeholders})`).bind(...ids),
+      env.DB.prepare(
+        `UPDATE messages SET content = '', expired_at = ? WHERE id IN (${placeholders})`,
+      ).bind(Date.now(), ...ids),
+    ]);
+    if (ids.length < 200) break;
+  }
+}
+
+async function applyGroupRetention(env: Env, groupId: string): Promise<void> {
+  const row = await env.DB.prepare("SELECT retention_days FROM groups WHERE id = ?")
+    .bind(groupId)
+    .first<{ retention_days: number | null }>();
+  if (row && row.retention_days !== null) {
+    await cleanupGroupMessages(env, groupId, row.retention_days);
+  }
+}
+
+async function handleGetConfig(env: Env): Promise<Response> {
+  return json({
+    messageMaxBytes: messageMaxBytes(env),
+    messageMaxChars: MESSAGE_MAX_CHARS,
+    retentionOptions: [30, 90],
+  });
+}
+
+async function handleListMessages(
+  request: Request,
+  env: Env,
+  channelId: string,
+  url: URL,
+): Promise<Response> {
+  const auth = await authenticate(request, env);
+  const { channel } = await requireChannel(env, channelId, auth.user.id);
+  await applyGroupRetention(env, channel.group_id);
+
+  const limitRaw = Number.parseInt(url.searchParams.get("limit") ?? "", 10);
+  const limit = Number.isFinite(limitRaw)
+    ? Math.min(Math.max(limitRaw, 1), MESSAGE_PAGE_MAX)
+    : MESSAGE_PAGE_DEFAULT;
+  const before = url.searchParams.get("before");
+  const after = url.searchParams.get("after");
+  if (before && after) {
+    throw new HttpError(400, "validation_error", "before 与 after 不能同时使用");
+  }
+  const q = (url.searchParams.get("q") ?? "").trim();
+  if (q.length > 100) {
+    throw new HttpError(400, "validation_error", "搜索关键词过长");
+  }
+  const authorId = (url.searchParams.get("authorId") ?? "").trim();
+  const from = Number.parseInt(url.searchParams.get("from") ?? "", 10);
+  const to = Number.parseInt(url.searchParams.get("to") ?? "", 10);
+
+  const where: string[] = ["m.channel_id = ?", "m.expired_at IS NULL"];
+  const binds: unknown[] = [channelId];
+  if (q) {
+    where.push("m.kind = 'user'", "m.content LIKE ? ESCAPE '\\'");
+    binds.push(`%${escapeLike(q)}%`);
+  }
+  if (authorId) {
+    where.push("m.author_id = ?");
+    binds.push(authorId);
+  }
+  if (Number.isFinite(from)) {
+    where.push("m.created_at >= ?");
+    binds.push(from);
+  }
+  if (Number.isFinite(to)) {
+    where.push("m.created_at <= ?");
+    binds.push(to);
+  }
+
+  let cursorRow: { created_at: number; rid: number } | null = null;
+  const cursorId = before ?? after;
+  if (cursorId) {
+    cursorRow =
+      (await env.DB.prepare(
+        "SELECT created_at, rowid AS rid FROM messages WHERE id = ? AND channel_id = ?",
+      )
+        .bind(cursorId, channelId)
+        .first<{ created_at: number; rid: number }>()) ?? null;
+    if (!cursorRow) {
+      throw new HttpError(400, "invalid_cursor", "分页游标无效");
+    }
+  }
+
+  let orderSql: string;
+  if (after && cursorRow) {
+    where.push("(m.created_at > ? OR (m.created_at = ? AND m.rowid > ?))");
+    binds.push(cursorRow.created_at, cursorRow.created_at, cursorRow.rid);
+    orderSql = "ORDER BY m.created_at ASC, m.rowid ASC";
+  } else if (before && cursorRow) {
+    where.push("(m.created_at < ? OR (m.created_at = ? AND m.rowid < ?))");
+    binds.push(cursorRow.created_at, cursorRow.created_at, cursorRow.rid);
+    orderSql = "ORDER BY m.created_at DESC, m.rowid DESC";
+  } else {
+    orderSql = "ORDER BY m.created_at DESC, m.rowid DESC";
+  }
+
+  const rows = await env.DB.prepare(
+    `${MESSAGE_SELECT} WHERE ${where.join(" AND ")} ${orderSql} LIMIT ?`,
+  )
+    .bind(...binds, limit + 1)
+    .all<MessageQueryRow>();
+  const raw = rows.results ?? [];
+  const hasMore = raw.length > limit;
+  let page = raw.slice(0, limit);
+  let nextCursor: string | null = null;
+  if (!after) {
+    page = page.reverse();
+    if (hasMore && page.length > 0) nextCursor = page[0].id;
+  }
+  const attachments = await attachmentsByMessage(
+    env,
+    page.map((row) => row.id),
+  );
+  return json({
+    messages: page.map((row) => messageDto(row, attachments.get(row.id) ?? [])),
+    nextCursor,
+    hasMore,
+  });
+}
+
+async function handleSendMessage(
+  request: Request,
+  env: Env,
+  channelId: string,
+): Promise<Response> {
+  const auth = await authenticate(request, env);
+  const { channel } = await requireChannel(env, channelId, auth.user.id);
+  await applyGroupRetention(env, channel.group_id);
+
+  let content = "";
+  let replyToId = "";
+  let files: File[] = [];
+  const contentType = (request.headers.get("content-type") ?? "").toLowerCase();
+  if (contentType.startsWith("multipart/form-data")) {
+    const form = await request.formData();
+    const rawContent = form.get("content");
+    const rawReply = form.get("replyToId");
+    content = typeof rawContent === "string" ? rawContent.trim() : "";
+    replyToId = typeof rawReply === "string" ? rawReply.trim() : "";
+    const entries = (form as unknown as { getAll(name: string): unknown[] }).getAll("files");
+    files = entries.filter(
+      (item): item is File =>
+        typeof item === "object" &&
+        item !== null &&
+        typeof (item as File).arrayBuffer === "function",
+    );
+  } else {
+    const body = await readJson(request);
+    content = typeof body.content === "string" ? body.content.trim() : "";
+    replyToId = typeof body.replyToId === "string" ? body.replyToId.trim() : "";
+  }
+
+  if (!content && files.length === 0) {
+    throw new HttpError(400, "validation_error", "消息不能为空");
+  }
+  if (files.some((file) => file.size === 0)) {
+    throw new HttpError(400, "validation_error", "不能上传空文件");
+  }
+  if (content.length > MESSAGE_MAX_CHARS) {
+    throw new HttpError(400, "validation_error", `消息长度不能超过 ${MESSAGE_MAX_CHARS} 个字符`);
+  }
+  if (replyToId) {
+    const target = await env.DB.prepare(
+      "SELECT id FROM messages WHERE id = ? AND channel_id = ? AND expired_at IS NULL",
+    )
+      .bind(replyToId, channelId)
+      .first<{ id: string }>();
+    if (!target) {
+      throw new HttpError(404, "reply_not_found", "引用的消息不存在或已过期");
+    }
+  }
+
+  const maxBytes = messageMaxBytes(env);
+  let totalBytes = new TextEncoder().encode(content).byteLength;
+  for (const file of files) totalBytes += file.size;
+  if (totalBytes > maxBytes) {
+    throw new HttpError(413, "message_too_large", "单条消息超过大小上限", { maxBytes });
+  }
+  if (files.length > 0 && !env.FILES) {
+    throw new HttpError(503, "file_storage_not_configured", "文件存储尚未配置");
+  }
+
+  const now = Date.now();
+  const messageId = crypto.randomUUID();
+  const uploadedKeys: string[] = [];
+  const attachmentRows: Array<{
+    id: string;
+    fileName: string;
+    contentType: string;
+    sizeBytes: number;
+    storageKey: string;
+  }> = [];
+  try {
+    for (const file of files) {
+      const id = crypto.randomUUID();
+      const fileName =
+        (file.name || "file").replace(/[\u0000-\u001f\\/]/g, "_").trim().slice(0, 200) || "file";
+      const fileType = (file.type || "application/octet-stream").slice(0, 120);
+      const bytes = await file.arrayBuffer();
+      if (bytes.byteLength === 0) continue;
+      const storageKey = `attachments/${channel.group_id}/${channelId}/${messageId}/${id}`;
+      if (env.FILES) {
+        await env.FILES.put(storageKey, bytes, {
+          httpMetadata: { contentType: fileType },
+          customMetadata: { fileName, messageId },
+        });
+        uploadedKeys.push(storageKey);
+      }
+      attachmentRows.push({
+        id,
+        fileName,
+        contentType: fileType,
+        sizeBytes: bytes.byteLength,
+        storageKey,
+      });
+    }
+    const statements = [
+      env.DB.prepare(
+        `INSERT INTO messages (id, group_id, channel_id, author_id, kind, content, created_at, reply_to_id)
+         VALUES (?, ?, ?, ?, 'user', ?, ?, ?)`,
+      ).bind(
+        messageId,
+        channel.group_id,
+        channelId,
+        auth.user.id,
+        content,
+        now,
+        replyToId || null,
+      ),
+      env.DB.prepare(
+        "UPDATE group_members SET last_active_at = ? WHERE group_id = ? AND user_id = ?",
+      ).bind(now, channel.group_id, auth.user.id),
+      ...attachmentRows.map((attachment) =>
+        env.DB.prepare(
+          `INSERT INTO attachments (id, message_id, group_id, channel_id, uploader_id, file_name, content_type, size_bytes, storage_key, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        ).bind(
+          attachment.id,
+          messageId,
+          channel.group_id,
+          channelId,
+          auth.user.id,
+          attachment.fileName,
+          attachment.contentType,
+          attachment.sizeBytes,
+          attachment.storageKey,
+          now,
+        ),
+      ),
+    ];
+    await env.DB.batch(statements);
+  } catch (error) {
+    if (env.FILES && uploadedKeys.length > 0) {
+      await env.FILES.delete(uploadedKeys).catch(() => undefined);
+    }
+    throw error;
+  }
+
+  const message = await getMessageById(env, messageId);
+  return json({ message }, 201);
+}
+
+async function handleDownloadAttachment(
+  request: Request,
+  env: Env,
+  attachmentId: string,
+): Promise<Response> {
+  const auth = await authenticate(request, env);
+  const row = await env.DB.prepare(
+    `SELECT a.id, a.group_id, a.file_name, a.content_type, a.storage_key
+       FROM attachments a JOIN messages m ON m.id = a.message_id
+      WHERE a.id = ? AND m.expired_at IS NULL`,
+  )
+    .bind(attachmentId)
+    .first<{
+      id: string;
+      group_id: string;
+      file_name: string;
+      content_type: string;
+      storage_key: string;
+    }>();
+  if (!row) {
+    throw new HttpError(404, "attachment_not_found", "附件不存在或已过期");
+  }
+  try {
+    await requireMember(env, row.group_id, auth.user.id);
+  } catch (error) {
+    if (error instanceof HttpError && error.status === 404) {
+      throw new HttpError(404, "attachment_not_found", "附件不存在或已过期");
+    }
+    throw error;
+  }
+  if (!env.FILES) {
+    throw new HttpError(503, "file_storage_not_configured", "文件存储尚未配置");
+  }
+  const object = await env.FILES.get(row.storage_key);
+  if (!object) {
+    throw new HttpError(404, "attachment_not_found", "附件不存在或已过期");
+  }
+  return new Response(object.body, {
+    headers: {
+      "content-type": row.content_type,
+      "content-disposition": `attachment; filename="download"; filename*=UTF-8''${encodeURIComponent(row.file_name)}`,
+      "cache-control": "private, no-store",
+      "x-content-type-options": "nosniff",
+    },
+  });
+}
+
+async function handleSetRetention(
+  request: Request,
+  env: Env,
+  groupId: string,
+): Promise<Response> {
+  const auth = await authenticate(request, env);
+  const { role } = await requireMember(env, groupId, auth.user.id);
+  requireManager(role);
+  const body = await readJson(request);
+  if (!Object.prototype.hasOwnProperty.call(body, "retentionDays")) {
+    throw new HttpError(400, "validation_error", "缺少 retentionDays");
+  }
+  const retentionDays = parseRetentionDays(body.retentionDays);
+  await env.DB.prepare("UPDATE groups SET retention_days = ? WHERE id = ?")
+    .bind(retentionDays, groupId)
+    .run();
+  if (retentionDays !== null) {
+    await cleanupGroupMessages(env, groupId, retentionDays);
+  }
+  const group = await groupSummary(env, groupId, auth.user.id);
+  return json({ group });
 }
 
 // ---------------------------------------------------------------------------
@@ -601,6 +1142,7 @@ async function handleCreateGroup(request: Request, env: Env): Promise<Response> 
   const name = requireString(body, "name", "群组名称", { min: 1, max: 48 });
   const description = optionalString(body, "description", "群组简介", { max: 200 });
   const visibility = parseVisibility(body.visibility);
+  const retentionDays = parseRetentionDays(body.retentionDays);
 
   await ensureGroupQuota(env, auth.user.id);
 
@@ -610,9 +1152,9 @@ async function handleCreateGroup(request: Request, env: Env): Promise<Response> 
   try {
     await env.DB.batch([
       env.DB.prepare(
-        `INSERT INTO groups (id, name, description, visibility, owner_id, created_at)
-         VALUES (?, ?, ?, ?, ?, ?)`,
-      ).bind(groupId, name, description, visibility, auth.user.id, now),
+        `INSERT INTO groups (id, name, description, visibility, owner_id, created_at, retention_days)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      ).bind(groupId, name, description, visibility, auth.user.id, now, retentionDays),
       env.DB.prepare(
         `INSERT INTO group_members (group_id, user_id, role, joined_at, last_active_at)
          VALUES (?, ?, 'owner', ?, ?)`,
@@ -698,7 +1240,7 @@ async function handleGetGroup(request: Request, env: Env, groupId: string): Prom
       }>(),
     env.DB.prepare(
       `SELECT id, channel_id, content, created_at FROM messages
-        WHERE group_id = ? AND kind = 'system'
+        WHERE group_id = ? AND kind = 'system' AND expired_at IS NULL
         ORDER BY created_at DESC, rowid DESC LIMIT 20`,
     )
       .bind(groupId)
@@ -718,6 +1260,7 @@ async function handleGetGroup(request: Request, env: Env, groupId: string): Prom
       role,
       memberCount: countResult?.count ?? 0,
       createdAt: group.created_at,
+      retentionDays: group.retention_days,
     },
     channels: (channelsResult.results ?? []).map((channel) => ({
       id: channel.id,
@@ -1232,6 +1775,10 @@ async function route(request: Request, env: Env): Promise<Response> {
     return json({ ok: true, service: "lume-api", time: Date.now() });
   }
 
+  if (method === "GET" && path === "/api/config") {
+    return handleGetConfig(env);
+  }
+
   if (segments[0] !== "api") {
     throw new HttpError(404, "not_found", "接口不存在");
   }
@@ -1263,6 +1810,15 @@ async function route(request: Request, env: Env): Promise<Response> {
     segments[3] === "token"
   ) {
     return handleCreateRtcToken(request, env, segments[2]);
+  }
+
+  if (segments[1] === "channels" && segments.length === 4 && segments[3] === "messages") {
+    if (method === "GET") return handleListMessages(request, env, segments[2], url);
+    if (method === "POST") return handleSendMessage(request, env, segments[2]);
+  }
+
+  if (segments[1] === "attachments" && method === "GET" && segments.length === 3) {
+    return handleDownloadAttachment(request, env, segments[2]);
   }
 
   if (
@@ -1307,6 +1863,9 @@ async function route(request: Request, env: Env): Promise<Response> {
       if (method === "POST" && action === "transfer") {
         return handleTransferOwnership(request, env, groupId);
       }
+      if (method === "POST" && action === "retention") {
+        return handleSetRetention(request, env, groupId);
+      }
     }
     if (segments.length === 5 && segments[3] === "members" && method === "DELETE") {
       return handleRemoveMember(request, env, segments[2], segments[4]);
@@ -1336,6 +1895,14 @@ export default {
       }
       console.error("Unhandled error:", error);
       return errorResponse(new HttpError(500, "internal_error", "服务器内部错误"));
+    }
+  },
+  async scheduled(_controller, env, ctx) {
+    const rows = await env.DB.prepare(
+      "SELECT id, retention_days FROM groups WHERE retention_days IS NOT NULL",
+    ).all<{ id: string; retention_days: number }>();
+    for (const row of rows.results ?? []) {
+      ctx.waitUntil(cleanupGroupMessages(env, row.id, row.retention_days));
     }
   },
 } satisfies ExportedHandler<Env>;

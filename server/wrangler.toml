@@ -7,3 +7,10 @@ migrations_dir = "migrations"
 binding = "DB"
 database_name = "lume"
 database_id = "00000000-0000-0000-0000-000000000000"
+
+[[r2_buckets]]
+binding = "FILES"
+bucket_name = "lume-files"
+
+[triggers]
+crons = ["*/30 * * * *"]

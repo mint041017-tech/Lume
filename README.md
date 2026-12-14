@@ -2,7 +2,7 @@
 
 面向游戏开黑与朋友日常语音的 Windows + Android 客户端（Tauri 2 + Vue 3 + Rust + C++）。
 
-当前进度：第 1 步工程骨架与第 2 步「账号与群组闭环」已完成；第 3 步「Agora 语音闭环」进行中（Token 签发服务端与客户端命令已实现并验证，尚待真实 Agora 凭据与 SDK 接入）。决策与需求唯一来源见 [`docs/project-memory.md`](docs/project-memory.md)，实现交接见 [`docs/design-handoff.md`](docs/design-handoff.md)。
+当前进度：第 1 步工程骨架、第 2 步「账号与群组闭环」、第 4 步语音会话租约与第 7 步「文字聊天与文件」已完成；第 3 步「Agora 语音闭环」进行中（Token 签发、Windows 与 Android 原生 Agora SDK 接入、Android 前台服务与 Discord 风格界面已落地，尚待真实 Agora 凭据完成真实通话验证）。决策与需求唯一来源见 [`docs/project-memory.md`](docs/project-memory.md)，实现交接见 [`docs/design-handoff.md`](docs/design-handoff.md)。
 
 ## 环境要求
 
@@ -28,7 +28,7 @@ cd server
 pnpm install
 pnpm db:migrate              # 应用本地 D1 迁移
 pnpm dev                     # 启动本地 Worker：http://127.0.0.1:8787
-pnpm test                    # 对本地端口运行的 13 步集成测试
+pnpm test                    # 对本地端口运行的 18 步集成测试
 pnpm test:unit               # Agora Token 生成与官方库比对测试
 ```
 
@@ -47,11 +47,18 @@ AGORA_TOKEN_TTL_SECONDS=3600
 
 未配置时 `POST /api/channels/:id/token` 返回 `503 agora_not_configured`，不会用占位凭据伪装可用。
 
+### 聊天与文件配置
+
+- 本地开发时 `wrangler dev` 会自动模拟 `wrangler.toml` 里的 R2 绑定 `FILES`（桶 `lume-files`），附件默认存放在该 R2 桶。
+- 部署到 Cloudflare 前需先创建 R2 桶（如 `wrangler r2 bucket create lume-files`），并通过 `wrangler secret put` 配置 `AGORA_APP_ID`、`AGORA_APP_CERTIFICATE`。
+- 单条消息（文本 + 附件）默认上限 25 MiB，可通过服务端变量 `MESSAGE_MAX_BYTES` 覆盖；文本上限 4000 字符。
+- 消息保留期限默认「永久」，群主/管理员可在群组内切换为 30 天或 90 天；过期消息的正文、附件记录、R2 对象及其引用会被清理，定时任务（`scheduled`）每小时运行一次。
+
 ## 目录结构
 
-- `src/`：Vue 3 + TypeScript 界面（账号、群组、频道、邀请与成员管理）
-- `src-tauri/`：Rust 核心、Tauri 2 配置
-- `server/`：Cloudflare Worker + D1 后端（账号、群组、频道、邀请、角色权限）
+- `src/`：Vue 3 + TypeScript 界面（Discord 风格布局：群组栏、频道侧栏、语音/聊天主区、成员列表；`ChatPanel.vue` 负责聊天、筛选、回复与附件）
+- `src-tauri/`：Rust 核心、Tauri 2 配置（`api.rs` 对接 HTTP API，`commands.rs` 暴露 Tauri 命令，`agora/` 封装 Windows/Android 原生 Agora）
+- `server/`：Cloudflare Worker + D1 + R2 后端（账号、群组、频道、邀请、角色权限、语音会话租约、聊天与附件、保留期限清理）
 - `src-tauri/native/`：C++ 补充模块（由 `build.rs` 编译并通过窄 C ABI 调用）
 - `src-tauri/gen/android/`：纳入版本控制的 Android 工程
 - `branding/`：Logo 原图与透明/浅色/图标资源

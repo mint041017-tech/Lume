@@ -15,6 +15,7 @@ const emit = defineEmits<{ close: []; created: [group: Group] }>();
 const name = ref("");
 const description = ref("");
 const visibility = ref<Visibility>("private");
+const retentionDays = ref<number | null>(null);
 const loading = ref(false);
 const error = ref<string | null>(null);
 const leastActive = ref<LeastActiveGroup[]>([]);
@@ -44,6 +45,7 @@ async function submit() {
       name: trimmedName,
       description: description.value.trim(),
       visibility: visibility.value,
+      retentionDays: retentionDays.value,
     });
     emit("created", group);
   } catch (err) {
@@ -111,6 +113,42 @@ async function submit() {
           >
             <strong>公开</strong>
             <span>可被搜索，结果显示名称、简介与成员数</span>
+          </button>
+        </div>
+      </fieldset>
+
+      <fieldset class="segmented-field">
+        <legend>消息保留期限</legend>
+        <div class="segmented segmented-three">
+          <button
+            type="button"
+            class="segmented-item"
+            :class="{ active: retentionDays === 30 }"
+            :disabled="loading"
+            @click="retentionDays = 30"
+          >
+            <strong>30 天</strong>
+            <span>到期后自动清理消息与附件</span>
+          </button>
+          <button
+            type="button"
+            class="segmented-item"
+            :class="{ active: retentionDays === 90 }"
+            :disabled="loading"
+            @click="retentionDays = 90"
+          >
+            <strong>90 天</strong>
+            <span>到期后自动清理消息与附件</span>
+          </button>
+          <button
+            type="button"
+            class="segmented-item"
+            :class="{ active: retentionDays === null }"
+            :disabled="loading"
+            @click="retentionDays = null"
+          >
+            <strong>永久</strong>
+            <span>不自动清理历史消息</span>
           </button>
         </div>
       </fieldset>

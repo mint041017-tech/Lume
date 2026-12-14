@@ -43,12 +43,14 @@ pub fn run() {
             commands::native_info,
             commands::native_self_test,
             commands::api_base_url,
+            commands::app_config,
             commands::auth_register,
             commands::auth_login,
             commands::auth_logout,
             commands::auth_restore,
             commands::groups_list,
             commands::groups_create,
+            commands::group_set_retention,
             commands::groups_search,
             commands::group_detail,
             commands::channel_create,
@@ -64,6 +66,9 @@ pub fn run() {
             commands::voice_leave,
             commands::voice_set_muted,
             commands::voice_current,
+            commands::chat_messages,
+            commands::chat_send_message,
+            commands::chat_download_attachment,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Lume");

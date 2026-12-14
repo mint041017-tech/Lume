@@ -440,8 +440,8 @@ int32_t lume_agora_leave_and_destroy(LumeAgora* handle) {
   }
   delete static_cast<EventBridge*>(handle->bridge);
   handle->bridge = nullptr;
-#endif
   delete handle;
+#endif
   return 0;
 }
 

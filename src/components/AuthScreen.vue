@@ -83,7 +83,7 @@ async function submit() {
         <span class="brand-tagline">开黑语音 · 群组 · 屏幕分享</span>
       </div>
 
-      <p class="eyebrow">第 2 步 · 账号与群组闭环</p>
+      <p class="eyebrow">第 3 步 · 语音闭环</p>
       <h1>{{ heading }}</h1>
       <p class="lede">{{ subheading }}</p>
 
@@ -172,6 +172,6 @@ async function submit() {
         服务地址：<code>{{ props.apiBase || "读取中…" }}</code>
       </p>
     </div>
-    <p class="auth-note">账号、群组与权限由 Cloudflare Worker 校验 · 实时语音在第 3 步接入</p>
+    <p class="auth-note">账号、群组与权限由 Cloudflare Worker 校验 · 语音由 Agora RTC 承载</p>
   </div>
 </template>

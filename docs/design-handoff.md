@@ -1,7 +1,7 @@
 # Lume 设计概览与实现交接
 
 > 完整决策见 `docs/project-memory.md`。本文面向接手实现的 Agent，只给出总体结构、模块边界与阅读顺序。
-> 当前状态：**实现阶段（2026-12-15）**。第 1 步工程骨架与第 2 步账号/群组闭环已完成并验证；第 3 步「Agora 语音闭环」进行中：Token 签发、Windows 原生 Agora SDK 适配与前端语音界面已落地并通过测试向量端到端验证，真实双向通话等待真实 Agora 凭据，Android 语音 SDK 尚未接入。
+> 当前状态：**实现阶段（2026-12-15）**。第 1 步工程骨架与第 2 步账号/群组闭环已完成并验证；第 3 步「Agora 语音闭环」进行中：Token 签发、Windows 与 Android 原生 Agora SDK 适配、Android 前台服务与前端语音界面已落地，两端均通过测试向量端到端验证到 Agora 返回 110，真实双向通话等待真实 Agora 凭据。
 
 ## 1. 产品一句话
 
@@ -59,7 +59,7 @@ Agora RTC
 ### 第 2 步已落地模块（2026-12-15）
 
 - 前端：`src/App.vue`（会话恢复、群组工作台、Toast）；`src/components/AuthScreen.vue`、`GroupSidebar.vue`、`GroupPanel.vue`、`CreateGroupDialog.vue`、`JoinGroupDialog.vue`、`Modal.vue`、`VoiceDock.vue`；`src/lib/api.ts`（全部 Tauri Command 封装、类型与错误归一化）、`src/lib/voice.ts`（语音命令封装）。
-- 客户端核心：`src-tauri/src/api.rs`（reqwest API 客户端，按平台选择 `LUME_API_BASE`，Android 默认 `http://10.0.2.2:8787`）；`src-tauri/src/commands.rs`（会话持久化到 app data 的 `session.json`、全部命令与语音事件/续签）；`src-tauri/src/agora.rs`、`src-tauri/native/{include/lume_agora.h,src/lume_agora.cpp}`（Agora Windows SDK 适配）；`src-tauri/src/lib.rs`（状态注入与命令注册）。
+- 客户端核心：`src-tauri/src/api.rs`（reqwest API 客户端，按平台选择 `LUME_API_BASE`，Android 默认 `http://10.0.2.2:8787`）；`src-tauri/src/commands.rs`（会话持久化到 app data 的 `session.json`、全部命令与语音事件/续签）；`src-tauri/src/agora/{mod.rs,native.rs,android.rs}`（统一事件协议、Windows 与 Android 后端）、`src-tauri/native/{include/lume_agora.h,src/lume_agora.cpp}`（Agora Windows SDK 适配）；`src-tauri/src/lib.rs`（状态注入与命令注册）。
 - 后端：`server/src/index.ts`（Worker 路由）、`server/migrations/0001_init.sql`（users/sessions/groups/group_members/channels/invite_links/group_events/bans 等表）、`server/test/api.test.mjs`（13 步集成测试）。
 - 约定：API `/api` 前缀；错误体 `{ error: { code, message, ... } }`；群主不能直接退出，必须先转让；被移除成员进入黑名单；每用户最多加入 100 个群组，超限返回最不活跃群组列表；普通成员与管理员都可生成一次性入群链接。
 
@@ -77,7 +77,14 @@ Agora RTC
 - Rust：`src-tauri/src/agora.rs`（`AgoraEngine`、事件类型、运行时 DLL 路径候选与 `agora_smoke` 可执行文件）、`src-tauri/src/commands.rs`（`VoiceSession`、`voice_join/voice_leave/voice_set_muted/voice_current`、`voice-event` 事件、后台事件监控线程、Token 到期前自动向 Worker 重新申请并 `renew_token`）；`src-tauri/src/lib.rs` 启动监控线程并注册命令。
 - 前端：`src/lib/voice.ts`（语音 command 封装与事件类型）、`src/components/VoiceDock.vue`（状态、成员、音量与静音/离开操作）、`App.vue`（`voice-event` 监听、加入/离开/静音、失败清理与提示）、`GroupPanel.vue`（频道行“加入语音/语音中”入口）。
 - 验证：`pnpm build` 通过；`cargo test` 5 项通过；`cargo build` 通过。Agora 冒烟工具 `agora_smoke` 与桌面端联调确认：Cloudflare 生成 Token → Rust 调用 DLL → Agora 返回错误 110（测试向量凭据无效）→ 前端提示“语音令牌失效，请重新加入语音”并清理语音状态；无 Agora 凭据的本地 8787 服务返回 503，界面提示“语音服务尚未配置，请联系管理员”。测试向量凭据仅用于验证失败路径，不代表真实项目可用。
-- 已知限制：真实 Agora 凭据缺失，Windows 双向通话、延迟/音质与重连未能验收；Android 端尚未接入 Agora SDK（仍只有骨架）。
+- 已知限制：真实 Agora 凭据缺失，Windows 双向通话、延迟/音质与重连未能验收。
+
+### 第 3 步新增（2026-12-15，Android 适配完成）
+
+- Android 原生：`src-tauri/gen/android/app/build.gradle.kts` 增加 `io.agora.rtc:voice-rtc-basic:4.6.4`；`src-tauri/gen/android/app/src/main/java/com/lume/client/AgoraVoice.kt` 创建 `RtcEngine`（`CHANNEL_PROFILE_LIVE_BROADCASTING`、`AUDIO_SCENARIO_GAME_STREAMING`、广播者角色、发布麦克风）并实现加入/离开/静音/扬声器/续签/事件队列；回调映射为与 Windows 相同的事件码（1 加入、2 重连、3 成员加入、4 成员离开、5 离开、6 错误、7 Token 将过期/请求、8 连接状态、9 本地音频、10 远程音频、11 音量、12 用户信息、13 发布状态）。
+- Rust：`src-tauri/src/agora/android.rs` 用 `jni` 0.21 + `ndk-context` 0.1 轮询 Kotlin 事件 JSON 并推入统一队列；通过 `Application.getClassLoader().loadClass("com.lume.client.AgoraVoice")` 获取应用类（避免原生线程 `FindClass` 失败），并将挂起的 Java 异常转成可读错误；`src-tauri/Cargo.toml` 增加 Android 专属 `jni`/`ndk-context` 依赖，`src-tauri/src/bin/agora_smoke.rs` 仅在非 Android 构建；C++ 适配层在无 SDK 的 Android 构建下不执行 `delete handle`。
+- 保活与权限：`LumeVoiceService.kt` 为 `microphone` 类型前台服务，语音期间常驻通知、离开时停止；`AgoraVoice.kt` 在 join 时启动、离开/失败时停止。`AndroidManifest.xml` 增加 `RECORD_AUDIO`（已有）、`FOREGROUND_SERVICE`、`FOREGROUND_SERVICE_MICROPHONE`、`POST_NOTIFICATIONS`、`MODIFY_AUDIO_SETTINGS` 等权限与 service 声明；`MainActivity.kt` 一次性请求麦克风与通知权限（Android 13+）。`AuthScreen.vue` 文案更新为“第 3 步 · 语音闭环”。
+- 验证：`pnpm tauri android build --debug --apk -t x86_64` 通过（APK `src-tauri/gen/android/app/build/outputs/apk/universal/debug/app-universal-debug.apk`）；`citro_test` x86_64 模拟器安装、登录（测试账号）并点击“加入语音”：签发 Token → Agora Android SDK 初始化 → 返回错误 110 → 前端提示“语音令牌失效，请重新加入语音”，前台服务已停止。Windows 桌面构建与 `cargo test` 5 项仍通过。真实 Agora 凭据缺失，双向通话/音质/延迟/重连与 Android 长时后台保活尚未验证。
 
 ## 6. 实现前必须先读
 
@@ -88,6 +95,6 @@ Agora RTC
 
 ## 7. 第一件事
 
-第 2 步**账号与群组闭环**已完成，第 3 步 Windows 侧已接入 Agora SDK 并完成失败路径端到端验证。下一步按第 5 节顺序继续第 3 步：需要真实的 Agora App ID 与 App Certificate 验证 Windows 双向通话、延迟/音质与掉线重连，并补齐 Android Agora 语音接入。
+第 2 步**账号与群组闭环**已完成，第 3 步 Windows 与 Android 侧均已接入 Agora SDK 并完成失败路径端到端验证。下一步按第 5 节顺序继续第 3 步：需要真实的 Agora App ID 与 App Certificate 验证 Windows↔Android 同频道双向通话、延迟/音质与掉线重连，以及 Android 后台保活。
 
 第 3 步需要真实的 Agora App ID 与 App Certificate（用于 Cloudflare 本地签发 Token）。当前工程与文档中未提供凭据，开始前需由用户提供或确认测试项目；不要用占位凭据假装完成语音验证。

@@ -1,4 +1,4 @@
-// Headless smoke check for the Agora Windows adapter.
+// Headless smoke check for the desktop Agora adapter.
 //
 // Environment:
 //   LUME_AGORA_APP_ID   Agora App ID
@@ -7,6 +7,8 @@
 //   LUME_AGORA_ACCOUNT  user account (Lume user id)
 //   LUME_AGORA_SECONDS  observation window (default 8)
 //   LUME_AGORA_RUNTIME_DIR  optional override for the DLL directory
+
+#![cfg(not(target_os = "android"))]
 
 use std::time::{Duration, Instant};
 

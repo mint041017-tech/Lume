@@ -1,10 +1,10 @@
 // Safe Rust wrapper around the Lume Agora C ABI (native/include/lume_agora.h).
 //
-// Rust owns room state and token renewal. The adapter only carries control
-// calls and SDK status events; realtime audio never enters Rust.
+// Desktop adapter backend: the C++ implementation loads the Agora Windows SDK
+// at runtime and marshals SDK callbacks into a simple event queue.
 
+use super::{AgoraError, AgoraEvent, kind_from_code};
 use std::ffi::{CStr, CString};
-use std::fmt;
 use std::os::raw::{c_char, c_void};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
@@ -47,58 +47,10 @@ unsafe extern "C" {
     fn lume_agora_leave_and_destroy(handle: *mut c_void) -> i32;
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum AgoraEventKind {
-    JoinSuccess,
-    RejoinSuccess,
-    UserJoined,
-    UserOffline,
-    Left,
-    Error,
-    TokenExpiring,
-    ConnectionState,
-    LocalAudioState,
-    RemoteAudioState,
-    AudioVolume,
-    UserInfo,
-    AudioPublishState,
-    Unknown(i32),
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct AgoraEvent {
-    pub kind: AgoraEventKind,
-    /// Error code / connection state / audio state / volume depending on kind.
-    pub code: i32,
-    /// Enum reason, or total volume for `AudioVolume`.
-    pub reason: i32,
-    pub elapsed_ms: i32,
-    pub uid: u32,
-    pub channel: Option<String>,
-    pub user_account: Option<String>,
-    pub message: Option<String>,
-}
-
 impl AgoraEvent {
     fn from_raw(raw: &RawAgoraEvent) -> Self {
-        let kind = match raw.event_type {
-            1 => AgoraEventKind::JoinSuccess,
-            2 => AgoraEventKind::RejoinSuccess,
-            3 => AgoraEventKind::UserJoined,
-            4 => AgoraEventKind::UserOffline,
-            5 => AgoraEventKind::Left,
-            6 => AgoraEventKind::Error,
-            7 => AgoraEventKind::TokenExpiring,
-            8 => AgoraEventKind::ConnectionState,
-            9 => AgoraEventKind::LocalAudioState,
-            10 => AgoraEventKind::RemoteAudioState,
-            11 => AgoraEventKind::AudioVolume,
-            12 => AgoraEventKind::UserInfo,
-            13 => AgoraEventKind::AudioPublishState,
-            other => AgoraEventKind::Unknown(other),
-        };
         Self {
-            kind,
+            kind: kind_from_code(raw.event_type),
             code: raw.code,
             reason: raw.reason,
             elapsed_ms: raw.elapsed_ms,
@@ -136,27 +88,6 @@ unsafe extern "C" fn on_raw_event(user_data: *mut c_void, event: *const RawAgora
         let _ = sender.send(parsed);
     }
 }
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum AgoraError {
-    RuntimeNotLoaded,
-    Native { code: i32, message: String },
-    InvalidArgument(String),
-}
-
-impl fmt::Display for AgoraError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::RuntimeNotLoaded => {
-                write!(f, "Agora runtime is not loaded (run scripts/setup-agora-windows.ps1)")
-            }
-            Self::Native { code, message } => write!(f, "Agora native error {code}: {message}"),
-            Self::InvalidArgument(detail) => write!(f, "invalid Agora argument: {detail}"),
-        }
-    }
-}
-
-impl std::error::Error for AgoraError {}
 
 fn last_error() -> String {
     // SAFETY: adapter returns a thread-local NUL-terminated string.
@@ -370,6 +301,7 @@ impl Drop for AgoraEngine {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::agora::AgoraEventKind;
 
     #[test]
     fn parses_native_event_fields() {

@@ -14,12 +14,23 @@ import {
   type Member,
   type User,
 } from "../lib/api";
+import type { VoiceConnection, VoiceParticipantView } from "../lib/voice";
+import Icon from "./Icon.vue";
+import Modal from "./Modal.vue";
 
 const props = defineProps<{
   detail: GroupDetail | null;
   user: User;
   loading: boolean;
+  selectedChannelId: string | null;
   voiceChannelId: string | null;
+  voiceChannelName: string | null;
+  voiceJoiningChannelId: string | null;
+  voiceStatus: VoiceConnection;
+  voiceMuted: boolean;
+  voiceParticipants: VoiceParticipantView[];
+  voiceNotice: string | null;
+  voiceError: string | null;
 }>();
 
 const emit = defineEmits<{
@@ -29,7 +40,10 @@ const emit = defineEmits<{
   unauthorized: [];
   openCreate: [];
   openJoin: [];
+  back: [];
   joinVoice: [groupId: string, channelId: string, channelName: string];
+  leaveVoice: [];
+  toggleMute: [];
 }>();
 
 const busy = ref(false);
@@ -47,23 +61,37 @@ const confirmRemoveId = ref<string | null>(null);
 const confirmTransferId = ref<string | null>(null);
 const confirmLeave = ref(false);
 
+const memberMenuId = ref<string | null>(null);
+const mobileMembersOpen = ref(false);
+
 let confirmTimer: ReturnType<typeof setTimeout> | null = null;
 let copiedTimer: ReturnType<typeof setTimeout> | null = null;
 
 function resetLocal() {
   actionError.value = null;
   invite.value = null;
+  inviteBusy.value = false;
   inviteCopied.value = false;
   showChannelForm.value = false;
   newChannelName.value = "";
   confirmRemoveId.value = null;
   confirmTransferId.value = null;
   confirmLeave.value = false;
+  memberMenuId.value = null;
+  mobileMembersOpen.value = false;
 }
 
 watch(
   () => props.detail?.group.id,
   () => resetLocal(),
+);
+
+watch(
+  () => props.selectedChannelId,
+  () => {
+    memberMenuId.value = null;
+    mobileMembersOpen.value = false;
+  },
 );
 
 onBeforeUnmount(() => {
@@ -76,9 +104,38 @@ const role = computed(() => group.value?.role ?? "member");
 const isOwner = computed(() => role.value === "owner");
 const isManager = computed(() => role.value === "owner" || role.value === "admin");
 
+const channels = computed(() => props.detail?.channels ?? []);
+const selectedChannel = computed(
+  () => channels.value.find((channel) => channel.id === props.selectedChannelId) ?? channels.value[0] ?? null,
+);
+const isVoiceActive = computed(
+  () => !!selectedChannel.value && props.voiceChannelId === selectedChannel.value.id,
+);
+const isVoiceJoining = computed(
+  () => !!selectedChannel.value && props.voiceJoiningChannelId === selectedChannel.value.id,
+);
+
+const voiceStageTitle = computed(() => {
+  switch (props.voiceStatus) {
+    case "connected":
+      return "语音已连接";
+    case "reconnecting":
+      return "正在重新连接…";
+    case "failed":
+      return "语音连接失败";
+    default:
+      return "正在连接语音…";
+  }
+});
+
 const ownerMembers = computed(() => props.detail?.members.filter((m) => m.role === "owner") ?? []);
 const adminMembers = computed(() => props.detail?.members.filter((m) => m.role === "admin") ?? []);
 const plainMembers = computed(() => props.detail?.members.filter((m) => m.role === "member") ?? []);
+const memberSections = computed(() => [
+  { key: "owner", title: "群主", list: ownerMembers.value },
+  { key: "admin", title: "管理员", list: adminMembers.value },
+  { key: "member", title: "成员", list: plainMembers.value },
+]);
 
 interface EventView {
   id: string;
@@ -114,15 +171,13 @@ function clearConfirm() {
   confirmLeave.value = false;
 }
 
-function armConfirm(kind: "remove" | "transfer" | "leave", id = "") {
+function armConfirm(kind: "remove" | "transfer", id: string) {
   if (confirmTimer) clearTimeout(confirmTimer);
   confirmRemoveId.value = kind === "remove" ? id : null;
   confirmTransferId.value = kind === "transfer" ? id : null;
-  confirmLeave.value = kind === "leave";
   confirmTimer = setTimeout(() => {
     confirmRemoveId.value = null;
     confirmTransferId.value = null;
-    confirmLeave.value = false;
   }, 3500);
 }
 
@@ -152,18 +207,49 @@ function canTransfer(member: Member): boolean {
   return isOwner.value && member.id !== props.user.id && member.role !== "owner";
 }
 
+function canOpenMenu(member: Member): boolean {
+  return canManageMember(member) || canChangeRole(member) || canTransfer(member);
+}
+
+function toggleMemberMenu(member: Member) {
+  if (!canOpenMenu(member)) return;
+  if (memberMenuId.value === member.id) {
+    memberMenuId.value = null;
+    return;
+  }
+  clearConfirm();
+  memberMenuId.value = member.id;
+}
+
+function clearActionError() {
+  actionError.value = null;
+}
+
+function openInvite() {
+  if (!group.value) return;
+  clearActionError();
+  if (invite.value) return;
+  void generateInvite();
+}
+
 async function generateInvite() {
   if (!group.value || inviteBusy.value) return;
   inviteBusy.value = true;
-  actionError.value = null;
+  clearActionError();
+  inviteCopied.value = false;
   try {
     invite.value = await api.createInvite(group.value.id);
-    inviteCopied.value = false;
   } catch (error) {
     fail(error, "生成邀请链接失败");
   } finally {
     inviteBusy.value = false;
   }
+}
+
+function closeInvite() {
+  if (inviteBusy.value) return;
+  invite.value = null;
+  clearActionError();
 }
 
 async function copyInvite() {
@@ -181,6 +267,19 @@ async function copyInvite() {
   }, 2000);
 }
 
+function openCreateChannel() {
+  if (!group.value || !isManager.value) return;
+  clearActionError();
+  newChannelName.value = "";
+  showChannelForm.value = true;
+}
+
+function closeChannelForm() {
+  if (channelBusy.value) return;
+  showChannelForm.value = false;
+  clearActionError();
+}
+
 async function createChannel() {
   if (!group.value || channelBusy.value) return;
   const name = newChannelName.value.trim();
@@ -189,7 +288,7 @@ async function createChannel() {
     return;
   }
   channelBusy.value = true;
-  actionError.value = null;
+  clearActionError();
   try {
     await api.createChannel(group.value.id, name);
     newChannelName.value = "";
@@ -211,10 +310,10 @@ async function removeMember(member: Member) {
   }
   clearConfirm();
   busy.value = true;
-  actionError.value = null;
+  clearActionError();
   try {
     await api.removeMember(group.value.id, member.id);
-    if (confirmLeave) confirmLeave.value = false;
+    memberMenuId.value = null;
     emit("toast", `已将 ${member.displayName} 移出群组并加入黑名单`, "ok");
     emit("refresh");
   } catch (error) {
@@ -228,7 +327,7 @@ async function toggleRole(member: Member) {
   if (!group.value || busy.value) return;
   const nextRole = member.role === "admin" ? "member" : "admin";
   busy.value = true;
-  actionError.value = null;
+  clearActionError();
   try {
     await api.setMemberRole(group.value.id, member.id, nextRole);
     emit(
@@ -254,9 +353,10 @@ async function transferOwnership(member: Member) {
   }
   clearConfirm();
   busy.value = true;
-  actionError.value = null;
+  clearActionError();
   try {
     await api.transferOwnership(group.value.id, member.id);
+    memberMenuId.value = null;
     emit("toast", `已将群主转让给 ${member.displayName}，你成为管理员`, "ok");
     emit("refresh");
   } catch (error) {
@@ -266,17 +366,20 @@ async function transferOwnership(member: Member) {
   }
 }
 
-async function leaveGroup() {
-  if (!group.value || busy.value) return;
-  if (!confirmLeave.value) {
-    armConfirm("leave");
-    return;
-  }
+function requestLeave() {
+  if (!group.value || isOwner.value) return;
+  clearActionError();
   clearConfirm();
+  confirmLeave.value = true;
+}
+
+async function leaveGroup() {
+  if (!group.value || busy.value || isOwner.value) return;
   busy.value = true;
-  actionError.value = null;
+  clearActionError();
   try {
     await api.leaveGroup(group.value.id);
+    confirmLeave.value = false;
     emit("toast", `已退出「${group.value.name}」`, "ok");
     emit("left");
   } catch (error) {
@@ -285,93 +388,348 @@ async function leaveGroup() {
     busy.value = false;
   }
 }
+
+defineExpose({ openInvite, openCreateChannel, requestLeave });
 </script>
 
 <template>
-  <section class="group-stage">
-    <div v-if="loading && !detail" class="stage-placeholder">
+  <section class="dc-main">
+    <div v-if="loading && !detail" class="dc-stage">
       <span class="spinner" aria-hidden="true"></span>
       <p>正在加载群组…</p>
     </div>
 
-    <div v-else-if="!detail || !group" class="stage-placeholder">
-      <span class="empty-glyph big" aria-hidden="true">◎</span>
+    <div v-else-if="!detail || !group" class="dc-stage">
+      <div class="dc-stage-mark" aria-hidden="true">
+        <Icon name="hash" :size="34" />
+      </div>
       <h2>还没有选中群组</h2>
       <p>从左侧选择一个群组，或新建 / 加入一个群组开始。</p>
-      <div class="placeholder-actions">
+      <div class="dc-stage-actions">
         <button class="btn primary" type="button" @click="emit('openCreate')">新建群组</button>
         <button class="btn ghost" type="button" @click="emit('openJoin')">加入群组</button>
       </div>
     </div>
 
-    <div v-else class="group-view">
-      <header class="group-header">
-        <span class="avatar group-avatar large" aria-hidden="true">{{ initialOf(group.name) }}</span>
-        <div class="group-heading">
-          <div class="group-title-row">
-            <h1>{{ group.name }}</h1>
-            <span class="pill" :class="group.visibility">{{ visibilityLabel(group.visibility) }}</span>
-            <span class="role-chip" :class="group.role">{{ roleLabel(group.role) }}</span>
-          </div>
-          <p class="group-desc">{{ group.description || "这个群组还没有填写简介" }}</p>
-          <p class="group-meta">
-            {{ group.memberCount }} 位成员 · {{ detail.channels.length }} 个频道 · 创建于
-            {{ formatDate(group.createdAt) }}
-          </p>
+    <template v-else>
+      <header class="dc-chat-head">
+        <button
+          class="dc-icon-btn dc-mobile-back"
+          type="button"
+          aria-label="返回频道列表"
+          title="返回频道列表"
+          @click="emit('back')"
+        >
+          <Icon name="arrow-left" :size="20" />
+        </button>
+        <Icon name="hash" :size="22" class="dc-head-hash" />
+        <div class="dc-head-text">
+          <h1>{{ selectedChannel?.name ?? group.name }}</h1>
+          <span>
+            {{ visibilityLabel(group.visibility) }}群组 · {{ group.memberCount }} 位成员
+            <em class="dc-head-role" :class="group.role">{{ roleLabel(group.role) }}</em>
+          </span>
         </div>
-        <div class="group-actions">
-          <button
-            class="btn small primary"
-            type="button"
-            :disabled="inviteBusy"
-            @click="generateInvite"
-          >
-            {{ inviteBusy ? "生成中…" : "邀请链接" }}
+        <div class="dc-head-actions">
+          <button class="dc-head-btn" type="button" title="邀请好友" @click="openInvite">
+            <Icon name="user-plus" :size="16" />
+            <span>邀请</span>
           </button>
           <button
-            v-if="isManager"
-            class="btn small ghost"
+            class="dc-head-btn dc-members-toggle"
             type="button"
-            @click="showChannelForm = !showChannelForm"
+            aria-label="群组成员"
+            title="群组成员"
+            :aria-expanded="mobileMembersOpen"
+            @click="mobileMembersOpen = !mobileMembersOpen"
           >
-            新建频道
-          </button>
-          <button
-            class="btn small ghost"
-            :class="{ danger: confirmLeave }"
-            type="button"
-            :disabled="isOwner || busy"
-            :title="isOwner ? '群主需先转让群主才能退出' : undefined"
-            @click="leaveGroup"
-          >
-            {{ isOwner ? "群主不能直接退出" : confirmLeave ? "确认退出？" : "退出群组" }}
+            <Icon name="users" :size="16" />
+            <span>成员 {{ detail.members.length }}</span>
           </button>
         </div>
       </header>
 
-      <div v-if="invite" class="invite-box">
-        <div class="invite-main">
-          <span class="tag ok">一次性入群链接</span>
-          <div class="invite-link-row">
-            <code>{{ invite.url }}</code>
-            <button class="btn small primary" type="button" @click="copyInvite">
-              {{ inviteCopied ? "已复制" : "复制链接" }}
+      <p
+        v-if="actionError && !showChannelForm && !invite && !inviteBusy && !confirmLeave"
+        class="form-error dc-banner"
+        role="alert"
+      >
+        {{ actionError }}
+      </p>
+
+      <div class="dc-body">
+        <div class="dc-chat-col">
+          <div class="dc-feed">
+            <section class="dc-welcome">
+              <div class="dc-welcome-mark" aria-hidden="true">
+                <Icon name="hash" :size="32" />
+              </div>
+              <div>
+                <h2>欢迎来到 #{{ selectedChannel?.name ?? "频道" }}</h2>
+                <p>{{ group.description || "这是频道的开始。叫上群友，随时开黑或语音聊天。" }}</p>
+                <p class="dc-welcome-meta">
+                  {{ group.memberCount }} 位成员 · {{ detail.channels.length }} 个频道 · 创建于
+                  {{ formatDate(group.createdAt) }} · {{ visibilityLabel(group.visibility) }}群组
+                </p>
+              </div>
+            </section>
+
+            <section v-if="isVoiceActive && selectedChannel" class="dc-voice-stage">
+              <div class="dc-stage-head">
+                <div class="dc-stage-title">
+                  <span class="dc-live-dot" :class="voiceStatus" aria-hidden="true"></span>
+                  <div>
+                    <strong>{{ voiceStageTitle }}</strong>
+                    <span># {{ voiceChannelName ?? selectedChannel.name }}</span>
+                  </div>
+                </div>
+                <div class="dc-stage-actions">
+                  <button
+                    class="dc-stage-btn"
+                    :class="{ off: voiceMuted }"
+                    type="button"
+                    @click="emit('toggleMute')"
+                  >
+                    <Icon :name="voiceMuted ? 'mic-off' : 'mic'" :size="16" />
+                    <span>{{ voiceMuted ? "取消静音" : "静音" }}</span>
+                  </button>
+                  <button
+                    class="dc-stage-btn danger"
+                    type="button"
+                    @click="emit('leaveVoice')"
+                  >
+                    <Icon name="phone-off" :size="16" />
+                    <span>离开语音</span>
+                  </button>
+                </div>
+              </div>
+
+              <p v-if="voiceError" class="dc-voice-msg err" role="alert">{{ voiceError }}</p>
+              <p v-else-if="voiceNotice" class="dc-voice-msg">{{ voiceNotice }}</p>
+
+              <ul v-if="voiceParticipants.length" class="dc-stage-grid">
+                <li
+                  v-for="participant in voiceParticipants"
+                  :key="participant.uid"
+                  class="dc-stage-tile"
+                  :class="{ speaking: participant.speaking }"
+                >
+                  <span class="dc-stage-avatar" :class="{ speaking: participant.speaking }">
+                    {{ initialOf(participant.label) }}
+                    <span
+                      v-if="participant.isSelf && voiceMuted"
+                      class="dc-stage-mute"
+                      aria-label="已静音"
+                    >
+                      <Icon name="mic-off" :size="12" />
+                    </span>
+                  </span>
+                  <div class="dc-stage-meta">
+                    <strong>{{ participant.label }}</strong>
+                    <span v-if="participant.isSelf">我</span>
+                    <span v-else-if="participant.speaking" class="talking">正在说话</span>
+                  </div>
+                  <span v-if="participant.speaking" class="dc-vol" aria-hidden="true">
+                    <i :style="{ width: `${Math.min(100, Math.max(0, participant.volume))}%` }"></i>
+                  </span>
+                </li>
+              </ul>
+              <p
+                v-else-if="voiceStatus === 'connecting'"
+                class="dc-stage-hint"
+              >
+                正在连接语音频道…
+              </p>
+              <p v-else class="dc-stage-hint">频道里暂时只有你，等待群友加入。</p>
+            </section>
+
+            <section v-else-if="selectedChannel" class="dc-voice-cta">
+              <div class="dc-cta-icon" aria-hidden="true">
+                <Icon name="phone" :size="22" />
+              </div>
+              <div class="dc-cta-text">
+                <strong>在 #{{ selectedChannel.name }} 中语音</strong>
+                <p>加入后即可与群组成员开黑、聊天。麦克风只在你加入语音后启用。</p>
+              </div>
+              <button
+                class="dc-btn-primary"
+                type="button"
+                :disabled="voiceJoiningChannelId !== null"
+                @click="emit('joinVoice', group.id, selectedChannel.id, selectedChannel.name)"
+              >
+                <span v-if="isVoiceJoining" class="spinner sm" aria-hidden="true"></span>
+                {{ isVoiceJoining ? "正在连接…" : "加入语音" }}
+              </button>
+            </section>
+
+            <section class="dc-events">
+              <h3>群组动态 <span>{{ eventViews.length }}</span></h3>
+              <ol v-if="eventViews.length">
+                <li v-for="event in eventViews" :key="event.id">
+                  <span class="dc-event-dot" aria-hidden="true"></span>
+                  <p>{{ event.text }}</p>
+                  <time>{{ formatDateTime(event.time) }}</time>
+                </li>
+              </ol>
+              <p v-else class="dc-empty-line">
+                还没有动态。成员通过邀请链接或公开搜索加入时会在这里显示系统消息。
+              </p>
+            </section>
+          </div>
+
+          <div class="dc-composer" aria-hidden="true">
+            <div class="dc-composer-box">
+              <button class="dc-composer-plus" type="button" disabled title="附件将在后续步骤接入">
+                <Icon name="plus" :size="18" />
+              </button>
+              <input type="text" disabled placeholder="文字聊天将在后续步骤接入" />
+            </div>
+            <p class="dc-composer-note">当前阶段：语音频道可用 · 文字消息尚未接入</p>
+          </div>
+        </div>
+
+        <div
+          v-if="mobileMembersOpen"
+          class="dc-members-scrim"
+          aria-hidden="true"
+          @click="mobileMembersOpen = false"
+        ></div>
+        <aside class="dc-members" :class="{ open: mobileMembersOpen }" aria-label="群组成员">
+          <div class="dc-members-head">
+            <strong>成员</strong>
+            <span>{{ detail.members.length }}</span>
+            <button
+              class="dc-icon-btn dc-members-close"
+              type="button"
+              aria-label="关闭成员列表"
+              @click="mobileMembersOpen = false"
+            >
+              <Icon name="x" :size="16" />
             </button>
           </div>
-          <p class="hint">
-            首次使用即自动入群并失效；所有群组成员都可以生成。在「加入群组」中粘贴即可。
-          </p>
-        </div>
-        <button class="icon-btn" type="button" aria-label="关闭邀请链接" @click="invite = null">
-          ✕
-        </button>
+          <div class="dc-members-scroll" @click="memberMenuId = null">
+            <section v-for="section in memberSections" :key="section.key" class="dc-role-group">
+              <h4>
+                {{ section.title }}
+                <span>{{ section.list.length }}</span>
+              </h4>
+              <p v-if="section.list.length === 0" class="dc-empty-line">暂无{{ section.title }}</p>
+              <ul v-else>
+                <li
+                  v-for="member in section.list"
+                  :key="member.id"
+                  class="dc-member"
+                  :class="{ self: member.id === user.id }"
+                >
+                  <button
+                    class="dc-member-row"
+                    type="button"
+                    :disabled="!canOpenMenu(member)"
+                    :title="canOpenMenu(member) ? '管理成员' : undefined"
+                    @click.stop="toggleMemberMenu(member)"
+                  >
+                    <span class="dc-avatar md" :class="member.role" aria-hidden="true">
+                      {{ initialOf(member.displayName) }}
+                    </span>
+                    <span class="dc-member-main">
+                      <strong>
+                        {{ member.displayName }}
+                        <em v-if="member.id === user.id">我</em>
+                      </strong>
+                      <span>@{{ member.username }}</span>
+                    </span>
+                    <span v-if="canOpenMenu(member)" class="dc-member-more" aria-hidden="true">
+                      <Icon name="more" :size="16" />
+                    </span>
+                  </button>
+
+                  <div
+                    v-if="memberMenuId === member.id"
+                    class="dc-member-menu"
+                    role="menu"
+                    @click.stop
+                  >
+                    <button
+                      v-if="canChangeRole(member)"
+                      class="dc-menu-item"
+                      type="button"
+                      role="menuitem"
+                      :disabled="busy"
+                      @click="toggleRole(member); memberMenuId = null"
+                    >
+                      <span>{{ member.role === "admin" ? "设为成员" : "设为管理员" }}</span>
+                    </button>
+                    <button
+                      v-if="canTransfer(member)"
+                      class="dc-menu-item"
+                      type="button"
+                      role="menuitem"
+                      :disabled="busy"
+                      @click="transferOwnership(member)"
+                    >
+                      <span>{{
+                        confirmTransferId === member.id ? "再次点击确认转让" : "转让群主"
+                      }}</span>
+                    </button>
+                    <button
+                      v-if="canManageMember(member)"
+                      class="dc-menu-item danger"
+                      type="button"
+                      role="menuitem"
+                      :disabled="busy"
+                      @click="removeMember(member)"
+                    >
+                      <span>{{ confirmRemoveId === member.id ? "再次点击确认移出" : "移出群组" }}</span>
+                    </button>
+                  </div>
+                </li>
+              </ul>
+            </section>
+            <p class="dc-members-hint">
+              被移出的成员会进入黑名单：期间看不到该群组，也不能通过链接或公开搜索重新加入。
+            </p>
+          </div>
+        </aside>
       </div>
+    </template>
 
+    <Modal
+      v-if="(invite || inviteBusy) && group"
+      title="邀请好友"
+      subtitle="生成一次性入群链接，首次使用即自动入群并失效。"
+      @close="closeInvite"
+    >
+      <div v-if="inviteBusy && !invite" class="dc-modal-loading">
+        <span class="spinner" aria-hidden="true"></span>
+        <p>正在生成邀请链接…</p>
+      </div>
+      <div v-else-if="invite" class="dc-invite">
+        <div class="dc-invite-link">
+          <code>{{ invite.url }}</code>
+        </div>
+        <button class="btn primary dc-invite-copy" type="button" @click="copyInvite">
+          <Icon :name="inviteCopied ? 'check' : 'copy'" :size="16" />
+          <span>{{ inviteCopied ? "已复制" : "复制链接" }}</span>
+        </button>
+        <p class="hint">所有群组成员都可以生成邀请链接。朋友在「加入群组」中粘贴即可。</p>
+      </div>
       <p v-if="actionError" class="form-error" role="alert">{{ actionError }}</p>
+      <template #footer>
+        <button class="btn ghost" type="button" :disabled="inviteBusy" @click="closeInvite">
+          关闭
+        </button>
+      </template>
+    </Modal>
 
-      <form v-if="showChannelForm && isManager" class="channel-form" @submit.prevent="createChannel">
-        <label class="field grow">
-          <span>新频道名称</span>
+    <Modal
+      v-if="showChannelForm && isManager"
+      title="新建频道"
+      subtitle="每个频道同时具备文字与语音能力。"
+      @close="closeChannelForm"
+    >
+      <form id="dc-channel-form" class="dialog-form" @submit.prevent="createChannel">
+        <label class="field">
+          <span>频道名称</span>
           <input
             v-model="newChannelName"
             type="text"
@@ -381,126 +739,36 @@ async function leaveGroup() {
             autofocus
           />
         </label>
-        <button class="btn primary" type="submit" :disabled="channelBusy">
+        <p v-if="actionError" class="form-error" role="alert">{{ actionError }}</p>
+      </form>
+      <template #footer>
+        <button class="btn ghost" type="button" :disabled="channelBusy" @click="closeChannelForm">
+          取消
+        </button>
+        <button class="btn primary" type="submit" form="dc-channel-form" :disabled="channelBusy">
           {{ channelBusy ? "创建中…" : "创建频道" }}
         </button>
-      </form>
+      </template>
+    </Modal>
 
-      <div class="group-columns">
-        <div class="group-column">
-          <section class="panel-block">
-            <div class="block-head">
-              <h2>频道</h2>
-              <span class="tag">{{ detail.channels.length }}</span>
-            </div>
-            <ul class="channel-list">
-              <li v-for="channel in detail.channels" :key="channel.id" class="channel-item">
-                <span class="channel-hash" aria-hidden="true">#</span>
-                <div class="channel-main">
-                  <strong>{{ channel.name }}</strong>
-                  <span>文字常驻 · 语音按需开启</span>
-                </div>
-                <span class="channel-date">{{ formatDate(channel.createdAt) }}</span>
-                <button
-                  class="btn small ghost voice-join-btn"
-                  :class="{ active: props.voiceChannelId === channel.id }"
-                  type="button"
-                  :disabled="props.voiceChannelId === channel.id"
-                  @click="emit('joinVoice', group.id, channel.id, channel.name)"
-                >
-                  {{ props.voiceChannelId === channel.id ? "语音中" : "加入语音" }}
-                </button>
-              </li>
-            </ul>
-            <p v-if="!isManager" class="hint">
-              只有群主与管理员可以创建频道。所有频道同时具备文字与语音能力。
-            </p>
-          </section>
-
-          <section class="panel-block">
-            <div class="block-head">
-              <h2>群组动态</h2>
-              <span class="tag">{{ eventViews.length }}</span>
-            </div>
-            <ol v-if="eventViews.length" class="event-list">
-              <li v-for="event in eventViews" :key="event.id">
-                <span class="event-dot" aria-hidden="true"></span>
-                <p>{{ event.text }}</p>
-                <time>{{ formatDateTime(event.time) }}</time>
-              </li>
-            </ol>
-            <p v-else class="empty-inline">
-              还没有动态。成员通过邀请链接或公开搜索加入时会在这里显示系统消息。
-            </p>
-          </section>
-        </div>
-
-        <section class="panel-block members-block">
-          <div class="block-head">
-            <h2>成员</h2>
-            <span class="tag">{{ detail.members.length }}</span>
-          </div>
-
-          <div v-for="section in [
-            { key: 'owner', title: '群主', list: ownerMembers },
-            { key: 'admin', title: '管理员', list: adminMembers },
-            { key: 'member', title: '普通成员', list: plainMembers },
-          ]" :key="section.key" class="member-section">
-            <h3>
-              {{ section.title }}
-              <span>{{ section.list.length }}</span>
-            </h3>
-            <p v-if="section.list.length === 0" class="member-empty">暂无{{ section.title }}</p>
-            <ul v-else class="member-list">
-              <li v-for="member in section.list" :key="member.id" class="member-item">
-                <span class="avatar member-avatar" :class="member.role" aria-hidden="true">
-                  {{ initialOf(member.displayName) }}
-                </span>
-                <div class="member-main">
-                  <strong>
-                    {{ member.displayName }}
-                    <em v-if="member.id === user.id">我</em>
-                  </strong>
-                  <span>@{{ member.username }}</span>
-                </div>
-                <div v-if="canManageMember(member) || canChangeRole(member)" class="member-actions">
-                  <button
-                    v-if="canChangeRole(member)"
-                    class="mini-btn"
-                    type="button"
-                    :disabled="busy"
-                    @click="toggleRole(member)"
-                  >
-                    {{ member.role === "admin" ? "设为成员" : "设为管理员" }}
-                  </button>
-                  <button
-                    v-if="canManageMember(member)"
-                    class="mini-btn danger"
-                    type="button"
-                    :disabled="busy"
-                    @click="removeMember(member)"
-                  >
-                    {{ confirmRemoveId === member.id ? "确认移除？" : "移除" }}
-                  </button>
-                  <button
-                    v-if="canTransfer(member)"
-                    class="mini-btn"
-                    type="button"
-                    :disabled="busy"
-                    @click="transferOwnership(member)"
-                  >
-                    {{ confirmTransferId === member.id ? "确认转让？" : "转让群主" }}
-                  </button>
-                </div>
-              </li>
-            </ul>
-          </div>
-
-          <p class="hint members-hint">
-            被移除的成员会进入黑名单：期间看不到该群组，也不能通过链接或公开搜索重新加入。
-          </p>
-        </section>
-      </div>
-    </div>
+    <Modal
+      v-if="confirmLeave && group"
+      title="退出群组"
+      :subtitle="`确定要退出「${group.name}」吗？`"
+      @close="confirmLeave = false"
+    >
+      <p class="dc-modal-text">
+        退出后将不再看到该群组；如果你正在该群组语音中，也会同时断开连接。重新加入需要新的邀请链接或通过公开搜索。
+      </p>
+      <p v-if="actionError" class="form-error" role="alert">{{ actionError }}</p>
+      <template #footer>
+        <button class="btn ghost" type="button" :disabled="busy" @click="confirmLeave = false">
+          取消
+        </button>
+        <button class="btn danger" type="button" :disabled="busy || isOwner" @click="leaveGroup">
+          {{ busy ? "退出中…" : "确认退出" }}
+        </button>
+      </template>
+    </Modal>
   </section>
 </template>

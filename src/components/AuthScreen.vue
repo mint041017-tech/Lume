@@ -83,7 +83,7 @@ async function submit() {
         <span class="brand-tagline">开黑语音 · 群组 · 屏幕分享</span>
       </div>
 
-      <p class="eyebrow">第 3 步 · 语音闭环</p>
+      <p class="eyebrow">固定群组 · 长期语音频道</p>
       <h1>{{ heading }}</h1>
       <p class="lede">{{ subheading }}</p>
 

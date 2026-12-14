@@ -272,6 +272,25 @@ pub struct RtcToken {
     pub issued_at: i64,
     pub expires_at: i64,
     pub ttl_seconds: i64,
+    pub lease_id: String,
+    #[serde(default)]
+    pub replaced: bool,
+    #[serde(default)]
+    pub left_channel_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VoiceState {
+    pub active: bool,
+    #[serde(default)]
+    pub reason: Option<String>,
+    #[serde(default)]
+    pub channel_id: Option<String>,
+    #[serde(default)]
+    pub lease_id: Option<String>,
+    #[serde(default)]
+    pub expires_at: Option<i64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -561,6 +580,43 @@ impl ApiClient {
             )
             .await?;
         Ok(response.rtc)
+    }
+
+    pub async fn voice_state(
+        &self,
+        token: &str,
+        channel_id: &str,
+        lease_id: &str,
+    ) -> Result<VoiceState, ApiError> {
+        self.request(
+            Method::GET,
+            &format!(
+                "/api/channels/{}/voice/state?leaseId={}",
+                url_encode(channel_id),
+                url_encode(lease_id)
+            ),
+            Some(token),
+            None,
+        )
+        .await
+    }
+
+    pub async fn voice_leave(
+        &self,
+        token: &str,
+        channel_id: &str,
+        lease_id: &str,
+    ) -> Result<(), ApiError> {
+        let body = serde_json::json!({ "leaseId": lease_id });
+        let _: Value = self
+            .request(
+                Method::POST,
+                &format!("/api/channels/{}/voice/leave", url_encode(channel_id)),
+                Some(token),
+                Some(&body),
+            )
+            .await?;
+        Ok(())
     }
 }
 

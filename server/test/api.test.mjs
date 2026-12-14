@@ -424,6 +424,145 @@ async function main() {
     }
   });
 
+  await step("语音会话租约：设备绑定、换设备替换、权限撤销与登出失效", async () => {
+    const owner = {
+      username: shortName("voiceown"),
+      password: "{{SECRET_vq7x2mra}}",
+      displayName: "Voice Owner",
+    };
+    const helper = {
+      username: shortName("voiceh"),
+      password: "{{SECRET_h4k9szwp}}",
+      displayName: "Voice Helper",
+    };
+    let r = await api("POST", "/api/auth/register", { body: owner });
+    assert.equal(r.status, 201);
+    const tokenA = r.data.token;
+    state.voiceOwnerId = r.data.user.id;
+    r = await api("POST", "/api/auth/register", { body: helper });
+    assert.equal(r.status, 201);
+    const helperToken = r.data.token;
+    const helperId = r.data.user.id;
+
+    r = await api("POST", "/api/groups", {
+      token: tokenA,
+      body: { name: "语音租约测试群" },
+    });
+    assert.equal(r.status, 201);
+    const groupId = r.data.group.id;
+    r = await api("GET", `/api/groups/${groupId}`, { token: tokenA });
+    assert.equal(r.status, 200);
+    const channel1 = r.data.channels[0].id;
+    r = await api("POST", `/api/groups/${groupId}/channels`, {
+      token: tokenA,
+      body: { name: "语音二号" },
+    });
+    assert.equal(r.status, 201);
+    const channel2 = r.data.channel.id;
+
+    // 第二台设备会话
+    r = await api("POST", "/api/auth/login", {
+      body: { username: owner.username, password: owner.password },
+    });
+    assert.equal(r.status, 200);
+    const tokenB = r.data.token;
+
+    // 设备 A 加入频道 1，拿到租约
+    r = await api("POST", `/api/channels/${channel1}/token`, { token: tokenA });
+    assert.equal(r.status, 200, JSON.stringify(r.data));
+    const leaseA = r.data.rtc.leaseId;
+    assert.equal(typeof leaseA, "string");
+    assert.equal(r.data.rtc.replaced, false);
+    assert.equal(r.data.rtc.leftChannelId, null);
+    assert.equal(r.data.rtc.channelName, channel1);
+    assert.equal(r.data.rtc.userAccount, state.voiceOwnerId);
+
+    r = await api("GET", `/api/channels/${channel1}/voice/state?leaseId=${leaseA}`, { token: tokenA });
+    assert.equal(r.status, 200);
+    assert.equal(r.data.active, true);
+    assert.equal(r.data.leaseId, leaseA);
+
+    // 同一设备续签/重连：租约不变
+    r = await api("POST", `/api/channels/${channel1}/token`, { token: tokenA });
+    assert.equal(r.status, 200);
+    assert.equal(r.data.rtc.leaseId, leaseA);
+    assert.equal(r.data.rtc.replaced, false);
+
+    // 缺少 leaseId 校验
+    r = await api("GET", `/api/channels/${channel1}/voice/state`, { token: tokenA });
+    assert.equal(r.status, 400);
+    assert.equal(r.data.error.code, "validation_error");
+
+    // 设备 B 加入同频道：替换设备 A
+    r = await api("POST", `/api/channels/${channel1}/token`, { token: tokenB });
+    assert.equal(r.status, 200);
+    const leaseB = r.data.rtc.leaseId;
+    assert.notEqual(leaseB, leaseA);
+    assert.equal(r.data.rtc.replaced, true);
+    assert.equal(r.data.rtc.leftChannelId, null);
+
+    r = await api("GET", `/api/channels/${channel1}/voice/state?leaseId=${leaseA}`, { token: tokenA });
+    assert.equal(r.status, 200);
+    assert.deepEqual(r.data, { active: false, reason: "replaced" });
+    r = await api("GET", `/api/channels/${channel1}/voice/state?leaseId=${leaseB}`, { token: tokenB });
+    assert.equal(r.status, 200);
+    assert.equal(r.data.active, true);
+
+    // 同账号切换频道：旧频道自动离开
+    r = await api("POST", `/api/channels/${channel2}/token`, { token: tokenB });
+    assert.equal(r.status, 200);
+    const lease2 = r.data.rtc.leaseId;
+    assert.equal(r.data.rtc.leftChannelId, channel1);
+    r = await api("GET", `/api/channels/${channel1}/voice/state?leaseId=${leaseB}`, { token: tokenB });
+    assert.equal(r.status, 200);
+    assert.deepEqual(r.data, { active: false, reason: "left" });
+
+    // 主动离开：租约删除
+    r = await api("POST", `/api/channels/${channel2}/voice/leave`, {
+      token: tokenB,
+      body: { leaseId: lease2 },
+    });
+    assert.equal(r.status, 200);
+    r = await api("GET", `/api/channels/${channel2}/voice/state?leaseId=${lease2}`, { token: tokenB });
+    assert.equal(r.status, 200);
+    assert.deepEqual(r.data, { active: false, reason: "left" });
+
+    // 重新加入并建立成员关系
+    r = await api("POST", `/api/channels/${channel2}/token`, { token: tokenB });
+    assert.equal(r.status, 200);
+    const lease3 = r.data.rtc.leaseId;
+    r = await api("POST", `/api/groups/${groupId}/invites`, { token: tokenA });
+    assert.equal(r.status, 201);
+    const inviteCode = r.data.invite.code;
+    r = await api("POST", `/api/invites/${inviteCode}/redeem`, { token: helperToken });
+    assert.equal(r.status, 200);
+    r = await api("POST", `/api/groups/${groupId}/transfer`, {
+      token: tokenA,
+      body: { userId: helperId },
+    });
+    assert.equal(r.status, 200, JSON.stringify(r.data));
+    r = await api("POST", `/api/groups/${groupId}/leave`, { token: tokenA });
+    assert.equal(r.status, 200);
+    r = await api("GET", `/api/channels/${channel2}/voice/state?leaseId=${lease3}`, { token: tokenB });
+    assert.equal(r.status, 403);
+    assert.equal(r.data.error.code, "voice_revoked");
+
+    // 登出清除该会话绑定的语音租约
+    r = await api("POST", `/api/channels/${channel2}/token`, { token: helperToken });
+    assert.equal(r.status, 200);
+    const leaseHelper = r.data.rtc.leaseId;
+    r = await api("POST", "/api/auth/login", {
+      body: { username: helper.username, password: helper.password },
+    });
+    assert.equal(r.status, 200);
+    const helperToken2 = r.data.token;
+    r = await api("POST", "/api/auth/logout", { token: helperToken });
+    assert.equal(r.status, 200);
+    r = await api("GET", `/api/channels/${channel2}/voice/state?leaseId=${leaseHelper}`, { token: helperToken2 });
+    assert.equal(r.status, 200);
+    assert.deepEqual(r.data, { active: false, reason: "left" });
+  });
+
   await step("退出登录后令牌失效", async () => {
     let r = await api("POST", "/api/auth/logout", { token: state.bobToken });
     assert.equal(r.status, 200);

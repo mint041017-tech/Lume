@@ -540,9 +540,10 @@ async function handleLogin(request: Request, env: Env): Promise<Response> {
 
 async function handleLogout(request: Request, env: Env): Promise<Response> {
   const auth = await authenticate(request, env);
-  await env.DB.prepare("DELETE FROM sessions WHERE token_hash = ?")
-    .bind(auth.tokenHash)
-    .run();
+  await env.DB.batch([
+    env.DB.prepare("DELETE FROM sessions WHERE token_hash = ?").bind(auth.tokenHash),
+    env.DB.prepare("DELETE FROM voice_sessions WHERE session_hash = ?").bind(auth.tokenHash),
+  ]);
   return json({ ok: true });
 }
 
@@ -803,6 +804,56 @@ async function handleCreateRtcToken(
     userAccount: auth.user.id,
     ttlSeconds,
   });
+
+  // 语音会话租约：绑定当前登录设备会话（tokenHash）。同一账号只允许一个语音频道，
+  // 新设备（不同登录会话）加入同一频道时替换旧租约；同一设备续签/重连沿用原租约。
+  const now = Date.now();
+  const existing = await env.DB.prepare(
+    `SELECT channel_id, lease_id, session_hash FROM voice_sessions
+      WHERE user_id = ? ORDER BY updated_at DESC LIMIT 1`,
+  )
+    .bind(auth.user.id)
+    .first<{ channel_id: string; lease_id: string; session_hash: string }>();
+  let leaseId: string;
+  let replaced = false;
+  let leftChannelId: string | null = null;
+  if (existing && existing.channel_id === channel.id && existing.session_hash === auth.tokenHash) {
+    leaseId = existing.lease_id;
+  } else {
+    leaseId = crypto.randomUUID();
+    replaced = Boolean(existing && existing.channel_id === channel.id);
+    leftChannelId = existing && existing.channel_id !== channel.id ? existing.channel_id : null;
+  }
+  await env.DB.batch([
+    env.DB.prepare("DELETE FROM voice_sessions WHERE user_id = ? AND channel_id <> ?").bind(
+      auth.user.id,
+      channel.id,
+    ),
+    env.DB.prepare(
+      `INSERT INTO voice_sessions
+         (channel_id, user_id, group_id, lease_id, session_hash, joined_at, expires_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT (channel_id, user_id) DO UPDATE SET
+         group_id = excluded.group_id,
+         lease_id = excluded.lease_id,
+         session_hash = excluded.session_hash,
+         expires_at = excluded.expires_at,
+         updated_at = excluded.updated_at,
+         joined_at = CASE
+           WHEN voice_sessions.lease_id = excluded.lease_id THEN voice_sessions.joined_at
+           ELSE excluded.joined_at
+         END`,
+    ).bind(
+      channel.id,
+      auth.user.id,
+      channel.group_id,
+      leaseId,
+      auth.tokenHash,
+      now,
+      result.expiresAt,
+      now,
+    ),
+  ]);
   return json({
     rtc: {
       appId,
@@ -812,8 +863,80 @@ async function handleCreateRtcToken(
       issuedAt: result.issuedAt,
       expiresAt: result.expiresAt,
       ttlSeconds,
+      leaseId,
+      replaced,
+      leftChannelId,
     },
   });
+}
+
+async function handleVoiceState(
+  request: Request,
+  env: Env,
+  channelId: string,
+  url: URL,
+): Promise<Response> {
+  const auth = await authenticate(request, env);
+  const channel = await env.DB.prepare("SELECT id, group_id FROM channels WHERE id = ?")
+    .bind(channelId)
+    .first<{ id: string; group_id: string }>();
+  if (!channel) {
+    throw new HttpError(404, "channel_not_found", "频道不存在或你没有访问权限");
+  }
+  const membership = await getMembership(env, channel.group_id, auth.user.id);
+  if (!membership) {
+    // 成员被移除或退出群组：立即清除其语音租约，客户端下次轮询即退出语音。
+    await env.DB.prepare("DELETE FROM voice_sessions WHERE group_id = ? AND user_id = ?")
+      .bind(channel.group_id, auth.user.id)
+      .run();
+    throw new HttpError(403, "voice_revoked", "你已失去该群组的语音权限");
+  }
+  const leaseId = (url.searchParams.get("leaseId") ?? "").trim();
+  if (!leaseId) {
+    throw new HttpError(400, "validation_error", "缺少语音会话标识");
+  }
+  const row = await env.DB.prepare(
+    "SELECT lease_id, expires_at FROM voice_sessions WHERE channel_id = ? AND user_id = ?",
+  )
+    .bind(channel.id, auth.user.id)
+    .first<{ lease_id: string; expires_at: number }>();
+  if (!row) {
+    return json({ active: false, reason: "left" });
+  }
+  if (row.lease_id !== leaseId) {
+    return json({ active: false, reason: "replaced" });
+  }
+  const now = Math.floor(Date.now() / 1000);
+  if (row.expires_at <= now) {
+    await env.DB.prepare(
+      "DELETE FROM voice_sessions WHERE channel_id = ? AND user_id = ? AND lease_id = ?",
+    )
+      .bind(channel.id, auth.user.id, row.lease_id)
+      .run();
+    return json({ active: false, reason: "expired" });
+  }
+  return json({
+    active: true,
+    channelId: channel.id,
+    leaseId: row.lease_id,
+    expiresAt: row.expires_at,
+  });
+}
+
+async function handleVoiceLeave(
+  request: Request,
+  env: Env,
+  channelId: string,
+): Promise<Response> {
+  const auth = await authenticate(request, env);
+  const body = await readJson(request);
+  const leaseId = requireString(body, "leaseId", "语音会话", { min: 1, max: 64 });
+  await env.DB.prepare(
+    "DELETE FROM voice_sessions WHERE channel_id = ? AND user_id = ? AND lease_id = ?",
+  )
+    .bind(channelId, auth.user.id, leaseId)
+    .run();
+  return json({ ok: true });
 }
 
 async function handleCreateInvite(
@@ -977,9 +1100,16 @@ async function handleLeaveGroup(
   if (role === "owner") {
     throw new HttpError(409, "owner_must_transfer", "群主需先转让群组或解散群组后才能退出");
   }
-  await env.DB.prepare("DELETE FROM group_members WHERE group_id = ? AND user_id = ?")
-    .bind(groupId, auth.user.id)
-    .run();
+  await env.DB.batch([
+    env.DB.prepare("DELETE FROM group_members WHERE group_id = ? AND user_id = ?").bind(
+      groupId,
+      auth.user.id,
+    ),
+    env.DB.prepare("DELETE FROM voice_sessions WHERE group_id = ? AND user_id = ?").bind(
+      groupId,
+      auth.user.id,
+    ),
+  ]);
   return json({ ok: true });
 }
 
@@ -1043,6 +1173,10 @@ async function handleRemoveMember(
        ON CONFLICT (group_id, user_id) DO UPDATE SET banned_by = excluded.banned_by, banned_at = excluded.banned_at`,
     ).bind(groupId, targetUserId, auth.user.id, now),
     env.DB.prepare("DELETE FROM group_members WHERE group_id = ? AND user_id = ?").bind(
+      groupId,
+      targetUserId,
+    ),
+    env.DB.prepare("DELETE FROM voice_sessions WHERE group_id = ? AND user_id = ?").bind(
       groupId,
       targetUserId,
     ),
@@ -1129,6 +1263,19 @@ async function route(request: Request, env: Env): Promise<Response> {
     segments[3] === "token"
   ) {
     return handleCreateRtcToken(request, env, segments[2]);
+  }
+
+  if (
+    segments[1] === "channels" &&
+    segments.length === 5 &&
+    segments[3] === "voice"
+  ) {
+    if (method === "GET" && segments[4] === "state") {
+      return handleVoiceState(request, env, segments[2], url);
+    }
+    if (method === "POST" && segments[4] === "leave") {
+      return handleVoiceLeave(request, env, segments[2]);
+    }
   }
 
   if (segments[1] === "groups") {

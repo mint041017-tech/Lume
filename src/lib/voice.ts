@@ -14,6 +14,14 @@ export interface VoiceJoinInfo {
 
 export type VoiceConnection = "connecting" | "connected" | "reconnecting" | "failed";
 
+export interface VoiceParticipantView {
+  uid: number;
+  label: string;
+  volume: number;
+  speaking: boolean;
+  isSelf: boolean;
+}
+
 export interface VoiceEventPayload {
   kind: string;
   code: number;

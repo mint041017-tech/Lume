@@ -4,6 +4,7 @@ mod commands;
 pub mod native;
 
 use commands::AppState;
+use std::sync::Arc;
 use tauri::Manager;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -33,7 +34,8 @@ pub fn run() {
             let state = AppState::new(api, session_path);
             let voice = state.voice_handle();
             app.manage(state);
-            commands::spawn_voice_monitor(app.handle().clone(), voice);
+            commands::spawn_voice_monitor(app.handle().clone(), Arc::clone(&voice));
+            commands::spawn_voice_lease_monitor(app.handle().clone(), voice);
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![

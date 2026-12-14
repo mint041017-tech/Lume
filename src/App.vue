@@ -4,6 +4,7 @@ import { listen } from "@tauri-apps/api/event";
 import {
   api,
   normalizeError,
+  type Channel,
   type Group,
   type GroupDetail,
   type User,
@@ -13,13 +14,14 @@ import {
   type VoiceConnection,
   type VoiceEventPayload,
   type VoiceJoinInfo,
+  type VoiceParticipantView,
 } from "./lib/voice";
 import AuthScreen from "./components/AuthScreen.vue";
-import GroupSidebar from "./components/GroupSidebar.vue";
+import GroupRail from "./components/GroupRail.vue";
+import ChannelSidebar from "./components/ChannelSidebar.vue";
 import GroupPanel from "./components/GroupPanel.vue";
 import CreateGroupDialog from "./components/CreateGroupDialog.vue";
 import JoinGroupDialog from "./components/JoinGroupDialog.vue";
-import VoiceDock from "./components/VoiceDock.vue";
 import logoLight from "./assets/lume-logo-light.png";
 
 interface Toast {
@@ -35,19 +37,14 @@ const apiBase = ref("");
 const groups = ref<Group[]>([]);
 const selectedId = ref<string | null>(null);
 const detail = ref<GroupDetail | null>(null);
+const selectedChannelId = ref<string | null>(null);
+const mobileView = ref<"channels" | "chat">("channels");
 const groupsLoading = ref(false);
 const detailLoading = ref(false);
 const dialog = ref<"create" | "join" | null>(null);
 const toasts = ref<Toast[]>([]);
+const groupPanelRef = ref<InstanceType<typeof GroupPanel> | null>(null);
 let toastSeq = 0;
-
-interface VoiceParticipant {
-  uid: number;
-  label: string;
-  volume: number;
-  speaking: boolean;
-  isSelf: boolean;
-}
 
 const voice = ref<VoiceJoinInfo | null>(null);
 const voiceStatus = ref<VoiceConnection>("connecting");
@@ -59,18 +56,19 @@ const voiceAccounts = ref<Record<number, string>>({});
 const voiceVolumes = ref<Record<number, number>>({});
 const voiceJoinedUids = ref<number[]>([]);
 const voiceJoining = ref(false);
+const voiceJoiningChannelId = ref<string | null>(null);
 let pendingVoiceEvents: VoiceEventPayload[] = [];
 let unlistenVoice: (() => void) | null = null;
 let voiceNoticeTimer: ReturnType<typeof setTimeout> | null = null;
 
-const voiceParticipants = computed<VoiceParticipant[]>(() => {
+const voiceParticipants = computed<VoiceParticipantView[]>(() => {
   const session = voice.value;
   if (!session) return [];
   const members = detail.value?.members ?? [];
   const accounts = voiceAccounts.value;
   const volumes = voiceVolumes.value;
   const selfUid = voiceUid.value;
-  const list: VoiceParticipant[] = [];
+  const list: VoiceParticipantView[] = [];
   const selfVolume = voiceMuted.value ? 0 : (volumes[selfUid ?? 0] ?? 0);
   list.push({
     uid: selfUid ?? -1,
@@ -236,16 +234,27 @@ function handleVoiceEvent(payload: VoiceEventPayload) {
         pushToast(`已离开语音 #${name}`, "ok");
       }
       break;
+    case "voiceLeaseEnded":
+      failAndLeaveVoice(payload.message ?? "语音会话已结束");
+      break;
+    case "unauthorized":
+      if (voice.value) {
+        clearVoiceUi();
+        void voiceApi.leave().catch(() => {});
+      }
+      handleUnauthorized();
+      break;
   }
 }
 
 async function joinVoice(groupId: string, channelId: string, channelName: string) {
   if (voiceJoining.value) return;
-  if (voice.value?.channelId === channelId) {
+  if (voice.value?.channelId === channelId && voice.value.groupId === groupId) {
     pushToast("已经在该频道的语音中", "ok");
     return;
   }
   voiceJoining.value = true;
+  voiceJoiningChannelId.value = channelId;
   pendingVoiceEvents = [];
   try {
     const info = await voiceApi.join(channelId, groupId, channelName);
@@ -275,6 +284,7 @@ async function joinVoice(groupId: string, channelId: string, channelName: string
     }
   } finally {
     voiceJoining.value = false;
+    voiceJoiningChannelId.value = null;
   }
 }
 
@@ -302,6 +312,17 @@ async function leaveVoice() {
   pushToast(`已离开语音 #${name}`, "ok");
 }
 
+function ensureSelectedChannel() {
+  const channels = detail.value?.channels ?? [];
+  if (channels.length === 0) {
+    selectedChannelId.value = null;
+    return;
+  }
+  if (!selectedChannelId.value || !channels.some((item) => item.id === selectedChannelId.value)) {
+    selectedChannelId.value = channels[0].id;
+  }
+}
+
 function clearSessionState() {
   const hadVoice = voice.value !== null;
   clearVoiceUi();
@@ -309,6 +330,8 @@ function clearSessionState() {
   user.value = null;
   groups.value = [];
   selectedId.value = null;
+  selectedChannelId.value = null;
+  mobileView.value = "channels";
   detail.value = null;
   dialog.value = null;
 }
@@ -320,11 +343,13 @@ function handleUnauthorized() {
 
 async function loadDetail(groupId: string, quiet = false) {
   if (!quiet) {
+    if (detail.value?.group.id !== groupId) selectedChannelId.value = null;
     detailLoading.value = true;
     detail.value = null;
   }
   try {
     detail.value = await api.groupDetail(groupId);
+    ensureSelectedChannel();
   } catch (error) {
     const normalized = normalizeError(error);
     if (normalized.code === "unauthorized") {
@@ -362,6 +387,7 @@ async function loadGroups(preferredId?: string | null) {
     if (want && list.some((group) => group.id === want)) {
       if (selectedId.value !== want || !detail.value || detail.value.group.id !== want) {
         selectedId.value = want;
+        selectedChannelId.value = null;
         await loadDetail(want);
       } else {
         await loadDetail(want, true);
@@ -371,9 +397,11 @@ async function loadGroups(preferredId?: string | null) {
     const first = list[0];
     if (first) {
       selectedId.value = first.id;
+      selectedChannelId.value = null;
       await loadDetail(first.id);
     } else {
       selectedId.value = null;
+      selectedChannelId.value = null;
       detail.value = null;
     }
   } catch (error) {
@@ -391,7 +419,24 @@ async function loadGroups(preferredId?: string | null) {
 async function selectGroup(groupId: string) {
   if (selectedId.value === groupId && detail.value?.group.id === groupId) return;
   selectedId.value = groupId;
+  selectedChannelId.value = null;
+  mobileView.value = "channels";
   await loadDetail(groupId);
+}
+
+function selectChannel(channelId: string) {
+  if (!detail.value?.channels.some((item) => item.id === channelId)) return;
+  selectedChannelId.value = channelId;
+  mobileView.value = "chat";
+}
+
+function selectVoiceFromSidebar(channel: Channel) {
+  if (!detail.value) return;
+  const groupId = detail.value.group.id;
+  selectedChannelId.value = channel.id;
+  mobileView.value = "chat";
+  if (voice.value?.channelId === channel.id && voice.value.groupId === groupId) return;
+  void joinVoice(groupId, channel.id, channel.name);
 }
 
 async function refreshCurrent() {
@@ -401,12 +446,14 @@ async function refreshCurrent() {
 
 async function handleCreated(group: Group) {
   dialog.value = null;
+  mobileView.value = "channels";
   pushToast(`群组「${group.name}」已创建`, "ok");
   await loadGroups(group.id);
 }
 
 async function handleJoined(result: { group: Group; alreadyMember: boolean }) {
   dialog.value = null;
+  mobileView.value = "channels";
   pushToast(
     result.alreadyMember
       ? `你已经在「${result.group.name}」中`
@@ -418,6 +465,8 @@ async function handleJoined(result: { group: Group; alreadyMember: boolean }) {
 
 async function handleLeft() {
   selectedId.value = null;
+  selectedChannelId.value = null;
+  mobileView.value = "channels";
   detail.value = null;
   await loadGroups();
 }
@@ -425,6 +474,8 @@ async function handleLeft() {
 async function handleAuthenticated(nextUser: User) {
   user.value = nextUser;
   selectedId.value = null;
+  selectedChannelId.value = null;
+  mobileView.value = "channels";
   detail.value = null;
   await loadGroups();
 }
@@ -484,62 +535,67 @@ onMounted(async () => {
 
   <AuthScreen v-else-if="!user" :api-base="apiBase" @authenticated="handleAuthenticated" />
 
-  <div v-else class="shell app-shell">
-    <header class="topbar app-topbar">
-      <div class="brand">
-        <img class="brand-logo" :src="logoLight" alt="Lume" width="552" height="283" />
-        <span class="brand-divider" aria-hidden="true"></span>
-        <span class="brand-tagline">开黑语音 · 群组 · 屏幕分享</span>
-      </div>
-      <div class="topbar-right">
-        <span class="base-chip">服务 <code>{{ apiBase }}</code></span>
-        <span class="status-pill ok"><i aria-hidden="true"></i><span>第 3 步 · 语音闭环</span></span>
-      </div>
-    </header>
-
-    <div class="workspace">
-      <GroupSidebar
-        :groups="groups"
-        :selected-id="selectedId"
-        :loading="groupsLoading"
-        :user="user"
-        @select="selectGroup"
-        @create="dialog = 'create'"
-        @join="dialog = 'join'"
-        @logout="logout"
-      />
-      <GroupPanel
-        :detail="detail"
-        :user="user"
-        :loading="detailLoading"
-        :voice-channel-id="voice?.channelId ?? null"
-        @refresh="refreshCurrent"
-        @left="handleLeft"
-        @toast="pushToast"
-        @unauthorized="handleUnauthorized"
-        @open-create="dialog = 'create'"
-        @open-join="dialog = 'join'"
-        @join-voice="joinVoice"
-      />
-    </div>
-
-    <VoiceDock
-      v-if="voice"
-      :channel-name="voice.channelName"
-      :status="voiceStatus"
-      :muted="voiceMuted"
-      :participants="voiceParticipants"
-      :notice="voiceNotice"
-      :error="voiceError"
-      :busy="voiceJoining"
-      @leave="leaveVoice"
-      @toggle-mute="toggleVoiceMute"
+  <div v-else class="dc-app" :class="{ 'dc-mobile-chat': mobileView === 'chat' }">
+    <GroupRail
+      :groups="groups"
+      :selected-id="selectedId"
+      :voice-group-id="voice?.groupId ?? null"
+      :voice-status="voice ? voiceStatus : null"
+      :loading="groupsLoading"
+      @select="selectGroup"
+      @create="dialog = 'create'"
+      @join="dialog = 'join'"
     />
 
-    <footer class="foot">
-      <span>Lume 0.1.0 · 账号与群组 + 语音接入</span>
-      <span>设计决策唯一来源：docs/project-memory.md</span>
-    </footer>
+    <ChannelSidebar
+      :group="detail?.group ?? null"
+      :channels="detail?.channels ?? []"
+      :selected-channel-id="selectedChannelId"
+      :voice-channel-id="voice?.channelId ?? null"
+      :voice-channel-name="voice?.channelName ?? null"
+      :voice-status="voiceStatus"
+      :voice-muted="voiceMuted"
+      :voice-notice="voiceNotice"
+      :voice-error="voiceError"
+      :voice-joining-channel-id="voiceJoiningChannelId"
+      :voice-participants="voiceParticipants"
+      :user="user"
+      :role="detail?.group.role ?? 'member'"
+      @select-channel="selectChannel"
+      @join-voice="selectVoiceFromSidebar"
+      @leave-voice="leaveVoice"
+      @toggle-mute="toggleVoiceMute"
+      @open-invite="groupPanelRef?.openInvite()"
+      @open-create-channel="groupPanelRef?.openCreateChannel()"
+      @leave-group="groupPanelRef?.requestLeave()"
+      @logout="logout"
+    />
+
+    <GroupPanel
+      ref="groupPanelRef"
+      :detail="detail"
+      :user="user"
+      :loading="detailLoading"
+      :selected-channel-id="selectedChannelId"
+      :voice-channel-id="voice?.channelId ?? null"
+      :voice-channel-name="voice?.channelName ?? null"
+      :voice-joining-channel-id="voiceJoiningChannelId"
+      :voice-status="voiceStatus"
+      :voice-muted="voiceMuted"
+      :voice-participants="voiceParticipants"
+      :voice-notice="voiceNotice"
+      :voice-error="voiceError"
+      @refresh="refreshCurrent"
+      @left="handleLeft"
+      @toast="pushToast"
+      @unauthorized="handleUnauthorized"
+      @open-create="dialog = 'create'"
+      @open-join="dialog = 'join'"
+      @join-voice="joinVoice"
+      @leave-voice="leaveVoice"
+      @toggle-mute="toggleVoiceMute"
+      @back="mobileView = 'channels'"
+    />
 
     <CreateGroupDialog v-if="dialog === 'create'" @close="dialog = null" @created="handleCreated" />
     <JoinGroupDialog v-if="dialog === 'join'" @close="dialog = null" @joined="handleJoined" />
@@ -551,176 +607,3 @@ onMounted(async () => {
     </div>
   </div>
 </template>
-
-<style>
-/* 语音停靠面板 */
-.voice-dock {
-  position: fixed;
-  left: 20px;
-  bottom: 20px;
-  z-index: 70;
-  width: min(320px, calc(100vw - 40px));
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-  padding: 14px;
-  border: 1px solid var(--border-strong);
-  border-radius: 16px;
-  background: rgba(15, 20, 28, 0.97);
-  box-shadow: 0 20px 50px -24px rgba(0, 0, 0, 0.95);
-}
-
-.voice-dock-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 10px;
-}
-
-.voice-title {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  min-width: 0;
-}
-
-.voice-title strong {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  font-size: 13px;
-}
-
-.voice-dot {
-  width: 9px;
-  height: 9px;
-  flex: 0 0 9px;
-  border-radius: 50%;
-  background: #f0b45c;
-  box-shadow: 0 0 0 3px rgba(240, 180, 92, 0.16);
-}
-
-.voice-dot.connected {
-  background: #59d49b;
-  box-shadow: 0 0 0 3px rgba(89, 212, 155, 0.16);
-}
-
-.voice-dot.reconnecting,
-.voice-dot.failed {
-  background: #ff7373;
-  box-shadow: 0 0 0 3px rgba(255, 115, 115, 0.16);
-}
-
-.voice-status {
-  color: var(--muted);
-  font-size: 11.5px;
-  white-space: nowrap;
-}
-
-.voice-status.reconnecting,
-.voice-status.failed {
-  color: #ffb3b3;
-}
-
-.voice-notice,
-.voice-error,
-.voice-empty {
-  margin: 0;
-  font-size: 12px;
-  line-height: 1.5;
-}
-
-.voice-notice {
-  color: #f0c489;
-}
-
-.voice-error {
-  color: #ffb3b3;
-}
-
-.voice-empty {
-  color: var(--faint);
-}
-
-.voice-participants {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-  margin: 0;
-  padding: 0;
-  list-style: none;
-}
-
-.voice-participants li {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  padding: 6px 8px;
-  border: 1px solid rgba(255, 255, 255, 0.05);
-  border-radius: 9px;
-  background: rgba(7, 10, 15, 0.35);
-  transition: border-color 0.15s ease;
-}
-
-.voice-participants li.speaking {
-  border-color: rgba(89, 212, 155, 0.4);
-}
-
-.voice-name {
-  flex: 1;
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  font-size: 12px;
-  color: #dfe6f0;
-}
-
-.voice-name em {
-  margin-left: 4px;
-  padding: 1px 5px;
-  border-radius: 999px;
-  background: rgba(240, 180, 92, 0.16);
-  color: #f0c489;
-  font-size: 10px;
-  font-style: normal;
-}
-
-.voice-meter {
-  width: 70px;
-  height: 4px;
-  flex: 0 0 70px;
-  overflow: hidden;
-  border-radius: 999px;
-  background: rgba(255, 255, 255, 0.08);
-}
-
-.voice-meter i {
-  display: block;
-  height: 100%;
-  border-radius: inherit;
-  background: linear-gradient(90deg, #59d49b, #f0b45c);
-  transition: width 0.12s linear;
-}
-
-.voice-dock-actions {
-  display: flex;
-  justify-content: flex-end;
-  gap: 8px;
-}
-
-.voice-dock-actions .btn.active {
-  border-color: rgba(240, 180, 92, 0.5);
-  color: #f0c489;
-}
-
-.voice-join-btn {
-  flex: 0 0 auto;
-  white-space: nowrap;
-}
-
-.voice-join-btn.active {
-  border-color: rgba(89, 212, 155, 0.45);
-  color: #8ee6bd;
-}
-</style>

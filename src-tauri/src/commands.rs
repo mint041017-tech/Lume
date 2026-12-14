@@ -54,6 +54,7 @@ pub(crate) struct VoiceSession {
     api: ApiClient,
     auth_token: String,
     expires_at: i64,
+    lease_id: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -103,7 +104,10 @@ impl AppState {
 
     fn stop_voice(&self) {
         let previous = self.voice.lock().ok().and_then(|mut guard| guard.take());
-        drop(previous);
+        if let Some(session) = previous {
+            let _ = session.engine.leave();
+            notify_voice_left(session);
+        }
     }
 
     fn token(&self) -> Result<String, ApiError> {
@@ -403,6 +407,19 @@ fn voice_error(error: AgoraError) -> ApiError {
     ApiError::new("voice_unavailable", format!("语音组件不可用：{error}"))
 }
 
+/// Tell the backend that this device is leaving the voice channel. Fire and forget:
+/// local media must stop immediately even when the network is unavailable.
+fn notify_voice_left(session: VoiceSession) {
+    let api = session.api.clone();
+    let auth_token = session.auth_token.clone();
+    let channel_id = session.channel_id.clone();
+    let lease_id = session.lease_id.clone();
+    tauri::async_runtime::spawn(async move {
+        let _ = api.voice_leave(&auth_token, &channel_id, &lease_id).await;
+    });
+    drop(session);
+}
+
 fn voice_info(session: &VoiceSession) -> VoiceJoinInfo {
     VoiceJoinInfo {
         channel_id: session.channel_id.clone(),
@@ -457,6 +474,7 @@ pub async fn voice_join(
         api: state.api.clone(),
         auth_token,
         expires_at: rtc.expires_at,
+        lease_id: rtc.lease_id.clone(),
     };
     let info = voice_info(&session);
     let mut guard = state
@@ -476,7 +494,7 @@ pub fn voice_leave(state: State<'_, AppState>) -> Result<(), ApiError> {
         .and_then(|mut guard| guard.take());
     if let Some(session) = previous {
         let _ = session.engine.leave();
-        drop(session);
+        notify_voice_left(session);
     }
     Ok(())
 }
@@ -546,6 +564,94 @@ pub(crate) fn spawn_voice_monitor(app: AppHandle, voice: Arc<Mutex<Option<VoiceS
     });
 }
 
+/// Poll the Cloudflare voice lease while connected. The server is the source of
+/// truth for "replaced by another device" and "membership/permission revoked",
+/// neither of which Agora itself can know about.
+pub(crate) fn spawn_voice_lease_monitor(
+    app: AppHandle,
+    voice: Arc<Mutex<Option<VoiceSession>>>,
+) {
+    std::thread::spawn(move || loop {
+        std::thread::sleep(Duration::from_secs(5));
+        let target = {
+            let Ok(guard) = voice.lock() else {
+                break;
+            };
+            guard.as_ref().map(|session| {
+                (
+                    session.api.clone(),
+                    session.auth_token.clone(),
+                    session.channel_id.clone(),
+                    session.lease_id.clone(),
+                )
+            })
+        };
+        let Some((api, auth_token, channel_id, lease_id)) = target else {
+            continue;
+        };
+        let result =
+            tauri::async_runtime::block_on(api.voice_state(&auth_token, &channel_id, &lease_id));
+        match result {
+            Ok(state) if state.active => {}
+            Ok(state) => {
+                let message = match state.reason.as_deref() {
+                    Some("replaced") => "语音会话已在其他设备接替，已退出语音",
+                    Some("expired") => "语音会话已过期，请重新加入语音",
+                    _ => "语音会话已结束，已退出语音",
+                };
+                end_voice_session(&app, &voice, &channel_id, &lease_id, message, "voiceLeaseEnded");
+            }
+            Err(error) => {
+                let (message, kind) = match error.code.as_str() {
+                    "voice_revoked" => ("你已不在该群组中，语音连接已断开", "voiceLeaseEnded"),
+                    "unauthorized" => ("登录状态已失效，请重新登录", "unauthorized"),
+                    _ => continue,
+                };
+                end_voice_session(&app, &voice, &channel_id, &lease_id, message, kind);
+            }
+        }
+    });
+}
+
+fn end_voice_session(
+    app: &AppHandle,
+    voice: &Arc<Mutex<Option<VoiceSession>>>,
+    channel_id: &str,
+    lease_id: &str,
+    message: &str,
+    kind: &str,
+) {
+    let previous = {
+        let Ok(mut guard) = voice.lock() else {
+            return;
+        };
+        match guard.as_ref() {
+            Some(session) if session.channel_id == channel_id && session.lease_id == lease_id => {
+                guard.take()
+            }
+            _ => None,
+        }
+    };
+    let Some(session) = previous else {
+        return;
+    };
+    let _ = session.engine.leave();
+    drop(session);
+    let payload = VoiceEventPayload {
+        kind: kind.to_owned(),
+        code: 0,
+        reason: 0,
+        elapsed_ms: 0,
+        uid: 0,
+        channel: None,
+        user_account: None,
+        message: Some(message.to_owned()),
+        channel_id: Some(channel_id.to_owned()),
+        expires_at: None,
+    };
+    let _ = app.emit("voice-event", payload);
+}
+
 fn dispatch_voice_event(
     app: &AppHandle,
     voice: &Arc<Mutex<Option<VoiceSession>>>,
@@ -610,6 +716,7 @@ fn spawn_token_renewal(app: AppHandle, voice: Arc<Mutex<Option<VoiceSession>>>) 
                             match session.engine.renew_token(&rtc.token) {
                                 Ok(()) => {
                                     session.expires_at = rtc.expires_at;
+                                    session.lease_id = rtc.lease_id.clone();
                                     renewed_expires = Some(rtc.expires_at);
                                 }
                                 Err(error) => {

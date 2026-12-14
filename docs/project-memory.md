@@ -9,7 +9,7 @@
 - 功能参考：KOOK 的语音与屏幕分享，但产品范围已明显扩展为“群组 + 完整文字聊天 + 语音 + 屏幕分享”。
 - 技术栈：**Rust、C++、Tauri 2、Vue 3**。
 - 持续记忆：后续会话/Agent 开始工作前阅读本文件与根目录 `AGENTS.md`，有重大决策时更新并追加变更记录。
-- 当前阶段：**实现阶段**。2026-12-15 已创建工程并完成第 5 节第 1 步（工程骨架）的 Windows 可运行与 Android 可安装启动验证；下一步为第 2 步。
+- 当前阶段：**实现阶段**。2026-12-15 已创建工程并完成第 5 节第 1 步（工程骨架）与第 2 步（账号与群组闭环）；下一步为第 3 步（Agora 语音闭环，需要真实的 Agora App ID / App Certificate 与测试凭据）。
 - 工程结构（2026-12-15 落地）：
   - 根目录：Vue 3 + TypeScript + Vite 前端（`src/`、`src/assets/`、`public/`、`index.html`）。
   - `src-tauri/`：Rust 客户端核心、Tauri 2 配置；`src-tauri/native/`：C++ 补充模块（`build.rs` 用 MSVC `cl` 编译为静态库并链接，`/utf-8` 保证源文件中文注释在 CP936 下可编译）。
@@ -18,6 +18,7 @@
   - `.cargo/config.toml`：本机网络环境使用 rsproxy 稀疏索引替代 crates.io。
 - 常用命令（Windows 本机已验证）：`pnpm dev`、`pnpm build`、`pnpm tauri dev`、`pnpm tauri build`、`cargo test --manifest-path src-tauri/Cargo.toml`、`pnpm tauri android build --debug --apk --target x86_64`。Android 构建需设置 `ANDROID_HOME`、`NDK_HOME`、`JAVA_HOME`（本机：`C:/Android/Sdk`、`ndk/28.2.13676358`、Microsoft JDK 17）并已 `rustup target add x86_64-linux-android`。
 - 第 1 步验收结论（2026-12-15）：Windows `cargo test` 3 项通过、debug 构建可运行并通过 Rust↔C++ 自检（校验和 `0x37AB5EE6` 一致）；Android debug APK 在 `x86_64` 模拟器（AVD `folia_m0`，1080×2400）安装、启动、渲染并通过同一自检，安全区（状态栏/导航栏）适配完成。
+- 第 2 步验收结论（2026-12-15）：新增 Cloudflare Worker + D1 后端（`server/`），提供注册/登录/登出/me、群组创建（默认「大厅」频道）、频道创建、一次性入群链接生成与兑换、公开群组搜索与直接加入、退出群组（群主须先转让）、成员移除与黑名单、角色调整；本地 `wrangler dev`（8787）+ `server/test/api.test.mjs` 13 步集成测试全部通过。Rust 客户端 `api.rs` / `commands.rs` 接入全部命令并持久化会话；前端完成登录/注册、群组侧栏、群组详情、建群/建频道、邀请/公开搜索加入、成员角色管理、退出与转让，`pnpm build` 通过。Windows 桌面端实操验证：注册、登录、建群（私密/公开）、建频道、生成与使用一次性邀请链接、公开群搜索加入、成员设为管理员、转让群主、退出群组、会话恢复与登出均正常；界面按 880px/460px 断点适配移动宽度。
 
 ## 2. 已确认的产品决策
 
@@ -180,7 +181,7 @@
 ## 5. 验证与实现顺序（已确认的逐项验证方案）
 
 1. 工程骨架：Tauri 2 + Vue + Rust + 原生模块；Windows 可运行、Android 可安装启动。（2026-12-15 已完成，见第 1 节验收结论）
-2. 账号与群组闭环：注册登录、建群、建频道、一次性链接、加入群组、权限校验。
+2. 账号与群组闭环：注册登录、建群、建频道、一次性链接、加入群组、权限校验。（2026-12-15 已完成，见第 1 节验收结论）
 3. Agora 语音闭环：Windows 与 Android 同频道双向通话，延迟与音质达标，掉线重连按规则生效。
 4. Token 与多设备规则：1 小时续签、换设备替换、权限撤销后的失效。
 5. 屏幕分享闭环：整屏/单窗口分享、Android 观看、多路切换、暂停与停止。
@@ -212,3 +213,4 @@
 - 房间状态合并、Token 签发与续签、设备确认、聊天数据模型、悬浮层与 Android 后台规则定稿。
 - 确定逐项技术验证顺序；用户决定**先整理设计文档**，再交由其他 Agent 进入实现。
 - 创建工程并完成第 1 步工程骨架：Tauri 2 + Vue 3 + Rust + C++ 原生模块；接入品牌 Logo/图标资源；修复 MSVC 中文注释 C4819（`/utf-8`）；完成 Windows 与 Android（x86_64 模拟器）实机验证及安全区适配。
+- 完成第 2 步账号与群组闭环：落地 Cloudflare Worker + D1 后端与 Rust API 客户端/命令、Vue 账号与群组界面；通过 13 步后端集成测试、前端类型检查与构建，以及 Windows 桌面端端到端实操验证。

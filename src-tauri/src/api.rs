@@ -1,0 +1,545 @@
+// Lume 业务 API 客户端（Cloudflare Worker）。
+//
+// 所有网络请求、身份令牌与错误归一化都留在 Rust 侧；Vue 只经 Tauri IPC 读写业务状态。
+
+use std::time::Duration;
+
+use reqwest::{Client, Method, StatusCode};
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+
+pub const DEFAULT_PORT: u16 = 8787;
+
+/// 供前端展示和调试的统一错误结构。
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ApiError {
+    pub code: String,
+    pub message: String,
+    #[serde(flatten)]
+    pub details: Map<String, Value>,
+}
+
+impl ApiError {
+    pub fn new(code: &str, message: impl Into<String>) -> Self {
+        Self {
+            code: code.to_owned(),
+            message: message.into(),
+            details: Map::new(),
+        }
+    }
+
+    fn from_server(value: Value) -> Self {
+        let Some(obj) = value.as_object() else {
+            return Self::new("internal_error", "服务返回了无法解析的错误响应");
+        };
+        let error = obj.get("error").and_then(Value::as_object);
+        let Some(error) = error else {
+            return Self::new("internal_error", "服务返回了无法解析的错误响应");
+        };
+        let code = error
+            .get("code")
+            .and_then(Value::as_str)
+            .unwrap_or("internal_error")
+            .to_owned();
+        let message = error
+            .get("message")
+            .and_then(Value::as_str)
+            .unwrap_or("请求失败")
+            .to_owned();
+        let mut details = error.clone();
+        details.remove("code");
+        details.remove("message");
+        Self {
+            code,
+            message,
+            details,
+        }
+    }
+}
+
+impl std::fmt::Display for ApiError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} ({})", self.message, self.code)
+    }
+}
+
+impl std::error::Error for ApiError {}
+
+pub fn resolve_base_url() -> String {
+    if let Ok(value) = std::env::var("LUME_API_BASE") {
+        let trimmed = value.trim().trim_end_matches('/');
+        if !trimmed.is_empty() {
+            return trimmed.to_owned();
+        }
+    }
+    #[cfg(target_os = "android")]
+    {
+        // Android 模拟器的 10.0.2.2 指向宿主机 loopback。
+        format!("http://10.0.2.2:{DEFAULT_PORT}")
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        format!("http://127.0.0.1:{DEFAULT_PORT}")
+    }
+}
+
+#[derive(Clone)]
+pub struct ApiClient {
+    base_url: String,
+    http: Client,
+}
+
+impl ApiClient {
+    pub fn new(base_url: String) -> Self {
+        let http = Client::builder()
+            .timeout(Duration::from_secs(15))
+            .connect_timeout(Duration::from_secs(5))
+            .user_agent(concat!("Lume/", env!("CARGO_PKG_VERSION")))
+            .build()
+            .expect("failed to build HTTP client");
+        Self { base_url, http }
+    }
+
+    pub fn base_url(&self) -> &str {
+        &self.base_url
+    }
+
+    async fn request<T: DeserializeOwned>(
+        &self,
+        method: Method,
+        path: &str,
+        token: Option<&str>,
+        body: Option<&Value>,
+    ) -> Result<T, ApiError> {
+        let url = format!("{}{}", self.base_url, path);
+        let mut builder = self
+            .http
+            .request(method, &url)
+            .header("accept", "application/json");
+        if let Some(token) = token {
+            builder = builder.bearer_auth(token);
+        }
+        if let Some(body) = body {
+            builder = builder.json(body);
+        }
+        let response = builder.send().await.map_err(|error| {
+            if error.is_timeout() {
+                ApiError::new("network_timeout", "连接 Lume 服务超时，请稍后重试")
+            } else if error.is_connect() {
+                ApiError::new("network_unreachable", "无法连接 Lume 服务，请确认网络或服务状态")
+            } else {
+                ApiError::new("network_error", format!("请求 Lume 服务失败：{error}"))
+            }
+        })?;
+
+        let status = response.status();
+        let text = response.text().await.unwrap_or_default();
+        let value: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
+
+        if !status.is_success() {
+            if value.is_object() {
+                let mut error = ApiError::from_server(value);
+                if status == StatusCode::UNAUTHORIZED && error.code == "internal_error" {
+                    error.code = "unauthorized".to_owned();
+                }
+                return Err(error);
+            }
+            return Err(ApiError::new(
+                "http_error",
+                format!("服务返回异常状态（HTTP {}）", status.as_u16()),
+            ));
+        }
+
+        serde_json::from_value::<T>(value).map_err(|error| {
+            ApiError::new(
+                "invalid_response",
+                format!("服务响应格式不符合预期：{error}"),
+            )
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 数据模型（与 server/src/index.ts 的 camelCase 字段一致）
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct User {
+    pub id: String,
+    pub username: String,
+    pub display_name: String,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AuthResponse {
+    pub token: String,
+    pub user: User,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Group {
+    pub id: String,
+    pub name: String,
+    pub description: String,
+    pub visibility: String,
+    pub owner_id: String,
+    pub role: String,
+    pub member_count: i64,
+    pub created_at: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub channel_count: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub joined_at: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_active_at: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Channel {
+    pub id: String,
+    pub name: String,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Member {
+    pub id: String,
+    pub username: String,
+    pub display_name: String,
+    pub role: String,
+    pub joined_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GroupEvent {
+    pub id: String,
+    pub channel_id: String,
+    pub content: String,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GroupDetail {
+    pub group: Group,
+    pub channels: Vec<Channel>,
+    pub members: Vec<Member>,
+    pub events: Vec<GroupEvent>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SearchGroup {
+    pub id: String,
+    pub name: String,
+    pub description: String,
+    pub member_count: i64,
+    pub joined: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Invite {
+    pub id: String,
+    pub code: String,
+    pub url: String,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct JoinResult {
+    pub already_member: bool,
+    pub group: Group,
+}
+
+#[derive(Debug, Deserialize)]
+struct GroupsResponse {
+    groups: Vec<Group>,
+}
+
+#[derive(Debug, Deserialize)]
+struct SearchResponse {
+    groups: Vec<SearchGroup>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GroupResponse {
+    group: Group,
+}
+
+#[derive(Debug, Deserialize)]
+struct ChannelResponse {
+    channel: Channel,
+}
+
+#[derive(Debug, Deserialize)]
+struct InviteResponse {
+    invite: Invite,
+}
+
+#[derive(Debug, Deserialize)]
+struct UserResponse {
+    user: User,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct RegisterPayload<'a> {
+    username: &'a str,
+    password: &'a str,
+    display_name: &'a str,
+}
+
+#[derive(Debug, Serialize)]
+struct LoginPayload<'a> {
+    username: &'a str,
+    password: &'a str,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct CreateGroupPayload<'a> {
+    name: &'a str,
+    description: &'a str,
+    visibility: &'a str,
+}
+
+// ---------------------------------------------------------------------------
+// API 调用
+// ---------------------------------------------------------------------------
+
+fn to_value<T: Serialize>(value: &T) -> Value {
+    serde_json::to_value(value).unwrap_or(Value::Null)
+}
+
+impl ApiClient {
+    pub async fn health(&self) -> Result<Value, ApiError> {
+        self.request::<Value>(Method::GET, "/api/health", None, None)
+            .await
+    }
+
+    pub async fn register(
+        &self,
+        username: &str,
+        password: &str,
+        display_name: &str,
+    ) -> Result<AuthResponse, ApiError> {
+        let payload = to_value(&RegisterPayload {
+            username,
+            password,
+            display_name,
+        });
+        self.request(Method::POST, "/api/auth/register", None, Some(&payload))
+            .await
+    }
+
+    pub async fn login(&self, username: &str, password: &str) -> Result<AuthResponse, ApiError> {
+        let payload = to_value(&LoginPayload { username, password });
+        self.request(Method::POST, "/api/auth/login", None, Some(&payload))
+            .await
+    }
+
+    pub async fn logout(&self, token: &str) -> Result<(), ApiError> {
+        let _: Value = self
+            .request(Method::POST, "/api/auth/logout", Some(token), None)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn me(&self, token: &str) -> Result<User, ApiError> {
+        let response: UserResponse = self
+            .request(Method::GET, "/api/auth/me", Some(token), None)
+            .await?;
+        Ok(response.user)
+    }
+
+    pub async fn list_groups(&self, token: &str) -> Result<Vec<Group>, ApiError> {
+        let response: GroupsResponse = self
+            .request(Method::GET, "/api/groups", Some(token), None)
+            .await?;
+        Ok(response.groups)
+    }
+
+    pub async fn create_group(
+        &self,
+        token: &str,
+        name: &str,
+        description: &str,
+        visibility: &str,
+    ) -> Result<Group, ApiError> {
+        let payload = to_value(&CreateGroupPayload {
+            name,
+            description,
+            visibility,
+        });
+        let response: GroupResponse = self
+            .request(Method::POST, "/api/groups", Some(token), Some(&payload))
+            .await?;
+        Ok(response.group)
+    }
+
+    pub async fn search_groups(&self, token: &str, query: &str) -> Result<Vec<SearchGroup>, ApiError> {
+        let path = format!("/api/groups/search?q={}", url_encode(query));
+        let response: SearchResponse = self
+            .request(Method::GET, &path, Some(token), None)
+            .await?;
+        Ok(response.groups)
+    }
+
+    pub async fn get_group(&self, token: &str, group_id: &str) -> Result<GroupDetail, ApiError> {
+        self.request(
+            Method::GET,
+            &format!("/api/groups/{}", url_encode(group_id)),
+            Some(token),
+            None,
+        )
+        .await
+    }
+
+    pub async fn create_channel(
+        &self,
+        token: &str,
+        group_id: &str,
+        name: &str,
+    ) -> Result<Channel, ApiError> {
+        let payload = serde_json::json!({ "name": name });
+        let response: ChannelResponse = self
+            .request(
+                Method::POST,
+                &format!("/api/groups/{}/channels", url_encode(group_id)),
+                Some(token),
+                Some(&payload),
+            )
+            .await?;
+        Ok(response.channel)
+    }
+
+    pub async fn create_invite(&self, token: &str, group_id: &str) -> Result<Invite, ApiError> {
+        let response: InviteResponse = self
+            .request(
+                Method::POST,
+                &format!("/api/groups/{}/invites", url_encode(group_id)),
+                Some(token),
+                None,
+            )
+            .await?;
+        Ok(response.invite)
+    }
+
+    pub async fn redeem_invite(&self, token: &str, code: &str) -> Result<JoinResult, ApiError> {
+        self.request(
+            Method::POST,
+            &format!("/api/invites/{}/redeem", url_encode(code)),
+            Some(token),
+            None,
+        )
+        .await
+    }
+
+    pub async fn join_public(&self, token: &str, group_id: &str) -> Result<JoinResult, ApiError> {
+        self.request(
+            Method::POST,
+            &format!("/api/groups/{}/join", url_encode(group_id)),
+            Some(token),
+            None,
+        )
+        .await
+    }
+
+    pub async fn leave_group(&self, token: &str, group_id: &str) -> Result<(), ApiError> {
+        let _: Value = self
+            .request(
+                Method::POST,
+                &format!("/api/groups/{}/leave", url_encode(group_id)),
+                Some(token),
+                None,
+            )
+            .await?;
+        Ok(())
+    }
+
+    pub async fn transfer_ownership(
+        &self,
+        token: &str,
+        group_id: &str,
+        user_id: &str,
+    ) -> Result<(), ApiError> {
+        let payload = serde_json::json!({ "userId": user_id });
+        let _: Value = self
+            .request(
+                Method::POST,
+                &format!("/api/groups/{}/transfer", url_encode(group_id)),
+                Some(token),
+                Some(&payload),
+            )
+            .await?;
+        Ok(())
+    }
+
+    pub async fn remove_member(
+        &self,
+        token: &str,
+        group_id: &str,
+        user_id: &str,
+    ) -> Result<(), ApiError> {
+        let _: Value = self
+            .request(
+                Method::DELETE,
+                &format!(
+                    "/api/groups/{}/members/{}",
+                    url_encode(group_id),
+                    url_encode(user_id)
+                ),
+                Some(token),
+                None,
+            )
+            .await?;
+        Ok(())
+    }
+
+    pub async fn set_member_role(
+        &self,
+        token: &str,
+        group_id: &str,
+        user_id: &str,
+        role: &str,
+    ) -> Result<(), ApiError> {
+        let payload = serde_json::json!({ "role": role });
+        let _: Value = self
+            .request(
+                Method::POST,
+                &format!(
+                    "/api/groups/{}/members/{}/role",
+                    url_encode(group_id),
+                    url_encode(user_id)
+                ),
+                Some(token),
+                Some(&payload),
+            )
+            .await?;
+        Ok(())
+    }
+}
+
+fn url_encode(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for byte in value.as_bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(*byte as char)
+            }
+            _ => out.push_str(&format!("%{:02X}", byte)),
+        }
+    }
+    out
+}

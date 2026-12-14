@@ -1,0 +1,16 @@
+﻿{
+  "name": "lume-server",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "scripts": {
+    "dev": "wrangler dev --local --port 8787",
+    "db:migrate": "wrangler d1 migrations apply lume --local",
+    "test": "node test/api.test.mjs"
+  },
+  "devDependencies": {
+    "wrangler": "^4.0.0",
+    "typescript": "~5.9.3",
+    "@cloudflare/workers-types": "^4.20250101.0"
+  }
+}

@@ -1,0 +1,139 @@
+<script setup lang="ts">
+import { ref } from "vue";
+import Modal from "./Modal.vue";
+import {
+  api,
+  formatDateTime,
+  normalizeError,
+  type Group,
+  type LeastActiveGroup,
+  type Visibility,
+} from "../lib/api";
+
+const emit = defineEmits<{ close: []; created: [group: Group] }>();
+
+const name = ref("");
+const description = ref("");
+const visibility = ref<Visibility>("private");
+const loading = ref(false);
+const error = ref<string | null>(null);
+const leastActive = ref<LeastActiveGroup[]>([]);
+
+async function submit() {
+  if (loading.value) return;
+  error.value = null;
+  leastActive.value = [];
+
+  const trimmedName = name.value.trim();
+  if (!trimmedName) {
+    error.value = "请输入群组名称";
+    return;
+  }
+  if (trimmedName.length > 48) {
+    error.value = "群组名称不能超过 48 个字符";
+    return;
+  }
+  if (description.value.trim().length > 200) {
+    error.value = "群组简介不能超过 200 个字符";
+    return;
+  }
+
+  loading.value = true;
+  try {
+    const group = await api.createGroup({
+      name: trimmedName,
+      description: description.value.trim(),
+      visibility: visibility.value,
+    });
+    emit("created", group);
+  } catch (err) {
+    const normalized = normalizeError(err);
+    error.value = normalized.message;
+    if (Array.isArray(normalized.leastActiveGroups)) {
+      leastActive.value = normalized.leastActiveGroups;
+    }
+  } finally {
+    loading.value = false;
+  }
+}
+</script>
+
+<template>
+  <Modal
+    title="新建群组"
+    subtitle="创建后自动生成默认频道「大厅」，你将成为群主。"
+    @close="emit('close')"
+  >
+    <form class="dialog-form" @submit.prevent="submit">
+      <label class="field">
+        <span>群组名称</span>
+        <input
+          v-model="name"
+          type="text"
+          maxlength="48"
+          placeholder="例如：周末开黑小队"
+          :disabled="loading"
+          autofocus
+        />
+      </label>
+
+      <label class="field">
+        <span>群组简介（可选）</span>
+        <textarea
+          v-model="description"
+          rows="3"
+          maxlength="200"
+          placeholder="一句话介绍这个群组"
+          :disabled="loading"
+        ></textarea>
+        <small>{{ description.length }} / 200</small>
+      </label>
+
+      <fieldset class="segmented-field">
+        <legend>可见范围</legend>
+        <div class="segmented">
+          <button
+            type="button"
+            class="segmented-item"
+            :class="{ active: visibility === 'private' }"
+            :disabled="loading"
+            @click="visibility = 'private'"
+          >
+            <strong>私密</strong>
+            <span>仅能通过一次性入群链接加入</span>
+          </button>
+          <button
+            type="button"
+            class="segmented-item"
+            :class="{ active: visibility === 'public' }"
+            :disabled="loading"
+            @click="visibility = 'public'"
+          >
+            <strong>公开</strong>
+            <span>可被搜索，结果显示名称、简介与成员数</span>
+          </button>
+        </div>
+      </fieldset>
+
+      <div v-if="error" class="form-error" role="alert">
+        <span>{{ error }}</span>
+        <ul v-if="leastActive.length" class="least-active">
+          <li v-for="item in leastActive" :key="item.id">
+            {{ item.name }}
+            <small>最近活跃 {{ formatDateTime(item.lastActiveAt) }}</small>
+          </li>
+        </ul>
+        <small v-if="leastActive.length">退出以上任意群组后即可继续加入或创建。</small>
+      </div>
+    </form>
+
+    <template #footer>
+      <button class="btn ghost" type="button" :disabled="loading" @click="emit('close')">
+        取消
+      </button>
+      <button class="btn primary" type="button" :disabled="loading" @click="submit">
+        {{ loading ? "创建中…" : "创建群组" }}
+      </button>
+    </template>
+  </Modal>
+</template>

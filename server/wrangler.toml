@@ -1,0 +1,9 @@
+name = "lume-api"
+main = "src/index.ts"
+compatibility_date = "2026-12-01"
+migrations_dir = "migrations"
+
+[[d1_databases]]
+binding = "DB"
+database_name = "lume"
+database_id = "00000000-0000-0000-0000-000000000000"

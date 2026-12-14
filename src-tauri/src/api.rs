@@ -871,6 +871,14 @@ impl ApiClient {
         Ok(())
     }
 
+    pub async fn delete_account(&self, token: &str, password: &str) -> Result<(), ApiError> {
+        let payload = serde_json::json!({ "password": password });
+        let _: Value = self
+            .request(Method::DELETE, "/api/auth/me", Some(token), Some(&payload))
+            .await?;
+        Ok(())
+    }
+
     pub async fn me(&self, token: &str) -> Result<MeResponse, ApiError> {
         self.request(Method::GET, "/api/auth/me", Some(token), None)
             .await

@@ -4304,6 +4304,48 @@ select.dc-input {
   margin-top: 14px;
 }
 
+.dc-danger-section {
+  border-top-color: rgba(242, 63, 67, 0.22);
+}
+
+.dc-danger-section h4 {
+  color: #ff9a9c;
+}
+
+.dc-danger-box {
+  margin-top: 10px;
+  padding: 12px;
+  border: 1px solid rgba(242, 63, 67, 0.35);
+  border-radius: 8px;
+  background: rgba(242, 63, 67, 0.08);
+}
+
+.dc-danger-warning {
+  margin: 0 0 10px;
+  color: #ffc9ca;
+  font-size: 12.5px;
+  line-height: 1.55;
+}
+
+.dc-danger-groups {
+  margin: 2px 0 6px;
+  color: #f4c7c8;
+  font-size: 12.5px;
+  line-height: 1.55;
+}
+
+.dc-danger-groups ul {
+  margin: 4px 0 0;
+  padding-left: 18px;
+}
+
+.dc-danger-error {
+  margin: 8px 0 0;
+  color: #ff9a9c;
+  font-size: 12.5px;
+  line-height: 1.5;
+}
+
 .dc-fs-groups-modal {
   width: min(460px, 100%);
 }

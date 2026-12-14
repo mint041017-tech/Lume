@@ -3002,6 +3002,83 @@ async function handleUpdateSettings(request: Request, env: Env): Promise<Respons
   return json({ settings: settingsDto(allowStrangerDm, policy) });
 }
 
+async function handleDeleteAccount(request: Request, env: Env): Promise<Response> {
+  const auth = await authenticate(request, env);
+  const userId = auth.user.id;
+  const body = await readJson(request);
+  const password = typeof body.password === "string" ? body.password : "";
+  if (!password) {
+    throw new HttpError(400, "validation_error", "请输入密码确认注销账号");
+  }
+  const account = await env.DB.prepare("SELECT password_hash FROM users WHERE id = ?")
+    .bind(userId)
+    .first<{ password_hash: string }>();
+  if (!account) {
+    throw new HttpError(401, "unauthorized", "登录已失效，请重新登录");
+  }
+  if (!(await verifyPassword(password, account.password_hash))) {
+    throw new HttpError(403, "password_incorrect", "密码不正确，无法注销账号");
+  }
+  const owned = await env.DB.prepare(
+    "SELECT id, name FROM groups WHERE owner_id = ? ORDER BY created_at ASC",
+  )
+    .bind(userId)
+    .all<{ id: string; name: string }>();
+  const ownedGroups = owned.results ?? [];
+  if (ownedGroups.length > 0) {
+    throw new HttpError(
+      409,
+      "owned_groups_remain",
+      "请先转让或解散你拥有的群组，再注销账号",
+      { ownedGroups },
+    );
+  }
+
+  const attachments = await env.DB.prepare(
+    `SELECT DISTINCT a.storage_key AS storage_key
+       FROM attachments a
+       LEFT JOIN messages m ON m.id = a.message_id
+      WHERE a.uploader_id = ? OR m.author_id = ?`,
+  )
+    .bind(userId, userId)
+    .all<{ storage_key: string }>();
+  const storageKeys = (attachments.results ?? []).map((row) => row.storage_key);
+
+  // 账号保留的外键引用（频道、邀请、封禁记录）转交给所在群组的群主，
+  // 其余关联数据通过 ON DELETE CASCADE 清理。
+  await env.DB.batch([
+    env.DB.prepare(
+      `UPDATE messages SET reply_to_id = NULL
+        WHERE reply_to_id IN (SELECT id FROM messages WHERE author_id = ?)`,
+    ).bind(userId),
+    env.DB.prepare("DELETE FROM attachments WHERE uploader_id = ?").bind(userId),
+    env.DB.prepare("DELETE FROM messages WHERE author_id = ?").bind(userId),
+    env.DB.prepare(
+      `UPDATE channels
+          SET created_by = (SELECT owner_id FROM groups WHERE groups.id = channels.group_id)
+        WHERE created_by = ?`,
+    ).bind(userId),
+    env.DB.prepare(
+      `UPDATE invite_links
+          SET created_by = (SELECT owner_id FROM groups WHERE groups.id = invite_links.group_id)
+        WHERE created_by = ?`,
+    ).bind(userId),
+    env.DB.prepare("UPDATE invite_links SET used_by = NULL WHERE used_by = ?").bind(userId),
+    env.DB.prepare(
+      `UPDATE group_bans
+          SET banned_by = (SELECT owner_id FROM groups WHERE groups.id = group_bans.group_id)
+        WHERE banned_by = ?`,
+    ).bind(userId),
+    env.DB.prepare("DELETE FROM users WHERE id = ?").bind(userId),
+  ]);
+
+  for (let i = 0; i < storageKeys.length; i += 500) {
+    await env.FILES.delete(storageKeys.slice(i, i + 500)).catch(() => undefined);
+  }
+
+  return json({ ok: true });
+}
+
 async function handleSearchUsers(request: Request, env: Env, url: URL): Promise<Response> {
   const auth = await authenticate(request, env);
   const q = (url.searchParams.get("q") ?? "").trim();
@@ -3825,6 +3902,9 @@ async function route(request: Request, env: Env): Promise<Response> {
     }
     if (method === "PATCH" && action === "me" && segments.length === 3) {
       return handleUpdateMe(request, env);
+    }
+    if (method === "DELETE" && action === "me" && segments.length === 3) {
+      return handleDeleteAccount(request, env);
     }
     if (
       method === "PATCH" &&

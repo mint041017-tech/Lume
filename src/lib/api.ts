@@ -370,10 +370,16 @@ export interface LeastActiveGroup {
   lastActiveAt: number;
 }
 
+export interface OwnedGroup {
+  id: string;
+  name: string;
+}
+
 export interface ApiErrorShape {
   code: string;
   message: string;
   leastActiveGroups?: LeastActiveGroup[];
+  ownedGroups?: OwnedGroup[];
   [key: string]: unknown;
 }
 
@@ -448,6 +454,7 @@ export const api = {
     invoke<User>("auth_register", { input }),
   login: (input: { username: string; password: string }) => invoke<User>("auth_login", { input }),
   logout: () => invoke<void>("auth_logout"),
+  deleteAccount: (password: string) => invoke<void>("auth_delete_account", { password }),
   listGroups: () => invoke<Group[]>("groups_list"),
   createGroup: (input: {
     name: string;

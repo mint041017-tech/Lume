@@ -11,6 +11,7 @@ import {
   type FriendRequestPolicy,
   type FriendsResponse,
   type MeResponse,
+  type OwnedGroup,
   type User,
   type UserProfile,
 } from "../lib/api";
@@ -31,6 +32,7 @@ const emit = defineEmits<{
   openDm: [peerId: string];
   toast: [message: string, tone?: "ok" | "bad"];
   unauthorized: [];
+  accountDeleted: [];
 }>();
 
 const profile = ref<UserProfile | null>(null);
@@ -40,6 +42,11 @@ const saving = ref(false);
 const errorText = ref<string | null>(null);
 const confirmRemove = ref(false);
 const confirmReject = ref(false);
+const deleteOpen = ref(false);
+const deletePassword = ref("");
+const deleteError = ref<string | null>(null);
+const deleteOwnedGroups = ref<OwnedGroup[]>([]);
+const deleting = ref(false);
 
 const displayName = ref("");
 const bio = ref("");
@@ -95,6 +102,10 @@ async function load() {
   errorText.value = null;
   confirmRemove.value = false;
   confirmReject.value = false;
+  deleteOpen.value = false;
+  deletePassword.value = "";
+  deleteError.value = null;
+  deleteOwnedGroups.value = [];
   try {
     if (props.isSelf) {
       const [me, own] = await Promise.all([
@@ -271,6 +282,44 @@ async function saveSelf() {
     saving.value = false;
   }
 }
+
+function closeDelete() {
+  deleteOpen.value = false;
+  deletePassword.value = "";
+  deleteError.value = null;
+  deleteOwnedGroups.value = [];
+}
+
+async function submitDeleteAccount() {
+  deleteError.value = null;
+  deleteOwnedGroups.value = [];
+  if (!deletePassword.value) {
+    deleteError.value = "请输入密码确认注销账号";
+    return;
+  }
+  deleting.value = true;
+  try {
+    await api.deleteAccount(deletePassword.value);
+    emit("accountDeleted");
+  } catch (error) {
+    const normalized = normalizeError(error);
+    if (normalized.code === "unauthorized") {
+      emit("unauthorized");
+      return;
+    }
+    deletePassword.value = "";
+    if (normalized.code === "owned_groups_remain") {
+      deleteOwnedGroups.value = Array.isArray(normalized.ownedGroups)
+        ? normalized.ownedGroups
+        : [];
+      deleteError.value = normalized.message;
+    } else {
+      deleteError.value = normalized.message;
+    }
+  } finally {
+    deleting.value = false;
+  }
+}
 </script>
 
 <template>
@@ -376,6 +425,56 @@ async function saveSelf() {
               </button>
               <button class="dc-btn ghost" type="button" @click="emit('close')">取消</button>
             </div>
+
+            <section class="dc-profile-section dc-danger-section">
+              <h4>注销账号</h4>
+              <p class="dc-profile-hint">
+                注销后会永久删除你的账号、全部消息与附件，并解除好友关系；此操作不可恢复。
+              </p>
+              <p class="dc-profile-hint">注销前必须先转让或解散你拥有的所有群组。</p>
+              <div v-if="!deleteOpen" class="dc-profile-actions">
+                <button class="dc-btn ghost sm danger" type="button" @click="deleteOpen = true">
+                  注销账号…
+                </button>
+              </div>
+              <div v-else class="dc-danger-box">
+                <p class="dc-danger-warning">
+                  确认要永久注销当前账号吗？账号、全部消息、附件与好友关系将被删除，且无法找回。
+                </p>
+                <label class="dc-field">
+                  <span>输入密码确认注销</span>
+                  <input
+                    v-model="deletePassword"
+                    class="dc-input"
+                    type="password"
+                    autocomplete="current-password"
+                    placeholder="当前账号密码"
+                    @keyup.enter="submitDeleteAccount"
+                  />
+                </label>
+                <div v-if="deleteOwnedGroups.length > 0" class="dc-danger-groups">
+                  <strong>你仍是以下群组的群主，请先转让或解散：</strong>
+                  <ul>
+                    <li v-for="group in deleteOwnedGroups" :key="group.id">{{ group.name }}</li>
+                  </ul>
+                </div>
+                <p v-if="deleteError" class="dc-danger-error">{{ deleteError }}</p>
+                <div class="dc-profile-actions">
+                  <button
+                    class="dc-btn ghost sm danger"
+                    type="button"
+                    :disabled="deleting || !deletePassword"
+                    @click="submitDeleteAccount"
+                  >
+                    <span v-if="deleting" class="spinner sm" aria-hidden="true"></span>
+                    <span>确认永久注销</span>
+                  </button>
+                  <button class="dc-btn ghost sm" type="button" :disabled="deleting" @click="closeDelete">
+                    取消
+                  </button>
+                </div>
+              </div>
+            </section>
           </template>
 
           <!-- 他人资料卡 -->

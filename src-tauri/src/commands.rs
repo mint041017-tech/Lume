@@ -280,6 +280,28 @@ pub async fn auth_logout(state: State<'_, AppState>) -> Result<(), ApiError> {
 }
 
 #[tauri::command]
+pub async fn auth_delete_account(
+    state: State<'_, AppState>,
+    password: String,
+) -> Result<(), ApiError> {
+    let token = state.token()?;
+    let result = state.api.delete_account(&token, &password).await;
+    match result {
+        Ok(()) => {
+            state.stop_voice();
+            state.clear_session();
+            Ok(())
+        }
+        Err(error) if error.code == "unauthorized" => {
+            state.stop_voice();
+            state.clear_session();
+            Err(error)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+#[tauri::command]
 pub async fn auth_restore(state: State<'_, AppState>) -> Result<Option<User>, ApiError> {
     let Ok(token) = state.token() else {
         return Ok(None);

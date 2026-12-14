@@ -750,6 +750,12 @@ async function logout() {
   pushToast("已退出登录", "ok");
 }
 
+function handleAccountDeleted() {
+  profileDialog.value = null;
+  clearSessionState();
+  pushToast("账号已注销，你的数据已从服务器删除", "ok");
+}
+
 onBeforeUnmount(() => {
   if (unlistenVoice) {
     unlistenVoice();
@@ -934,6 +940,7 @@ onMounted(async () => {
       @open-dm="openDm"
       @toast="pushToast"
       @unauthorized="handleUnauthorized"
+      @account-deleted="handleAccountDeleted"
     />
   </div>
 

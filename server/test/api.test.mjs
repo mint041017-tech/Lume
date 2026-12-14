@@ -1795,6 +1795,151 @@ async function main() {
     assert.ok(!r.data.members.some((m) => m.id === carolId));
   });
 
+  await step("注销账号：密码确认、群主前置校验与关联数据清理", async () => {
+    const dave = {
+      username: shortName("dave"),
+      password: "dave-delete-pass-1",
+      displayName: "Dave",
+    };
+    let r = await api("POST", "/api/auth/register", { body: dave });
+    assert.equal(r.status, 201, JSON.stringify(r.data));
+    const daveToken = r.data.token;
+    const daveId = r.data.user.id;
+
+    r = await api("DELETE", "/api/auth/me", { token: daveToken, body: {} });
+    assert.equal(r.status, 400);
+    r = await api("DELETE", "/api/auth/me", {
+      token: daveToken,
+      body: { password: "wrong-password-1" },
+    });
+    assert.equal(r.status, 403);
+    assert.equal(r.data.error.code, "password_incorrect");
+
+    r = await api("POST", "/api/groups", {
+      token: daveToken,
+      body: { name: `注销校验_${runId}`.slice(0, 20), visibility: "private" },
+    });
+    assert.equal(r.status, 201, JSON.stringify(r.data));
+    const ownedGroupId = r.data.group.id;
+    r = await api("DELETE", "/api/auth/me", {
+      token: daveToken,
+      body: { password: dave.password },
+    });
+    assert.equal(r.status, 409);
+    assert.equal(r.data.error.code, "owned_groups_remain");
+    assert.ok(r.data.error.ownedGroups.some((group) => group.id === ownedGroupId));
+
+    r = await api("POST", `/api/groups/${ownedGroupId}/invites`, { token: daveToken });
+    assert.equal(r.status, 201, JSON.stringify(r.data));
+    r = await api("POST", `/api/invites/${r.data.invite.code}/redeem`, {
+      token: state.aliceToken,
+    });
+    assert.equal(r.status, 200, JSON.stringify(r.data));
+    r = await api("POST", `/api/groups/${ownedGroupId}/transfer`, {
+      token: daveToken,
+      body: { userId: state.aliceId },
+    });
+    assert.equal(r.status, 200, JSON.stringify(r.data));
+
+    r = await api("POST", "/api/groups", {
+      token: state.aliceToken,
+      body: { name: `注销主群_${runId}`.slice(0, 20), visibility: "private" },
+    });
+    assert.equal(r.status, 201, JSON.stringify(r.data));
+    const groupId = r.data.group.id;
+    r = await api("GET", `/api/groups/${groupId}`, { token: state.aliceToken });
+    const channelId = r.data.channels[0].id;
+    r = await api("POST", `/api/groups/${groupId}/invites`, { token: state.aliceToken });
+    r = await api("POST", `/api/invites/${r.data.invite.code}/redeem`, { token: daveToken });
+    assert.equal(r.status, 200, JSON.stringify(r.data));
+    r = await api("POST", `/api/groups/${groupId}/members/${daveId}/role`, {
+      token: state.aliceToken,
+      body: { role: "admin" },
+    });
+    assert.equal(r.status, 200, JSON.stringify(r.data));
+    r = await api("POST", `/api/groups/${groupId}/channels`, {
+      token: daveToken,
+      body: { name: "dave-channel" },
+    });
+    assert.equal(r.status, 201, JSON.stringify(r.data));
+    const daveChannelId = r.data.channel.id;
+
+    r = await api("POST", "/api/friends/requests", {
+      token: daveToken,
+      body: { userId: state.bobId },
+    });
+    assert.equal(r.status, 201, JSON.stringify(r.data));
+    r = await api("POST", `/api/friends/requests/${r.data.request.id}/accept`, {
+      token: state.bobToken,
+    });
+    assert.equal(r.status, 200, JSON.stringify(r.data));
+    r = await api("POST", `/api/dms/${state.bobId}/messages`, {
+      token: daveToken,
+      body: { content: "再见" },
+    });
+    assert.equal(r.status, 201, JSON.stringify(r.data));
+
+    const form = new FormData();
+    form.append("content", "dave 的消息");
+    form.append("files", new Blob(["dave 附件"], { type: "text/plain" }), "dave.txt");
+    r = await api("POST", `/api/channels/${channelId}/messages`, {
+      token: daveToken,
+      form,
+    });
+    assert.equal(r.status, 201, JSON.stringify(r.data));
+    const daveMessageId = r.data.message.id;
+    const daveAttachmentId = r.data.message.attachments[0].id;
+    r = await api("POST", `/api/channels/${channelId}/messages`, {
+      token: state.aliceToken,
+      body: { content: "回复 dave", replyToId: daveMessageId },
+    });
+    assert.equal(r.status, 201, JSON.stringify(r.data));
+    const aliceReplyId = r.data.message.id;
+    r = await api("POST", `/api/channels/${channelId}/token`, { token: daveToken });
+    assert.equal(r.status, 200, JSON.stringify(r.data));
+
+    r = await api("DELETE", "/api/auth/me", {
+      token: daveToken,
+      body: { password: dave.password },
+    });
+    assert.equal(r.status, 200, JSON.stringify(r.data));
+    assert.equal(r.data.ok, true);
+
+    r = await api("GET", "/api/auth/me", { token: daveToken });
+    assert.equal(r.status, 401);
+    r = await api("POST", "/api/auth/login", {
+      body: { username: dave.username, password: dave.password },
+    });
+    assert.equal(r.status, 401);
+
+    r = await api("GET", `/api/groups/${groupId}`, { token: state.aliceToken });
+    assert.equal(r.status, 200);
+    assert.ok(!r.data.members.some((m) => m.id === daveId));
+    assert.ok(r.data.channels.some((c) => c.id === daveChannelId));
+    r = await api("GET", `/api/channels/${channelId}/messages`, {
+      token: state.aliceToken,
+    });
+    assert.equal(r.status, 200);
+    assert.ok(!r.data.messages.some((m) => m.id === daveMessageId));
+    const reply = r.data.messages.find((m) => m.id === aliceReplyId);
+    assert.ok(reply);
+    assert.equal(reply.replyTo, null);
+
+    const download = await fetch(`${BASE}/api/attachments/${daveAttachmentId}`, {
+      headers: { authorization: `Bearer ${state.aliceToken}` },
+    });
+    assert.equal(download.status, 404);
+    r = await api("GET", "/api/friends", { token: state.bobToken });
+    assert.equal(r.status, 200);
+    assert.ok(!r.data.friends.some((item) => item.user.id === daveId));
+    r = await api("GET", "/api/dms", { token: state.bobToken });
+    assert.equal(r.status, 200);
+    assert.ok(!r.data.threads.some((thread) => thread.peer.id === daveId));
+
+    r = await api("POST", "/api/auth/register", { body: dave });
+    assert.equal(r.status, 201, JSON.stringify(r.data));
+  });
+
   await step("退出登录后令牌失效", async () => {
     let r = await api("POST", "/api/auth/logout", { token: state.bobToken });
     assert.equal(r.status, 200);

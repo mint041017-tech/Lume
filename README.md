@@ -2,7 +2,7 @@
 
 面向游戏开黑与朋友日常语音的 Windows + Android 客户端（Tauri 2 + Vue 3 + Rust + C++）。
 
-当前进度：第 1 步工程骨架、第 2 步「账号与群组闭环」、在线状态（在线/空闲/勿扰/隐身与隐藏“语音中”）、群组禁言（§2.4 固定时长禁言与消息/语音拦截）、群组举报与处理记录（§2.4 举报、处理备注、处理记录与处理决定）、群组解散预告与本机完整归档（§2.4 预告倒计时/仅可撤销一次/到期清理/群主本机归档导出）、第 2.5 步「好友与私聊」（含桌面独立私聊窗口）、第 4 步语音会话租约与第 7 步「文字聊天与文件」已完成；第 3 步「Agora 语音闭环」进行中（Token 签发、Windows 与 Android 原生 Agora SDK 接入、Android 前台服务与 Discord 风格界面已落地，尚待真实 Agora 凭据完成真实通话验证）。决策与需求唯一来源见 [`docs/project-memory.md`](docs/project-memory.md)，实现交接见 [`docs/design-handoff.md`](docs/design-handoff.md)。
+当前进度：第 1 步工程骨架、第 2 步「账号与群组闭环」、在线状态（在线/空闲/勿扰/隐身与隐藏“语音中”）、账号注销（密码确认、群主前置校验与关联数据清理）、群组禁言（§2.4 固定时长禁言与消息/语音拦截）、群组举报与处理记录（§2.4 举报、处理备注、处理记录与处理决定）、群组解散预告与本机完整归档（§2.4 预告倒计时/仅可撤销一次/到期清理/群主本机归档导出）、第 2.5 步「好友与私聊」（含桌面独立私聊窗口）、第 4 步语音会话租约与第 7 步「文字聊天与文件」已完成；第 3 步「Agora 语音闭环」进行中（Token 签发、Windows 与 Android 原生 Agora SDK 接入、Android 前台服务与 Discord 风格界面已落地，尚待真实 Agora 凭据完成真实通话验证）。决策与需求唯一来源见 [`docs/project-memory.md`](docs/project-memory.md)，实现交接见 [`docs/design-handoff.md`](docs/design-handoff.md)。
 
 ## 环境要求
 
@@ -28,7 +28,7 @@ cd server
 pnpm install
 pnpm db:migrate              # 应用本地 D1 迁移
 pnpm dev                     # 启动本地 Worker：http://127.0.0.1:8787
-pnpm test                    # 对本地端口运行的 26 步集成测试
+pnpm test                    # 对本地端口运行的 27 步集成测试
 pnpm test:unit               # Agora Token 生成与官方库比对测试
 ```
 
@@ -54,6 +54,7 @@ AGORA_TOKEN_TTL_SECONDS=3600
 - 单条消息（文本 + 附件）默认上限 25 MiB，可通过服务端变量 `MESSAGE_MAX_BYTES` 覆盖；文本上限 4000 字符。
 - 消息保留期限默认「永久」，群主/管理员可在群组内切换为 30 天或 90 天；过期消息的正文、附件记录、R2 对象及其引用会被清理，定时任务（`scheduled`，每 30 分钟运行一次）同时清理到期保留消息与到期解散群组。
 - 群组解散预告（1 小时/24 小时/7 天）由群主发起并需二次确认，预告仅可撤销一次；到期后群组、消息、附件与频道结构从云端永久清理。群主可在群组管理弹窗将完整归档导出到本机 `Downloads/Lume-Archive-<群名>-<时间戳>/`（Android 上为应用外部目录 `Android/data/com.lume.client.debug/files/Download/Lume-Archive-<群名>-<时间戳>/`；`lume-group-archive.json` + `attachments/`），服务端不保存归档。
+- 账号注销在个人资料与隐私设置底部进行，需输入当前密码确认；仍拥有群组时需先转让或解散，注销后账号、消息、附件（含 R2 对象）、好友关系、举报/处理记录、会话与在线状态永久删除并退回登录页。
 
 ## 目录结构
 

@@ -1,7 +1,7 @@
 # Lume 设计概览与实现交接
 
 > 完整决策见 `docs/project-memory.md`。本文面向接手实现的 Agent，只给出总体结构、模块边界与阅读顺序。
-> 当前状态：**实现阶段（2026-12-15）**。第 1 步工程骨架与第 2 步账号/群组闭环已完成并验证；第 3 步「Agora 语音闭环」进行中：Token 签发与 API/命令已落地，等待真实 Agora 凭据后进行 SDK 接入与实机双向通话验证。
+> 当前状态：**实现阶段（2026-12-15）**。第 1 步工程骨架与第 2 步账号/群组闭环已完成并验证；第 3 步「Agora 语音闭环」进行中：Token 签发、Windows 原生 Agora SDK 适配与前端语音界面已落地并通过测试向量端到端验证，真实双向通话等待真实 Agora 凭据，Android 语音 SDK 尚未接入。
 
 ## 1. 产品一句话
 
@@ -58,8 +58,8 @@ Agora RTC
 
 ### 第 2 步已落地模块（2026-12-15）
 
-- 前端：`src/App.vue`（会话恢复、群组工作台、Toast）；`src/components/AuthScreen.vue`、`GroupSidebar.vue`、`GroupPanel.vue`、`CreateGroupDialog.vue`、`JoinGroupDialog.vue`、`Modal.vue`；`src/lib/api.ts`（全部 Tauri Command 封装、类型与错误归一化）。
-- 客户端核心：`src-tauri/src/api.rs`（reqwest API 客户端，按平台选择 `LUME_API_BASE`，Android 默认 `http://10.0.2.2:8787`）；`src-tauri/src/commands.rs`（会话持久化到 app data 的 `session.json`、全部命令）；`src-tauri/src/lib.rs`（状态注入与命令注册）。
+- 前端：`src/App.vue`（会话恢复、群组工作台、Toast）；`src/components/AuthScreen.vue`、`GroupSidebar.vue`、`GroupPanel.vue`、`CreateGroupDialog.vue`、`JoinGroupDialog.vue`、`Modal.vue`、`VoiceDock.vue`；`src/lib/api.ts`（全部 Tauri Command 封装、类型与错误归一化）、`src/lib/voice.ts`（语音命令封装）。
+- 客户端核心：`src-tauri/src/api.rs`（reqwest API 客户端，按平台选择 `LUME_API_BASE`，Android 默认 `http://10.0.2.2:8787`）；`src-tauri/src/commands.rs`（会话持久化到 app data 的 `session.json`、全部命令与语音事件/续签）；`src-tauri/src/agora.rs`、`src-tauri/native/{include/lume_agora.h,src/lume_agora.cpp}`（Agora Windows SDK 适配）；`src-tauri/src/lib.rs`（状态注入与命令注册）。
 - 后端：`server/src/index.ts`（Worker 路由）、`server/migrations/0001_init.sql`（users/sessions/groups/group_members/channels/invite_links/group_events/bans 等表）、`server/test/api.test.mjs`（13 步集成测试）。
 - 约定：API `/api` 前缀；错误体 `{ error: { code, message, ... } }`；群主不能直接退出，必须先转让；被移除成员进入黑名单；每用户最多加入 100 个群组，超限返回最不活跃群组列表；普通成员与管理员都可生成一次性入群链接。
 
@@ -69,7 +69,15 @@ Agora RTC
 - `server/test/agora-token.test.mjs`：与官方 `agora-token` 的 `AccessToken2` 在相同参数下逐字节比对，并用官方库解析、校验签名与权限；`pnpm test:unit`。
 - `server/src/index.ts`：`POST /api/channels/:id/token`（需登录且为频道所属群组成员；返回 `{ rtc: { appId, channelName, userAccount, token, issuedAt, expiresAt, ttlSeconds } }`；未配置或凭据格式错误返回 503 `agora_not_configured`）。频道名直接使用频道 ID，`userAccount` 使用用户 ID。
 - Rust：`src-tauri/src/api.rs` 增加 `RtcToken` 与 `create_rtc_token`；`src-tauri/src/commands.rs` 增加 `channel_rtc_token` 并注册到 `src-tauri/src/lib.rs`；前端 `src/lib/api.ts` 增加 `RtcToken` 类型与 `api.channelRtcToken(channelId)`。
-- 服务端配置：`AGORA_APP_ID`、`AGORA_APP_CERTIFICATE`（仅存 Cloudflare / 本地 `.dev.vars`），可选 `AGORA_TOKEN_TTL_SECONDS`；`.dev.vars` 不应提交到仓库。当前本地环境没有真实凭据，语音 SDK 接入与真机验证尚未开始。
+- 服务端配置：`AGORA_APP_ID`、`AGORA_APP_CERTIFICATE`（仅存 Cloudflare / 本地 `.dev.vars`），可选 `AGORA_TOKEN_TTL_SECONDS`；`.dev.vars` 不应提交到仓库。当前本地环境没有真实凭据；Windows 侧 SDK 适配已落地（见下），真实凭据下的双向通话验证尚未进行。
+
+### 第 3 步新增（2026-12-15，Windows 适配完成）
+
+- 原生媒体：`scripts/setup-agora-windows.ps1` 下载官方 Agora Native SDK for Windows v4.4.0 并解压到 git 忽略的 `src-tauri/vendor/agora/windows-x64`，复制 `agora_rtc_sdk.dll` 等 5 个核心 DLL 到 `src-tauri/resources/agora/windows-x64`；`src-tauri/tauri.conf.json` 的 `bundle.resources` 将 DLL 随安装包发布。`src-tauri/native/include/lume_agora.h` 定义仅含 C 类型/函数指针的窄 ABI；`src-tauri/native/src/lume_agora.cpp` 动态加载 SDK（不参与链接期导入），创建/加入/离开/静音/续签/音量回调并转换成统一事件；`src-tauri/native/build.rs` 对 SDK 适配层放宽头文件警告（现有 `lume_native.cpp` 仍保持 `/WX`）。
+- Rust：`src-tauri/src/agora.rs`（`AgoraEngine`、事件类型、运行时 DLL 路径候选与 `agora_smoke` 可执行文件）、`src-tauri/src/commands.rs`（`VoiceSession`、`voice_join/voice_leave/voice_set_muted/voice_current`、`voice-event` 事件、后台事件监控线程、Token 到期前自动向 Worker 重新申请并 `renew_token`）；`src-tauri/src/lib.rs` 启动监控线程并注册命令。
+- 前端：`src/lib/voice.ts`（语音 command 封装与事件类型）、`src/components/VoiceDock.vue`（状态、成员、音量与静音/离开操作）、`App.vue`（`voice-event` 监听、加入/离开/静音、失败清理与提示）、`GroupPanel.vue`（频道行“加入语音/语音中”入口）。
+- 验证：`pnpm build` 通过；`cargo test` 5 项通过；`cargo build` 通过。Agora 冒烟工具 `agora_smoke` 与桌面端联调确认：Cloudflare 生成 Token → Rust 调用 DLL → Agora 返回错误 110（测试向量凭据无效）→ 前端提示“语音令牌失效，请重新加入语音”并清理语音状态；无 Agora 凭据的本地 8787 服务返回 503，界面提示“语音服务尚未配置，请联系管理员”。测试向量凭据仅用于验证失败路径，不代表真实项目可用。
+- 已知限制：真实 Agora 凭据缺失，Windows 双向通话、延迟/音质与重连未能验收；Android 端尚未接入 Agora SDK（仍只有骨架）。
 
 ## 6. 实现前必须先读
 
@@ -80,6 +88,6 @@ Agora RTC
 
 ## 7. 第一件事
 
-第 2 步**账号与群组闭环**已完成。下一步按第 5 节顺序从第 3 步开始：**Agora 语音闭环**（Windows 与 Android 同频道双向通话、延迟与音质、掉线重连）。
+第 2 步**账号与群组闭环**已完成，第 3 步 Windows 侧已接入 Agora SDK 并完成失败路径端到端验证。下一步按第 5 节顺序继续第 3 步：需要真实的 Agora App ID 与 App Certificate 验证 Windows 双向通话、延迟/音质与掉线重连，并补齐 Android Agora 语音接入。
 
 第 3 步需要真实的 Agora App ID 与 App Certificate（用于 Cloudflare 本地签发 Token）。当前工程与文档中未提供凭据，开始前需由用户提供或确认测试项目；不要用占位凭据假装完成语音验证。

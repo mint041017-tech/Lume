@@ -19,6 +19,7 @@ const props = defineProps<{
   detail: GroupDetail | null;
   user: User;
   loading: boolean;
+  voiceChannelId: string | null;
 }>();
 
 const emit = defineEmits<{
@@ -28,6 +29,7 @@ const emit = defineEmits<{
   unauthorized: [];
   openCreate: [];
   openJoin: [];
+  joinVoice: [groupId: string, channelId: string, channelName: string];
 }>();
 
 const busy = ref(false);
@@ -396,9 +398,18 @@ async function leaveGroup() {
                 <span class="channel-hash" aria-hidden="true">#</span>
                 <div class="channel-main">
                   <strong>{{ channel.name }}</strong>
-                  <span>文字常驻 · 语音按需开启（第 3 步接入）</span>
+                  <span>文字常驻 · 语音按需开启</span>
                 </div>
                 <span class="channel-date">{{ formatDate(channel.createdAt) }}</span>
+                <button
+                  class="btn small ghost voice-join-btn"
+                  :class="{ active: props.voiceChannelId === channel.id }"
+                  type="button"
+                  :disabled="props.voiceChannelId === channel.id"
+                  @click="emit('joinVoice', group.id, channel.id, channel.name)"
+                >
+                  {{ props.voiceChannelId === channel.id ? "语音中" : "加入语音" }}
+                </button>
               </li>
             </ul>
             <p v-if="!isManager" class="hint">

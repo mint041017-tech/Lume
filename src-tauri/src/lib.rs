@@ -1,3 +1,4 @@
+pub mod agora;
 pub mod api;
 mod commands;
 pub mod native;
@@ -29,7 +30,10 @@ pub fn run() {
                 .map(|dir| dir.join("session.json"));
             let api = api::ApiClient::new(api::resolve_base_url());
             log::info!("Lume API base: {}", api.base_url());
-            app.manage(AppState::new(api, session_path));
+            let state = AppState::new(api, session_path);
+            let voice = state.voice_handle();
+            app.manage(state);
+            commands::spawn_voice_monitor(app.handle().clone(), voice);
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -54,6 +58,10 @@ pub fn run() {
             commands::member_remove,
             commands::member_set_role,
             commands::channel_rtc_token,
+            commands::voice_join,
+            commands::voice_leave,
+            commands::voice_set_muted,
+            commands::voice_current,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Lume");

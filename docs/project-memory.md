@@ -9,7 +9,7 @@
 - 功能参考：KOOK 的语音与屏幕分享，但产品范围已明显扩展为“群组 + 完整文字聊天 + 语音 + 屏幕分享”。
 - 技术栈：**Rust、C++、Tauri 2、Vue 3**。
 - 持续记忆：后续会话/Agent 开始工作前阅读本文件与根目录 `AGENTS.md`，有重大决策时更新并追加变更记录。
-- 当前阶段：**实现阶段**。2026-12-15 已创建工程并完成第 5 节第 1 步（工程骨架）与第 2 步（账号与群组闭环）；第 3 步（Agora 语音闭环）正在进行：服务端 Token 签发与客户端命令已完成并验证，Agora SDK 实机双向通话待真实的 Agora App ID / App Certificate 与测试凭据。
+- 当前阶段：**实现阶段**。2026-12-15 已创建工程并完成第 5 节第 1 步（工程骨架）与第 2 步（账号与群组闭环）；第 3 步（Agora 语音闭环）进行中：Token 签发与 Windows 原生 Agora SDK 接入/前端语音界面已落地，Windows 端到端链路已用测试向量凭据验证到 Agora 加入并正确暴露 110 无效 Token；真实双向通话仍待真实的 Agora App ID / App Certificate，Android 语音 SDK 尚未接入。
 - 工程结构（2026-12-15 落地）：
   - 根目录：Vue 3 + TypeScript + Vite 前端（`src/`、`src/assets/`、`public/`、`index.html`）。
   - `src-tauri/`：Rust 客户端核心、Tauri 2 配置；`src-tauri/native/`：C++ 补充模块（`build.rs` 用 MSVC `cl` 编译为静态库并链接，`/utf-8` 保证源文件中文注释在 CP936 下可编译）。
@@ -19,6 +19,7 @@
 - 常用命令（Windows 本机已验证）：`pnpm dev`、`pnpm build`、`pnpm tauri dev`、`pnpm tauri build`、`cargo test --manifest-path src-tauri/Cargo.toml`、`pnpm tauri android build --debug --apk --target x86_64`。Android 构建需设置 `ANDROID_HOME`、`NDK_HOME`、`JAVA_HOME`（本机：`C:/Android/Sdk`、`ndk/28.2.13676358`、Microsoft JDK 17）并已 `rustup target add x86_64-linux-android`。
 - 第 1 步验收结论（2026-12-15）：Windows `cargo test` 3 项通过、debug 构建可运行并通过 Rust↔C++ 自检（校验和 `0x37AB5EE6` 一致）；Android debug APK 在 `x86_64` 模拟器（AVD `folia_m0`，1080×2400）安装、启动、渲染并通过同一自检，安全区（状态栏/导航栏）适配完成。
 - 第 2 步验收结论（2026-12-15）：新增 Cloudflare Worker + D1 后端（`server/`），提供注册/登录/登出/me、群组创建（默认「大厅」频道）、频道创建、一次性入群链接生成与兑换、公开群组搜索与直接加入、退出群组（群主须先转让）、成员移除与黑名单、角色调整；本地 `wrangler dev`（8787）+ `server/test/api.test.mjs` 13 步集成测试全部通过。Rust 客户端 `api.rs` / `commands.rs` 接入全部命令并持久化会话；前端完成登录/注册、群组侧栏、群组详情、建群/建频道、邀请/公开搜索加入、成员角色管理、退出与转让，`pnpm build` 通过。Windows 桌面端实操验证：注册、登录、建群（私密/公开）、建频道、生成与使用一次性邀请链接、公开群搜索加入、成员设为管理员、转让群主、退出群组、会话恢复与登出均正常；界面按 880px/460px 断点适配移动宽度。
+- 第 3 步进展（2026-12-15）：Windows 端接入官方 Agora RTC SDK v4.4.0（`scripts/setup-agora-windows.ps1` 下载并解压到 git 忽略的 `src-tauri/vendor/agora/windows-x64`，并复制 5 个核心 DLL 到 `src-tauri/resources/agora/windows-x64`）；C++ 适配层 `src-tauri/native/src/lume_agora.cpp` 通过窄 C ABI（`include/lume_agora.h`）封装 Agora 的 C++ 接口，动态加载 `agora_rtc_sdk.dll`（`LoadLibraryExW` + `GetProcAddress`，不参与链接期导入，`IRtcEngine::release` 通过导出名 `?release@IRtcEngine@rtc@agora@@SAX_N@Z` 调用），媒体逻辑全部由 Agora 承担——C++ 只做 C++ SDK 到 C ABI 的薄适配，不扩展 Agora 能力；Rust `src-tauri/src/agora.rs` 封装引擎并映射事件，`commands.rs` 提供 `voice_join` / `voice_leave` / `voice_set_muted` / `voice_current` 命令与 `voice-event` 推送（含 Token 到期自动续签）；前端新增 `src/components/VoiceDock.vue` 与 `src/lib/voice.ts`，并在 `App.vue` / `GroupPanel.vue` 接入语音入口、成员与连接状态。`pnpm build`、`cargo test`（5 项）、`cargo build` 通过。Windows 实操验证：使用测试向量凭据（非真实项目）走通 Cloudflare Token → Rust → Agora DLL → 加入 → 事件回传 → 前端清理流程，Agora 返回 110 无效 Token，前端提示“语音令牌失效，请重新加入语音”；无凭据服务返回 503 时提示“语音服务尚未配置，请联系管理员”。因无真实 Agora 凭据，真实双向通话/音质/延迟与 Android 语音尚未验证。
 
 ## 2. 已确认的产品决策
 
@@ -182,7 +183,7 @@
 
 1. 工程骨架：Tauri 2 + Vue + Rust + 原生模块；Windows 可运行、Android 可安装启动。（2026-12-15 已完成，见第 1 节验收结论）
 2. 账号与群组闭环：注册登录、建群、建频道、一次性链接、加入群组、权限校验。（2026-12-15 已完成，见第 1 节验收结论）
-3. Agora 语音闭环：Windows 与 Android 同频道双向通话，延迟与音质达标，掉线重连按规则生效。（进行中：Token 签发已实现并与官方 AccessToken2 逐字节比对通过，`POST /api/channels/:id/token` 及 `channel_rtc_token` 命令已打通；尚缺真实凭据与 Agora SDK 实机接入）
+3. Agora 语音闭环：Windows 与 Android 同频道双向通话，延迟与音质达标，掉线重连按规则生效。（进行中：Token 签发、Windows Agora SDK 适配与前端语音界面已落地；测试向量凭据下验证到 Agora 返回 110 无效 Token；尚缺真实凭据下的 Windows 双向通话验证，Android SDK 尚未接入）
 4. Token 与多设备规则：1 小时续签、换设备替换、权限撤销后的失效。
 5. 屏幕分享闭环：整屏/单窗口分享、Android 观看、多路切换、暂停与停止。
 6. 声音采集边界：系统声音、指定应用声音、音乐模式禁止分享声音 → 决定 Agora 与 C++ 分工（结论对应 A 用 Agora / C 用 C++ 补声音 / B 由 C++ 采集画面）。
@@ -199,6 +200,7 @@
 - 快捷键清单与悬浮层折叠形态。
 - 崩溃日志、遥测与隐私边界。
 - 构建与发布流水线（CI、签名、更新）。工程仓库结构已于 2026-12-15 确定（见第 1 节）。
+- Agora App ID / App Certificate 的测试与生产归属（当前阻塞第 3 步真实语音验证）。
 
 ## 7. 变更记录
 
@@ -215,3 +217,4 @@
 - 创建工程并完成第 1 步工程骨架：Tauri 2 + Vue 3 + Rust + C++ 原生模块；接入品牌 Logo/图标资源；修复 MSVC 中文注释 C4819（`/utf-8`）；完成 Windows 与 Android（x86_64 模拟器）实机验证及安全区适配。
 - 完成第 2 步账号与群组闭环：落地 Cloudflare Worker + D1 后端与 Rust API 客户端/命令、Vue 账号与群组界面；通过 13 步后端集成测试、前端类型检查与构建，以及 Windows 桌面端端到端实操验证。
 - 第 3 步准备：在 Worker 本地实现 Agora AccessToken2（Token007）签发（`server/src/agora_token.ts`，与官方 `agora-token` 输出逐字节一致并通过签名校验）；新增 `POST /api/channels/:id/token`、Rust `channel_rtc_token` 命令与前端类型封装；未配置凭据时返回 503 `agora_not_configured`。真实 Agora 凭据与 Agora SDK 语音接入尚未进行，禁止用占位凭据冒充完成验证。
+- 第 3 步 Windows 语音接入：新增 Agora Windows SDK 获取脚本 `scripts/setup-agora-windows.ps1`（SDK 与 DLL 不入库）、C++ 薄适配层 `src-tauri/native/{include/lume_agora.h,src/lume_agora.cpp}`、Rust `src-tauri/src/agora.rs` 与冒烟工具 `src-tauri/src/bin/agora_smoke.rs`；客户端语音命令与事件、Token 自动续签、前端 `VoiceDock.vue` / `voice.ts` 与语音入口完成。动态加载 Agora DLL 避免了链接期依赖；`cc` 分别编译严格警告的现有 C++ 模块与放宽警告的 SDK 适配层（SDK 头文件有大量本体警告）。Windows 端到端已验证到测试向量凭据被 Agora 以错误 110 拒绝，界面正确提示并退出语音；真实凭据未经提供，真实通话与 Android 语音仍未完成，禁止用测试向量或占位凭据冒充完成。

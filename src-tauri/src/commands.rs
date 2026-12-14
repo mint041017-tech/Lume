@@ -4,11 +4,14 @@
 
 use std::fs;
 use std::path::PathBuf;
-use std::sync::Mutex;
+use std::sync::mpsc::TryRecvError;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
-use tauri::State;
+use tauri::{AppHandle, Emitter, State};
 
+use crate::agora::{AgoraEngine, AgoraError, AgoraEvent, AgoraEventKind};
 use crate::api::{
     ApiClient, ApiError, AuthResponse, Channel, Group, GroupDetail, Invite, JoinResult, RtcToken,
     SearchGroup, User,
@@ -36,6 +39,48 @@ pub struct AppState {
     pub api: ApiClient,
     session: Mutex<Option<StoredSession>>,
     session_path: Option<PathBuf>,
+    voice: Arc<Mutex<Option<VoiceSession>>>,
+}
+
+pub(crate) struct VoiceSession {
+    engine: AgoraEngine,
+    channel_id: String,
+    group_id: String,
+    channel_name: String,
+    account: String,
+    uid: Option<u32>,
+    muted: bool,
+    renewing: bool,
+    api: ApiClient,
+    auth_token: String,
+    expires_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VoiceJoinInfo {
+    pub channel_id: String,
+    pub group_id: String,
+    pub channel_name: String,
+    pub account: String,
+    pub uid: Option<u32>,
+    pub muted: bool,
+    pub expires_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct VoiceEventPayload {
+    kind: String,
+    code: i32,
+    reason: i32,
+    elapsed_ms: i32,
+    uid: u32,
+    channel: Option<String>,
+    user_account: Option<String>,
+    message: Option<String>,
+    channel_id: Option<String>,
+    expires_at: Option<i64>,
 }
 
 impl AppState {
@@ -48,7 +93,17 @@ impl AppState {
             api,
             session: Mutex::new(session),
             session_path,
+            voice: Arc::new(Mutex::new(None)),
         }
+    }
+
+    pub(crate) fn voice_handle(&self) -> Arc<Mutex<Option<VoiceSession>>> {
+        Arc::clone(&self.voice)
+    }
+
+    fn stop_voice(&self) {
+        let previous = self.voice.lock().ok().and_then(|mut guard| guard.take());
+        drop(previous);
     }
 
     fn token(&self) -> Result<String, ApiError> {
@@ -95,6 +150,7 @@ impl AppState {
         match call(self.api.clone(), token).await {
             Err(error) if error.code == "unauthorized" => {
                 self.clear_session();
+                self.stop_voice();
                 Err(error)
             }
             other => other,
@@ -174,6 +230,7 @@ pub async fn auth_login(state: State<'_, AppState>, input: LoginInput) -> Result
 
 #[tauri::command]
 pub async fn auth_logout(state: State<'_, AppState>) -> Result<(), ApiError> {
+    state.stop_voice();
     if let Ok(token) = state.token() {
         let _ = state.api.logout(&token).await;
     }
@@ -340,4 +397,261 @@ pub async fn channel_rtc_token(
     state
         .with_token(|api, token| async move { api.create_rtc_token(&token, &channel_id).await })
         .await
+}
+
+fn voice_error(error: AgoraError) -> ApiError {
+    ApiError::new("voice_unavailable", format!("语音组件不可用：{error}"))
+}
+
+fn voice_info(session: &VoiceSession) -> VoiceJoinInfo {
+    VoiceJoinInfo {
+        channel_id: session.channel_id.clone(),
+        group_id: session.group_id.clone(),
+        channel_name: session.channel_name.clone(),
+        account: session.account.clone(),
+        uid: session.uid,
+        muted: session.muted,
+        expires_at: session.expires_at,
+    }
+}
+
+#[tauri::command]
+pub async fn voice_join(
+    state: State<'_, AppState>,
+    channel_id: String,
+    group_id: String,
+    channel_name: String,
+) -> Result<VoiceJoinInfo, ApiError> {
+    let auth_token = state.token()?;
+    let rtc = match state.api.create_rtc_token(&auth_token, &channel_id).await {
+        Ok(rtc) => rtc,
+        Err(error) => {
+            if error.code == "unauthorized" {
+                state.clear_session();
+                state.stop_voice();
+            }
+            return Err(error);
+        }
+    };
+
+    // Only one Agora engine can be live in this process.
+    state.stop_voice();
+    let engine = AgoraEngine::create(&rtc.app_id).map_err(voice_error)?;
+    engine
+        .join(&rtc.token, &rtc.channel_name, &rtc.user_account)
+        .map_err(voice_error)?;
+
+    let session = VoiceSession {
+        engine,
+        channel_id: rtc.channel_name.clone(),
+        group_id,
+        channel_name: if channel_name.trim().is_empty() {
+            rtc.channel_name.clone()
+        } else {
+            channel_name
+        },
+        account: rtc.user_account.clone(),
+        uid: None,
+        muted: false,
+        renewing: false,
+        api: state.api.clone(),
+        auth_token,
+        expires_at: rtc.expires_at,
+    };
+    let info = voice_info(&session);
+    let mut guard = state
+        .voice
+        .lock()
+        .map_err(|_| ApiError::new("voice_unavailable", "语音状态异常"))?;
+    *guard = Some(session);
+    Ok(info)
+}
+
+#[tauri::command]
+pub fn voice_leave(state: State<'_, AppState>) -> Result<(), ApiError> {
+    let previous = state
+        .voice
+        .lock()
+        .ok()
+        .and_then(|mut guard| guard.take());
+    if let Some(session) = previous {
+        let _ = session.engine.leave();
+        drop(session);
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub fn voice_set_muted(state: State<'_, AppState>, muted: bool) -> Result<(), ApiError> {
+    let mut guard = state
+        .voice
+        .lock()
+        .map_err(|_| ApiError::new("voice_unavailable", "语音状态异常"))?;
+    let session = guard
+        .as_mut()
+        .ok_or_else(|| ApiError::new("voice_not_joined", "当前未加入语音"))?;
+    session.engine.set_muted(muted).map_err(voice_error)?;
+    session.muted = muted;
+    Ok(())
+}
+
+#[tauri::command]
+pub fn voice_current(state: State<'_, AppState>) -> Result<Option<VoiceJoinInfo>, ApiError> {
+    let guard = state
+        .voice
+        .lock()
+        .map_err(|_| ApiError::new("voice_unavailable", "语音状态异常"))?;
+    Ok(guard.as_ref().map(voice_info))
+}
+
+fn voice_event_kind(kind: AgoraEventKind) -> &'static str {
+    match kind {
+        AgoraEventKind::JoinSuccess => "joinSuccess",
+        AgoraEventKind::RejoinSuccess => "rejoinSuccess",
+        AgoraEventKind::UserJoined => "userJoined",
+        AgoraEventKind::UserOffline => "userOffline",
+        AgoraEventKind::Left => "left",
+        AgoraEventKind::Error => "error",
+        AgoraEventKind::TokenExpiring => "tokenExpiring",
+        AgoraEventKind::ConnectionState => "connectionState",
+        AgoraEventKind::LocalAudioState => "localAudioState",
+        AgoraEventKind::RemoteAudioState => "remoteAudioState",
+        AgoraEventKind::AudioVolume => "audioVolume",
+        AgoraEventKind::UserInfo => "userInfo",
+        AgoraEventKind::AudioPublishState => "audioPublishState",
+        AgoraEventKind::Unknown(_) => "unknown",
+    }
+}
+
+/// Drain native SDK events from the active engine and forward them to Vue.
+/// This thread only handles control/status events; audio never passes through.
+pub(crate) fn spawn_voice_monitor(app: AppHandle, voice: Arc<Mutex<Option<VoiceSession>>>) {
+    std::thread::spawn(move || loop {
+        std::thread::sleep(Duration::from_millis(80));
+        let event = {
+            let Ok(guard) = voice.lock() else {
+                break;
+            };
+            let Some(session) = guard.as_ref() else {
+                continue;
+            };
+            match session.engine.try_recv() {
+                Ok(event) => Some(event),
+                Err(TryRecvError::Empty) | Err(TryRecvError::Disconnected) => None,
+            }
+        };
+        if let Some(event) = event {
+            dispatch_voice_event(&app, &voice, event);
+        }
+    });
+}
+
+fn dispatch_voice_event(
+    app: &AppHandle,
+    voice: &Arc<Mutex<Option<VoiceSession>>>,
+    event: AgoraEvent,
+) {
+    let event_kind = event.kind;
+    let mut payload = VoiceEventPayload {
+        kind: voice_event_kind(event_kind).to_owned(),
+        code: event.code,
+        reason: event.reason,
+        elapsed_ms: event.elapsed_ms,
+        uid: event.uid,
+        channel: event.channel,
+        user_account: event.user_account,
+        message: event.message,
+        channel_id: None,
+        expires_at: None,
+    };
+    let mut request_renewal = false;
+    if let Ok(mut guard) = voice.lock() {
+        if let Some(session) = guard.as_mut() {
+            payload.channel_id = Some(session.channel_id.clone());
+            payload.expires_at = Some(session.expires_at);
+            if event_kind == AgoraEventKind::JoinSuccess {
+                session.uid = Some(event.uid);
+            }
+            if event_kind == AgoraEventKind::TokenExpiring && !session.renewing {
+                session.renewing = true;
+                request_renewal = true;
+            }
+        }
+    }
+    let _ = app.emit("voice-event", payload);
+    if request_renewal {
+        spawn_token_renewal(app.clone(), Arc::clone(voice));
+    }
+}
+
+fn spawn_token_renewal(app: AppHandle, voice: Arc<Mutex<Option<VoiceSession>>>) {
+    let (api, auth_token, channel_id) = match voice.lock() {
+        Ok(guard) => match guard.as_ref() {
+            Some(session) => (
+                session.api.clone(),
+                session.auth_token.clone(),
+                session.channel_id.clone(),
+            ),
+            None => return,
+        },
+        Err(_) => return,
+    };
+    tauri::async_runtime::spawn(async move {
+        let result = api.create_rtc_token(&auth_token, &channel_id).await;
+        let mut active = false;
+        let mut renewed_expires: Option<i64> = None;
+        let mut failure: Option<String> = None;
+        match result {
+            Ok(rtc) => {
+                if let Ok(mut guard) = voice.lock() {
+                    if let Some(session) = guard.as_mut() {
+                        if session.channel_id == channel_id {
+                            active = true;
+                            match session.engine.renew_token(&rtc.token) {
+                                Ok(()) => {
+                                    session.expires_at = rtc.expires_at;
+                                    renewed_expires = Some(rtc.expires_at);
+                                }
+                                Err(error) => {
+                                    failure = Some(format!("语音令牌更新失败：{error}"));
+                                }
+                            }
+                            session.renewing = false;
+                        }
+                    }
+                }
+            }
+            Err(error) => {
+                if let Ok(mut guard) = voice.lock() {
+                    if let Some(session) = guard.as_mut() {
+                        if session.channel_id == channel_id {
+                            active = true;
+                            session.renewing = false;
+                        }
+                    }
+                }
+                failure = Some(error.message);
+            }
+        }
+        if !active {
+            return;
+        }
+        let payload = VoiceEventPayload {
+            kind: if failure.is_none() {
+                "tokenRenewed".to_owned()
+            } else {
+                "tokenRenewFailed".to_owned()
+            },
+            code: 0,
+            reason: 0,
+            elapsed_ms: 0,
+            uid: 0,
+            channel: None,
+            user_account: None,
+            message: failure,
+            channel_id: Some(channel_id),
+            expires_at: renewed_expires,
+        };
+        let _ = app.emit("voice-event", payload);
+    });
 }

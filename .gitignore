@@ -19,3 +19,7 @@ Thumbs.db
 *.log
 .env.local
 .qa/
+
+# Agora SDK (fetched by scripts/setup-agora-windows.ps1)
+src-tauri/vendor/agora/
+src-tauri/resources/agora/

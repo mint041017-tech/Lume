@@ -197,6 +197,60 @@ export interface GroupDetail {
   events: GroupEvent[];
 }
 
+export interface ModerationUser {
+  id: string;
+  username: string;
+  displayName: string;
+}
+
+export interface ReportMessagePreview {
+  id: string;
+  content?: string | null;
+  createdAt?: number | null;
+}
+
+export interface GroupReport {
+  id: string;
+  category: string;
+  detail: string;
+  status: "open" | "resolved";
+  decision?: string | null;
+  decisionNote: string;
+  createdAt: number;
+  resolvedAt?: number | null;
+  resolvedBy?: string | null;
+  reporter: ModerationUser;
+  target: ModerationUser;
+  message?: ReportMessagePreview | null;
+}
+
+export interface ModerationLogEntry {
+  id: string;
+  reportId?: string | null;
+  action: string;
+  note: string;
+  durationSeconds?: number | null;
+  createdAt: number;
+  actor: ModerationUser;
+  target?: ModerationUser | null;
+}
+
+export interface GroupModeration {
+  reports: GroupReport[];
+  log: ModerationLogEntry[];
+}
+
+export interface ReportCreated {
+  id: string;
+  groupId: string;
+  targetUserId: string;
+  messageId?: string | null;
+  category: string;
+  detail: string;
+  status: string;
+  createdAt: number;
+}
+
 export interface SearchGroup {
   id: string;
   name: string;
@@ -407,6 +461,38 @@ export const api = {
     invoke<number | null>("member_mute", { groupId, userId, durationSeconds }),
   unmuteMember: (groupId: string, userId: string) =>
     invoke<void>("member_unmute", { groupId, userId }),
+  reportMember: (
+    groupId: string,
+    userId: string,
+    category: string,
+    detail: string,
+    messageId?: string | null,
+  ) =>
+    invoke<ReportCreated>("member_report", {
+      groupId,
+      userId,
+      category,
+      detail,
+      messageId: messageId ?? null,
+    }),
+  groupModeration: (groupId: string) =>
+    invoke<GroupModeration>("group_moderation", { groupId }),
+  resolveReport: (
+    groupId: string,
+    reportId: string,
+    decision: string,
+    note: string,
+    durationSeconds?: number | null,
+  ) =>
+    invoke<number | null>("report_resolve", {
+      groupId,
+      reportId,
+      decision,
+      note,
+      durationSeconds: durationSeconds ?? null,
+    }),
+  moderationNote: (groupId: string, userId: string, note: string) =>
+    invoke<void>("moderation_note", { groupId, userId, note }),
   channelRtcToken: (channelId: string) =>
     invoke<RtcToken>("channel_rtc_token", { channelId }),
   listMessages: (channelId: string, query: ListMessagesQuery = {}) =>
@@ -450,6 +536,45 @@ export function roleLabel(role: Role): string {
       return "管理员";
     default:
       return "成员";
+  }
+}
+
+export function reportCategoryLabel(category: string): string {
+  switch (category) {
+    case "spam":
+      return "垃圾广告";
+    case "abuse":
+      return "辱骂攻击";
+    case "harassment":
+      return "骚扰";
+    default:
+      return "其他";
+  }
+}
+
+export function moderationDecisionLabel(decision: string | null | undefined): string {
+  switch (decision) {
+    case "warning":
+      return "警告";
+    case "mute":
+      return "禁言";
+    case "remove":
+      return "移除成员";
+    case "no_action":
+      return "无需处理";
+    default:
+      return decision || "";
+  }
+}
+
+export function moderationActionLabel(action: string): string {
+  switch (action) {
+    case "unmute":
+      return "解除禁言";
+    case "note":
+      return "处理备注";
+    default:
+      return moderationDecisionLabel(action);
   }
 }
 

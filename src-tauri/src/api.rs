@@ -274,6 +274,99 @@ struct MuteMemberResponse {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct ModerationUser {
+    pub id: String,
+    pub username: String,
+    pub display_name: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReportMessagePreview {
+    pub id: String,
+    #[serde(default)]
+    pub content: Option<String>,
+    #[serde(default)]
+    pub created_at: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GroupReport {
+    pub id: String,
+    pub category: String,
+    pub detail: String,
+    pub status: String,
+    #[serde(default)]
+    pub decision: Option<String>,
+    #[serde(default)]
+    pub decision_note: String,
+    pub created_at: i64,
+    #[serde(default)]
+    pub resolved_at: Option<i64>,
+    #[serde(default)]
+    pub resolved_by: Option<String>,
+    pub reporter: ModerationUser,
+    pub target: ModerationUser,
+    #[serde(default)]
+    pub message: Option<ReportMessagePreview>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModerationLogEntry {
+    pub id: String,
+    #[serde(default)]
+    pub report_id: Option<String>,
+    pub action: String,
+    #[serde(default)]
+    pub note: String,
+    #[serde(default)]
+    pub duration_seconds: Option<i64>,
+    pub created_at: i64,
+    pub actor: ModerationUser,
+    #[serde(default)]
+    pub target: Option<ModerationUser>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GroupModeration {
+    #[serde(default)]
+    pub reports: Vec<GroupReport>,
+    #[serde(default)]
+    pub log: Vec<ModerationLogEntry>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReportCreated {
+    pub id: String,
+    pub group_id: String,
+    pub target_user_id: String,
+    #[serde(default)]
+    pub message_id: Option<String>,
+    pub category: String,
+    pub detail: String,
+    pub status: String,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ReportResponse {
+    report: ReportCreated,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ResolveReportResponse {
+    #[serde(default)]
+    muted_until: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct GroupEvent {
     pub id: String,
     pub channel_id: String,
@@ -976,6 +1069,98 @@ impl ApiClient {
                 ),
                 Some(token),
                 None,
+            )
+            .await?;
+        Ok(())
+    }
+
+    pub async fn create_report(
+        &self,
+        token: &str,
+        group_id: &str,
+        target_user_id: &str,
+        category: &str,
+        detail: &str,
+        message_id: Option<&str>,
+    ) -> Result<ReportCreated, ApiError> {
+        let mut payload = serde_json::json!({
+            "targetUserId": target_user_id,
+            "category": category,
+            "detail": detail,
+        });
+        if let Some(message_id) = message_id {
+            payload["messageId"] = serde_json::json!(message_id);
+        }
+        let response: ReportResponse = self
+            .request(
+                Method::POST,
+                &format!("/api/groups/{}/reports", url_encode(group_id)),
+                Some(token),
+                Some(&payload),
+            )
+            .await?;
+        Ok(response.report)
+    }
+
+    pub async fn group_moderation(
+        &self,
+        token: &str,
+        group_id: &str,
+    ) -> Result<GroupModeration, ApiError> {
+        self.request(
+            Method::GET,
+            &format!("/api/groups/{}/moderation", url_encode(group_id)),
+            Some(token),
+            None,
+        )
+        .await
+    }
+
+    pub async fn resolve_report(
+        &self,
+        token: &str,
+        group_id: &str,
+        report_id: &str,
+        decision: &str,
+        note: &str,
+        duration_seconds: Option<i64>,
+    ) -> Result<Option<i64>, ApiError> {
+        let mut payload = serde_json::json!({ "decision": decision, "note": note });
+        if let Some(duration_seconds) = duration_seconds {
+            payload["durationSeconds"] = serde_json::json!(duration_seconds);
+        }
+        let response: ResolveReportResponse = self
+            .request(
+                Method::POST,
+                &format!(
+                    "/api/groups/{}/reports/{}/resolve",
+                    url_encode(group_id),
+                    url_encode(report_id)
+                ),
+                Some(token),
+                Some(&payload),
+            )
+            .await?;
+        Ok(response.muted_until)
+    }
+
+    pub async fn add_moderation_note(
+        &self,
+        token: &str,
+        group_id: &str,
+        target_user_id: &str,
+        note: &str,
+    ) -> Result<(), ApiError> {
+        let payload = serde_json::json!({
+            "targetUserId": target_user_id,
+            "note": note,
+        });
+        let _: Value = self
+            .request(
+                Method::POST,
+                &format!("/api/groups/{}/moderation-notes", url_encode(group_id)),
+                Some(token),
+                Some(&payload),
             )
             .await?;
         Ok(())

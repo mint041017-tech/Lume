@@ -1849,6 +1849,9 @@ async function handleLeaveGroup(
       groupId,
       auth.user.id,
     ),
+    env.DB.prepare(
+      "DELETE FROM group_reports WHERE group_id = ? AND target_user_id = ? AND status = 'open'",
+    ).bind(groupId, auth.user.id),
   ]);
   return json({ ok: true });
 }
@@ -1920,6 +1923,9 @@ async function handleRemoveMember(
       groupId,
       targetUserId,
     ),
+    env.DB.prepare(
+      "DELETE FROM group_reports WHERE group_id = ? AND target_user_id = ? AND status = 'open'",
+    ).bind(groupId, targetUserId),
   ]);
   return json({ ok: true });
 }
@@ -2023,12 +2029,373 @@ async function handleUnmuteMember(
   if (role === "admin" && target.role === "admin") {
     throw new HttpError(403, "forbidden", "管理员不能操作其他管理员");
   }
-  await env.DB.prepare(
-    "UPDATE group_members SET muted_until = NULL WHERE group_id = ? AND user_id = ?",
-  )
-    .bind(groupId, targetUserId)
-    .run();
+  const now = Date.now();
+  const statements = [
+    env.DB.prepare(
+      "UPDATE group_members SET muted_until = NULL WHERE group_id = ? AND user_id = ?",
+    ).bind(groupId, targetUserId),
+  ];
+  if (target.mutedUntil !== null && target.mutedUntil > now) {
+    statements.push(
+      env.DB.prepare(
+        `INSERT INTO group_moderation_log
+           (id, group_id, report_id, actor_id, target_user_id, action, note, duration_seconds, created_at)
+         VALUES (?, ?, NULL, ?, ?, 'unmute', '', NULL, ?)`,
+      ).bind(crypto.randomUUID(), groupId, auth.user.id, targetUserId, now),
+    );
+  }
+  await env.DB.batch(statements);
   return json({ ok: true, mutedUntil: null });
+}
+
+const REPORT_CATEGORIES = new Set(["spam", "abuse", "harassment", "other"]);
+const MODERATION_DECISIONS = new Set(["warning", "mute", "remove", "no_action"]);
+
+async function handleCreateReport(
+  request: Request,
+  env: Env,
+  groupId: string,
+): Promise<Response> {
+  const auth = await authenticate(request, env);
+  await requireMember(env, groupId, auth.user.id);
+  const body = await readJson(request);
+  const targetUserId = requireString(body, "targetUserId", "被举报成员", { min: 1, max: 64 });
+  if (targetUserId === auth.user.id) {
+    throw new HttpError(400, "validation_error", "不能举报自己");
+  }
+  const target = await getMembership(env, groupId, targetUserId);
+  if (!target) {
+    throw new HttpError(404, "member_not_found", "被举报成员不是群组成员");
+  }
+  const category = body.category === undefined ? "other" : body.category;
+  if (typeof category !== "string" || !REPORT_CATEGORIES.has(category)) {
+    throw new HttpError(400, "validation_error", "举报类型只能是 spam、abuse、harassment 或 other");
+  }
+  const detail = optionalString(body, "detail", "举报说明", { max: 500 });
+  let messageId: string | null = null;
+  if (body.messageId !== undefined && body.messageId !== null && body.messageId !== "") {
+    if (typeof body.messageId !== "string") {
+      throw new HttpError(400, "validation_error", "被举报消息格式无效");
+    }
+    const message = await env.DB.prepare(
+      `SELECT m.id, m.author_id FROM messages m JOIN channels c ON c.id = m.channel_id
+        WHERE m.id = ? AND c.group_id = ? AND m.expired_at IS NULL`,
+    )
+      .bind(body.messageId, groupId)
+      .first<{ id: string; author_id: string }>();
+    if (!message) {
+      throw new HttpError(400, "validation_error", "被举报的消息不存在或已过期");
+    }
+    if (message.author_id !== targetUserId) {
+      throw new HttpError(400, "validation_error", "被举报的消息不属于该成员");
+    }
+    messageId = message.id;
+  }
+  const id = crypto.randomUUID();
+  const now = Date.now();
+  await env.DB.prepare(
+    `INSERT INTO group_reports
+       (id, group_id, reporter_id, target_user_id, message_id, category, detail, status, created_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, 'open', ?)`,
+  )
+    .bind(id, groupId, auth.user.id, targetUserId, messageId, category, detail, now)
+    .run();
+  return json(
+    {
+      report: {
+        id,
+        groupId,
+        targetUserId,
+        messageId,
+        category,
+        detail,
+        status: "open",
+        createdAt: now,
+      },
+    },
+    201,
+  );
+}
+
+async function handleGetModeration(
+  request: Request,
+  env: Env,
+  groupId: string,
+): Promise<Response> {
+  const auth = await authenticate(request, env);
+  const { role } = await requireMember(env, groupId, auth.user.id);
+  requireManager(role);
+  const [reportsResult, logResult] = await Promise.all([
+    env.DB.prepare(
+      `SELECT r.id, r.reporter_id, r.target_user_id, r.message_id, r.category, r.detail,
+              r.status, r.decision, r.decision_note, r.created_at, r.resolved_at, r.resolved_by,
+              ru.username AS reporter_username, ru.display_name AS reporter_display_name,
+              tu.username AS target_username, tu.display_name AS target_display_name,
+              m.content AS message_content, m.created_at AS message_created_at
+         FROM group_reports r
+         JOIN users ru ON ru.id = r.reporter_id
+         JOIN users tu ON tu.id = r.target_user_id
+         LEFT JOIN messages m ON m.id = r.message_id
+        WHERE r.group_id = ?
+        ORDER BY CASE r.status WHEN 'open' THEN 0 ELSE 1 END, r.created_at DESC, r.rowid DESC
+        LIMIT 200`,
+    )
+      .bind(groupId)
+      .all<{
+        id: string;
+        reporter_id: string;
+        target_user_id: string;
+        message_id: string | null;
+        category: string;
+        detail: string;
+        status: string;
+        decision: string | null;
+        decision_note: string;
+        created_at: number;
+        resolved_at: number | null;
+        resolved_by: string | null;
+        reporter_username: string;
+        reporter_display_name: string;
+        target_username: string;
+        target_display_name: string;
+        message_content: string | null;
+        message_created_at: number | null;
+      }>(),
+    env.DB.prepare(
+      `SELECT l.id, l.report_id, l.actor_id, l.target_user_id, l.action, l.note,
+              l.duration_seconds, l.created_at,
+              au.username AS actor_username, au.display_name AS actor_display_name,
+              tu.username AS target_username, tu.display_name AS target_display_name
+         FROM group_moderation_log l
+         JOIN users au ON au.id = l.actor_id
+         LEFT JOIN users tu ON tu.id = l.target_user_id
+        WHERE l.group_id = ?
+        ORDER BY l.created_at DESC, l.rowid DESC
+        LIMIT 200`,
+    )
+      .bind(groupId)
+      .all<{
+        id: string;
+        report_id: string | null;
+        actor_id: string;
+        target_user_id: string | null;
+        action: string;
+        note: string;
+        duration_seconds: number | null;
+        created_at: number;
+        actor_username: string;
+        actor_display_name: string;
+        target_username: string | null;
+        target_display_name: string | null;
+      }>(),
+  ]);
+  return json({
+    reports: (reportsResult.results ?? []).map((report) => ({
+      id: report.id,
+      category: report.category,
+      detail: report.detail,
+      status: report.status,
+      decision: report.decision,
+      decisionNote: report.decision_note,
+      createdAt: report.created_at,
+      resolvedAt: report.resolved_at,
+      resolvedBy: report.resolved_by,
+      reporter: {
+        id: report.reporter_id,
+        username: report.reporter_username,
+        displayName: report.reporter_display_name,
+      },
+      target: {
+        id: report.target_user_id,
+        username: report.target_username,
+        displayName: report.target_display_name,
+      },
+      message: report.message_id
+        ? {
+            id: report.message_id,
+            content: report.message_content,
+            createdAt: report.message_created_at,
+          }
+        : null,
+    })),
+    log: (logResult.results ?? []).map((entry) => ({
+      id: entry.id,
+      reportId: entry.report_id,
+      action: entry.action,
+      note: entry.note,
+      durationSeconds: entry.duration_seconds,
+      createdAt: entry.created_at,
+      actor: {
+        id: entry.actor_id,
+        username: entry.actor_username,
+        displayName: entry.actor_display_name,
+      },
+      target: entry.target_user_id
+        ? {
+            id: entry.target_user_id,
+            username: entry.target_username ?? "",
+            displayName: entry.target_display_name ?? "已离开的成员",
+          }
+        : null,
+    })),
+  });
+}
+
+async function handleResolveReport(
+  request: Request,
+  env: Env,
+  groupId: string,
+  reportId: string,
+): Promise<Response> {
+  const auth = await authenticate(request, env);
+  const { role } = await requireMember(env, groupId, auth.user.id);
+  requireManager(role);
+  const body = await readJson(request);
+  const decision = body.decision;
+  if (typeof decision !== "string" || !MODERATION_DECISIONS.has(decision)) {
+    throw new HttpError(
+      400,
+      "validation_error",
+      "处理决定只能是 warning、mute、remove 或 no_action",
+    );
+  }
+  const note = optionalString(body, "note", "处理备注", { max: 500 });
+  let durationSeconds: number | null = null;
+  if (decision === "mute") {
+    const rawDuration = body.durationSeconds;
+    if (
+      typeof rawDuration !== "number" ||
+      !Number.isInteger(rawDuration) ||
+      !MUTE_DURATIONS.has(rawDuration)
+    ) {
+      throw new HttpError(400, "validation_error", "禁言时长只能是 1 小时、24 小时或 7 天");
+    }
+    durationSeconds = rawDuration;
+  }
+  const report = await env.DB.prepare(
+    "SELECT id, target_user_id, status FROM group_reports WHERE id = ? AND group_id = ?",
+  )
+    .bind(reportId, groupId)
+    .first<{ id: string; target_user_id: string; status: string }>();
+  if (!report) {
+    throw new HttpError(404, "report_not_found", "举报记录不存在或已被处理");
+  }
+  if (report.status !== "open") {
+    throw new HttpError(409, "report_already_resolved", "该举报已处理");
+  }
+  const targetUserId = report.target_user_id;
+  const target = await getMembership(env, groupId, targetUserId);
+  if ((decision === "warning" || decision === "mute" || decision === "remove") && !target) {
+    throw new HttpError(404, "member_not_found", "被举报成员已不在群组");
+  }
+  if (decision === "mute" || decision === "remove") {
+    if (targetUserId === auth.user.id) {
+      throw new HttpError(400, "validation_error", "不能对自己执行移除或禁言");
+    }
+    if (target!.role === "owner") {
+      throw new HttpError(
+        403,
+        decision === "mute" ? "cannot_mute_owner" : "cannot_remove_owner",
+        decision === "mute" ? "不能禁言群主" : "不能移除群主",
+      );
+    }
+    if (role === "admin" && target!.role === "admin") {
+      throw new HttpError(403, "forbidden", "管理员不能对管理员执行移除或禁言");
+    }
+  }
+  const now = Date.now();
+  const statements = [
+    env.DB.prepare(
+      `UPDATE group_reports
+          SET status = 'resolved', decision = ?, decision_note = ?, resolved_at = ?, resolved_by = ?
+        WHERE id = ? AND group_id = ? AND status = 'open'`,
+    ).bind(decision, note, now, auth.user.id, reportId, groupId),
+    env.DB.prepare(
+      `INSERT INTO group_moderation_log
+         (id, group_id, report_id, actor_id, target_user_id, action, note, duration_seconds, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ).bind(
+      crypto.randomUUID(),
+      groupId,
+      reportId,
+      auth.user.id,
+      targetUserId,
+      decision,
+      note,
+      durationSeconds,
+      now,
+    ),
+  ];
+  let mutedUntil: number | null = null;
+  if (decision === "mute") {
+    mutedUntil = now + durationSeconds! * 1000;
+    statements.push(
+      env.DB.prepare(
+        "UPDATE group_members SET muted_until = ? WHERE group_id = ? AND user_id = ?",
+      ).bind(mutedUntil, groupId, targetUserId),
+      env.DB.prepare("DELETE FROM voice_sessions WHERE group_id = ? AND user_id = ?").bind(
+        groupId,
+        targetUserId,
+      ),
+    );
+  } else if (decision === "remove") {
+    statements.push(
+      env.DB.prepare(
+        `INSERT INTO group_bans (group_id, user_id, banned_by, banned_at) VALUES (?, ?, ?, ?)
+         ON CONFLICT (group_id, user_id) DO UPDATE SET banned_by = excluded.banned_by, banned_at = excluded.banned_at`,
+      ).bind(groupId, targetUserId, auth.user.id, now),
+      env.DB.prepare("DELETE FROM group_members WHERE group_id = ? AND user_id = ?").bind(
+        groupId,
+        targetUserId,
+      ),
+      env.DB.prepare("DELETE FROM voice_sessions WHERE group_id = ? AND user_id = ?").bind(
+        groupId,
+        targetUserId,
+      ),
+      env.DB.prepare(
+        "DELETE FROM group_reports WHERE group_id = ? AND target_user_id = ? AND status = 'open'",
+      ).bind(groupId, targetUserId),
+    );
+  }
+  await env.DB.batch(statements);
+  return json({
+    ok: true,
+    report: {
+      id: reportId,
+      status: "resolved",
+      decision,
+      decisionNote: note,
+      resolvedAt: now,
+    },
+    mutedUntil,
+  });
+}
+
+async function handleAddModerationNote(
+  request: Request,
+  env: Env,
+  groupId: string,
+): Promise<Response> {
+  const auth = await authenticate(request, env);
+  const { role } = await requireMember(env, groupId, auth.user.id);
+  requireManager(role);
+  const body = await readJson(request);
+  const targetUserId = requireString(body, "targetUserId", "目标成员", { min: 1, max: 64 });
+  const note = requireString(body, "note", "处理备注", { min: 1, max: 500 });
+  const target = await getMembership(env, groupId, targetUserId);
+  if (!target) {
+    throw new HttpError(404, "member_not_found", "目标用户不是群组成员");
+  }
+  const id = crypto.randomUUID();
+  const now = Date.now();
+  await env.DB.prepare(
+    `INSERT INTO group_moderation_log
+       (id, group_id, report_id, actor_id, target_user_id, action, note, duration_seconds, created_at)
+     VALUES (?, ?, NULL, ?, ?, 'note', ?, NULL, ?)`,
+  )
+    .bind(id, groupId, auth.user.id, targetUserId, note, now)
+    .run();
+  return json({ entry: { id, targetUserId, action: "note", note, createdAt: now } }, 201);
 }
 
 // ---------------------------------------------------------------------------
@@ -3169,6 +3536,15 @@ async function route(request: Request, env: Env): Promise<Response> {
       if (method === "POST" && action === "retention") {
         return handleSetRetention(request, env, groupId);
       }
+      if (method === "POST" && action === "reports") {
+        return handleCreateReport(request, env, groupId);
+      }
+      if (method === "GET" && action === "moderation") {
+        return handleGetModeration(request, env, groupId);
+      }
+      if (method === "POST" && action === "moderation-notes") {
+        return handleAddModerationNote(request, env, groupId);
+      }
     }
     if (segments.length === 5 && segments[3] === "members" && method === "DELETE") {
       return handleRemoveMember(request, env, segments[2], segments[4]);
@@ -3188,6 +3564,14 @@ async function route(request: Request, env: Env): Promise<Response> {
       if (method === "DELETE") {
         return handleUnmuteMember(request, env, segments[2], segments[4]);
       }
+    }
+    if (
+      segments.length === 6 &&
+      segments[3] === "reports" &&
+      segments[5] === "resolve" &&
+      method === "POST"
+    ) {
+      return handleResolveReport(request, env, segments[2], segments[4]);
     }
   }
 

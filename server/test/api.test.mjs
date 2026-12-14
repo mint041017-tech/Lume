@@ -1453,6 +1453,203 @@ async function main() {
     assert.equal(r.status, 200);
   });
 
+  await step("群组举报与处理记录：权限、决定与清理", async () => {
+    const groupId = state.chatGroupId;
+    const memberId = state.chatMemberId;
+    const ownerId = state.chatOwnerId;
+    const moderationPath = `/api/groups/${groupId}/moderation`;
+    const reportsPath = `/api/groups/${groupId}/reports`;
+    const notesPath = `/api/groups/${groupId}/moderation-notes`;
+
+    // 禁言步骤末尾把普通成员设为了管理员，这里恢复为普通成员
+    let r = await api("POST", `/api/groups/${groupId}/members/${memberId}/role`, {
+      token: state.chatOwnerToken,
+      body: { role: "member" },
+    });
+    assert.equal(r.status, 200);
+
+    // 普通成员看不到处理记录
+    r = await api("GET", moderationPath, { token: state.chatMemberToken });
+    assert.equal(r.status, 403);
+    assert.equal(r.data.error.code, "forbidden");
+
+    // 校验：不能举报自己、非法分类、非成员、消息不属于被举报人
+    r = await api("POST", reportsPath, {
+      token: state.chatMemberToken,
+      body: { targetUserId: memberId, category: "spam" },
+    });
+    assert.equal(r.status, 400);
+    r = await api("POST", reportsPath, {
+      token: state.chatMemberToken,
+      body: { targetUserId: ownerId, category: "bad" },
+    });
+    assert.equal(r.status, 400);
+    r = await api("POST", reportsPath, {
+      token: state.chatMemberToken,
+      body: { targetUserId: "missing-user", category: "spam" },
+    });
+    assert.equal(r.status, 404);
+    r = await api("POST", reportsPath, {
+      token: state.chatMemberToken,
+      body: { targetUserId: memberId, category: "spam", messageId: state.chatFirstMessageId },
+    });
+    assert.equal(r.status, 400);
+    assert.equal(r.data.error.code, "validation_error");
+
+    // 普通成员举报群主（附群主的一条消息）
+    r = await api("POST", reportsPath, {
+      token: state.chatMemberToken,
+      body: {
+        targetUserId: ownerId,
+        category: "harassment",
+        detail: "群主发言不当",
+        messageId: state.chatFirstMessageId,
+      },
+    });
+    assert.equal(r.status, 201, JSON.stringify(r.data));
+    const report1 = r.data.report;
+    assert.equal(report1.status, "open");
+    assert.equal(report1.messageId, state.chatFirstMessageId);
+
+    // 群主看到举报人、被举报人与消息内容
+    r = await api("GET", moderationPath, { token: state.chatOwnerToken });
+    assert.equal(r.status, 200);
+    const item = r.data.reports.find((x) => x.id === report1.id);
+    assert.ok(item);
+    assert.equal(item.reporter.id, memberId);
+    assert.equal(item.target.id, ownerId);
+    assert.equal(item.message.content, "第一条消息");
+    assert.equal(item.detail, "群主发言不当");
+
+    // 成员不能处理举报
+    r = await api("POST", `${reportsPath}/${report1.id}/resolve`, {
+      token: state.chatMemberToken,
+      body: { decision: "warning", note: "x" },
+    });
+    assert.equal(r.status, 403);
+
+    // 群主警告并附备注
+    r = await api("POST", `${reportsPath}/${report1.id}/resolve`, {
+      token: state.chatOwnerToken,
+      body: { decision: "warning", note: "注意用语" },
+    });
+    assert.equal(r.status, 200, JSON.stringify(r.data));
+    assert.equal(r.data.report.status, "resolved");
+    assert.equal(r.data.report.decision, "warning");
+    // 重复处理冲突
+    r = await api("POST", `${reportsPath}/${report1.id}/resolve`, {
+      token: state.chatOwnerToken,
+      body: { decision: "no_action" },
+    });
+    assert.equal(r.status, 409);
+    assert.equal(r.data.error.code, "report_already_resolved");
+
+    // 独立处理备注与记录写入
+    r = await api("POST", notesPath, {
+      token: state.chatOwnerToken,
+      body: { targetUserId: memberId, note: "提醒成员遵守群规" },
+    });
+    assert.equal(r.status, 201);
+    r = await api("GET", moderationPath, { token: state.chatOwnerToken });
+    assert.equal(r.status, 200);
+    assert.equal(r.data.log.filter((x) => x.action === "warning").length, 1);
+    assert.equal(r.data.log.find((x) => x.action === "note").note, "提醒成员遵守群规");
+    assert.equal(r.data.reports.find((x) => x.id === report1.id).status, "resolved");
+
+    // 禁言群主被拒绝；同一举报可改为无需处理
+    r = await api("POST", reportsPath, {
+      token: state.chatMemberToken,
+      body: { targetUserId: ownerId, category: "spam", detail: "第二份举报" },
+    });
+    assert.equal(r.status, 201);
+    const report2 = r.data.report;
+    r = await api("POST", `${reportsPath}/${report2.id}/resolve`, {
+      token: state.chatOwnerToken,
+      body: { decision: "mute", durationSeconds: 3600 },
+    });
+    assert.equal(r.status, 400);
+    assert.equal(r.data.error.code, "validation_error");
+    r = await api("POST", `${reportsPath}/${report2.id}/resolve`, {
+      token: state.chatOwnerToken,
+      body: { decision: "no_action", note: "核查后无需处理" },
+    });
+    assert.equal(r.status, 200);
+    assert.equal(r.data.report.decision, "no_action");
+
+    // 群主举报普通成员（附该成员消息），决定禁言并立即移出语音
+    r = await api("POST", `/api/channels/${state.chatChannelId}/token`, {
+      token: state.chatMemberToken,
+    });
+    assert.equal(r.status, 200);
+    const leaseId = r.data.rtc.leaseId;
+    r = await api("POST", reportsPath, {
+      token: state.chatOwnerToken,
+      body: {
+        targetUserId: memberId,
+        category: "spam",
+        detail: "刷屏",
+        messageId: state.chatFileMessageId,
+      },
+    });
+    assert.equal(r.status, 201, JSON.stringify(r.data));
+    const report3 = r.data.report;
+    r = await api("POST", `${reportsPath}/${report3.id}/resolve`, {
+      token: state.chatOwnerToken,
+      body: { decision: "mute", durationSeconds: 3600, note: "禁言处理" },
+    });
+    assert.equal(r.status, 200, JSON.stringify(r.data));
+    assert.ok(r.data.mutedUntil > Date.now());
+    r = await api("POST", `/api/channels/${state.chatChannelId}/token`, {
+      token: state.chatMemberToken,
+    });
+    assert.equal(r.status, 403);
+    assert.equal(r.data.error.code, "muted");
+    r = await api(
+      "GET",
+      `/api/channels/${state.chatChannelId}/voice/state?leaseId=${leaseId}`,
+      { token: state.chatMemberToken },
+    );
+    assert.equal(r.status, 403);
+    assert.equal(r.data.error.code, "muted");
+    // 解除禁言写入处理记录
+    r = await api("DELETE", `/api/groups/${groupId}/members/${memberId}/mute`, {
+      token: state.chatOwnerToken,
+    });
+    assert.equal(r.status, 200);
+    r = await api("GET", moderationPath, { token: state.chatOwnerToken });
+    assert.ok(r.data.log.some((x) => x.action === "unmute" && x.target.id === memberId));
+
+    // 移除：清理该成员其他未处理举报并加入黑名单
+    r = await api("POST", reportsPath, {
+      token: state.chatOwnerToken,
+      body: { targetUserId: memberId, category: "abuse", detail: "仍需处理" },
+    });
+    assert.equal(r.status, 201);
+    const openReport = r.data.report;
+    r = await api("POST", reportsPath, {
+      token: state.chatOwnerToken,
+      body: { targetUserId: memberId, category: "abuse", detail: "决定移除" },
+    });
+    assert.equal(r.status, 201);
+    const removeReport = r.data.report;
+    r = await api("POST", `${reportsPath}/${removeReport.id}/resolve`, {
+      token: state.chatOwnerToken,
+      body: { decision: "remove", note: "多次违规" },
+    });
+    assert.equal(r.status, 200);
+    r = await api("GET", moderationPath, { token: state.chatOwnerToken });
+    assert.ok(!r.data.reports.some((x) => x.id === openReport.id));
+    assert.ok(r.data.log.some((x) => x.action === "remove" && x.target.id === memberId));
+    r = await api("GET", `/api/groups/${groupId}`, { token: state.chatOwnerToken });
+    assert.ok(!r.data.members.some((m) => m.id === memberId));
+    r = await api("GET", `/api/groups/${groupId}`, { token: state.chatMemberToken });
+    assert.equal(r.status, 404);
+    r = await api("POST", `/api/channels/${state.chatChannelId}/token`, {
+      token: state.chatMemberToken,
+    });
+    assert.equal(r.status, 404);
+  });
+
   await step("退出登录后令牌失效", async () => {
     let r = await api("POST", "/api/auth/logout", { token: state.bobToken });
     assert.equal(r.status, 200);

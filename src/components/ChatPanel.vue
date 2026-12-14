@@ -27,6 +27,7 @@ const props = defineProps<{
 const emit = defineEmits<{
   toast: [message: string, tone?: "ok" | "bad"];
   unauthorized: [];
+  report: [userId: string, messageId: string];
 }>();
 
 const DEFAULT_MAX_BYTES = 25 * 1024 * 1024;
@@ -699,6 +700,15 @@ onBeforeUnmount(() => {
                   <button type="button" title="回复这条消息" @click="startReply(item.message)">
                     <Icon name="reply" :size="14" />
                     <span>回复</span>
+                  </button>
+                  <button
+                    v-if="item.message.author && item.message.author.id !== user.id"
+                    type="button"
+                    title="举报这条消息"
+                    @click="emit('report', item.message.author.id, item.message.id)"
+                  >
+                    <Icon name="flag" :size="14" />
+                    <span>举报</span>
                   </button>
                 </div>
               </div>

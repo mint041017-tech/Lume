@@ -1,7 +1,7 @@
 # Lume 设计概览与实现交接
 
 > 完整决策见 `docs/project-memory.md`。本文面向接手实现的 Agent，只给出总体结构、模块边界与阅读顺序。
-> 当前状态：**实现阶段（2026-12-15）**。第 1 步工程骨架、第 2 步账号/群组闭环、在线状态（四种状态、隐身/勿扰、隐藏“语音中”）、群组禁言（§2.4）、第 2.5 步好友与私聊（含桌面独立私聊窗口）、第 4 步语音会话租约（服务端 + 客户端）与第 7 步文字聊天与文件已完成并验证；第 3 步「Agora 语音闭环」进行中：Token 签发、Windows 与 Android 原生 Agora SDK 适配、Android 前台服务与 Discord 风格前端界面已落地，两端均通过测试向量端到端验证到 Agora 返回 110，真实双向通话等待真实 Agora 凭据。
+> 当前状态：**实现阶段（2026-12-15）**。第 1 步工程骨架、第 2 步账号/群组闭环、在线状态（四种状态、隐身/勿扰、隐藏“语音中”）、群组禁言（§2.4）、群组举报与处理记录（§2.4）、第 2.5 步好友与私聊（含桌面独立私聊窗口）、第 4 步语音会话租约（服务端 + 客户端）与第 7 步文字聊天与文件已完成并验证；第 3 步「Agora 语音闭环」进行中：Token 签发、Windows 与 Android 原生 Agora SDK 适配、Android 前台服务与 Discord 风格前端界面已落地，两端均通过测试向量端到端验证到 Agora 返回 110，真实双向通话等待真实 Agora 凭据。
 >
 > **UI 与交互基线（2026-12-15 用户确认）**：界面布局和操作逻辑尽可能对齐 Discord：最左群组图标栏、频道侧栏、主内容区、右侧成员列表，语音频道下展示语音成员与加入入口，底部语音状态条提供静音/离开等控制。
 
@@ -62,7 +62,7 @@ Agora RTC
 
 - 前端：`src/App.vue`（会话恢复、群组工作台、语音事件与租约事件处理、Toast）；`src/components/AuthScreen.vue`、`GroupRail.vue`（最左群组图标栏）、`ChannelSidebar.vue`（频道列表、语音参与者、底部语音/用户面板）、`GroupPanel.vue`（主内容区、语音舞台、成员列表与邀请/建群/退出/转让/管理弹窗）、`CreateGroupDialog.vue`、`JoinGroupDialog.vue`、`Modal.vue`、`Icon.vue`；`src/discord.css`（Discord 风格视觉与移动端单列/成员抽屉布局）；`src/lib/api.ts`（全部 Tauri Command 封装、类型与错误归一化）、`src/lib/voice.ts`（语音命令封装）。旧 `GroupSidebar.vue`、`VoiceDock.vue` 已移除。
 - 客户端核心：`src-tauri/src/api.rs`（reqwest API 客户端，按平台选择 `LUME_API_BASE`，Android 默认 `http://10.0.2.2:8787`）；`src-tauri/src/commands.rs`（会话持久化到 app data 的 `session.json`、全部命令与语音事件/续签）；`src-tauri/src/agora/{mod.rs,native.rs,android.rs}`（统一事件协议、Windows 与 Android 后端）、`src-tauri/native/{include/lume_agora.h,src/lume_agora.cpp}`（Agora Windows SDK 适配）；`src-tauri/src/lib.rs`（状态注入与命令注册）。
-- 后端：`server/src/index.ts`（Worker 路由）、`server/migrations/0001_init.sql`（users/sessions/groups/group_members/channels/invite_links/group_events/bans 等表）、`server/migrations/0002_voice_sessions.sql`（voice_sessions 表）、`server/migrations/0003_chat.sql`（messages 扩展 reply_to_id/expired_at 与游标索引、attachments 表）、`server/migrations/0006_moderation.sql`（group_members.muted_until 与索引）、`server/test/api.test.mjs`（当前 24 步集成测试，含语音会话租约、聊天与附件、保留期限、好友/私聊、在线状态与群组禁言）。
+- 后端：`server/src/index.ts`（Worker 路由）、`server/migrations/0001_init.sql`（users/sessions/groups/group_members/channels/invite_links/group_events/bans 等表）、`server/migrations/0002_voice_sessions.sql`（voice_sessions 表）、`server/migrations/0003_chat.sql`（messages 扩展 reply_to_id/expired_at 与游标索引、attachments 表）、`server/migrations/0006_moderation.sql`（group_members.muted_until 与索引）、`server/migrations/0007_reports.sql`（group_reports 与 group_moderation_log 表）、`server/test/api.test.mjs`（当前 25 步集成测试，含语音会话租约、聊天与附件、保留期限、好友/私聊、在线状态、群组禁言与举报处理记录）。
 - 约定：API `/api` 前缀；错误体 `{ error: { code, message, ... } }`；群主不能直接退出，必须先转让；被移除成员进入黑名单；每用户最多加入 100 个群组，超限返回最不活跃群组列表；普通成员与管理员都可生成一次性入群链接。
 
 ### 第 2.5 步好友与私聊已落地部分（2026-12-15）
@@ -119,7 +119,14 @@ Agora RTC
 - 客户端 Rust：`api.rs` 的 `Member.muted_until`、`mute_member` / `unmute_member`；`commands.rs` 与 `lib.rs` 注册 `member_mute` / `member_unmute`；语音租约监控把 `muted` 映射为 `voiceLeaseEnded`（“你已被禁言，语音连接已断开”）。
 - 前端：`GroupPanel.vue` 成员状态行展示“禁言中 · 剩余 …”，成员操作菜单提供“禁言 1 小时 / 24 小时 / 7 天”或“解除禁言”，本人被禁言时“加入语音”按钮禁用并显示“禁言中”；`ChatPanel.vue` 在输入区上方显示禁言横幅与剩余时间并禁用附件、输入框和发送；`App.vue` 在进入被禁言状态或禁言到期时弹出私下 Toast 并静默刷新群组详情；`discord.css` 增加对应样式，无悬停设备常显成员操作入口。
 - 验证：服务端 24 步集成测试、`pnpm build`、`cargo check`、`cargo test`（6 项）通过；Windows 桌面端 CDP 实测群主禁言/解除禁言与被禁言成员视图，Android x86_64 模拟器实测成员禁言标记、成员操作菜单、被禁言成员登录提示、语音按钮禁用与输入区禁言提示。
-- 已知未完成：群组解散预告与本地归档、举报与处理记录（警告/无需处理/处理备注）；角色权限/禁言完整规则见 `docs/project-memory.md` 第 2.4 节。
+- 已知未完成：群组解散预告与本地归档；角色权限/禁言完整规则见 `docs/project-memory.md` 第 2.4 节。
+
+### 群组举报与处理记录（§2.4，2026-12-15）
+
+- 服务端：`server/migrations/0007_reports.sql` 新建 `group_reports`（举报：分类 `spam/abuse/harassment/other`、说明、可选 `message_id`、状态 `open/resolved`、处理决定 `warning/mute/remove/no_action`、处理说明、处理人与时间）与 `group_moderation_log`（动作 `warning/mute/unmute/remove/no_action/note`、备注、禁言时长、操作者、目标与时间）。路由：`POST /api/groups/:id/reports`（`requireMember`，目标不可为自己，`other` 必须填说明，可选 `messageId` 必须属于本群且作者为目标）；`GET /api/groups/:id/moderation`（`requireManager`，返回 `{ reports, log }`，举报含举报人/目标/引用消息摘要）；`POST /api/groups/:id/reports/:reportId/resolve`（`requireManager`，校验角色权限；`mute` 按固定时长 3600/86400/604800 写入 `muted_until` 并返回 `mutedUntil`；`remove` 复用移出成员逻辑并清理黑名单与 open 举报；写日志）；`POST /api/groups/:id/moderation-notes`（`requireManager`，目标不可为自己，写 `note` 日志）。成员的 open 举报在目标被移除/退出时清理，处理时未决举报批量写入 resolved。
+- 客户端 Rust：`api.rs` 新增 `ReportCreated`、`GroupModeration`、`GroupReport`、`ModerationLogEntry` 等类型与 `create_report` / `group_moderation` / `resolve_report` / `add_moderation_note`；`commands.rs` 与 `lib.rs` 注册 `member_report` / `group_moderation` / `report_resolve` / `moderation_note`。
+- 前端：`ChatPanel.vue` 非本人消息操作区新增“举报”；`GroupPanel.vue` 顶栏群主/管理员显示“处理记录”，成员操作菜单新增“举报”与“添加处理备注”，实现举报弹窗（分类 chips、补充说明）、处理备注弹窗与处理记录宽弹窗（待处理/已处理举报、决定与禁言时长、处理说明、处理日志，含刷新）；`src/lib/api.ts` 增加类型、方法与标签函数；`Icon.vue` 增加 `flag`/`shield`/`note`；`discord.css` 追加举报/处理记录样式及移动端 `.modal-backdrop` 底部安全区（`calc(12px + max(env(safe-area-inset-bottom, 0px), 48px))`）。
+- 验证：`server/test/api.test.mjs` 25 步全部通过；`pnpm build`、`cargo check`、`cargo test`（6 项）通过；Windows 桌面端 CDP 实测成员举报、群主添加处理备注、群主从消息举报成员、处理记录面板、以“禁言 1 小时”处理举报并解除禁言、被禁言成员视图；Android x86_64 模拟器实测成员端举报弹窗提交与群主端处理记录面板/“无需处理”流程。
 
 ## 6. 实现前必须先读
 
@@ -130,6 +137,6 @@ Agora RTC
 
 ## 7. 第一件事
 
-第 2 步**账号与群组闭环**、在线状态（四种状态、隐身/勿扰、隐藏“语音中”）、**群组禁言**（§2.4 固定时长禁言、权限校验与语音/消息拦截）、第 2.5 步**好友与私聊**（含桌面独立私聊窗口）、第 4 步语音会话租约的**服务端 + 客户端逻辑**与第 7 步**文字聊天与文件**已完成；第 3 步 Windows 与 Android 侧均已接入 Agora SDK 并完成失败路径端到端验证；Discord 风格界面改版已在桌面端与 Android 模拟器验证。下一步按第 5 节顺序继续第 3 步：需要真实的 Agora App ID 与 App Certificate 验证 Windows↔Android 同频道双向通话、延迟/音质与掉线重连，以及 Android 后台保活与真实语音会话中的租约替换/权限撤销推送；通过后进入第 5 步屏幕分享闭环。
+**群组举报与处理记录**（§2.4 举报、处理备注、处理记录、警告/固定时长禁言/移除/无需处理）已完成并在桌面端与 Android 模拟器验证。下一步按第 5 节顺序继续：第 2.4 剩余**群组解散预告与本地归档**（1h/24h/7d 预告、二次确认、预告期间正常使用、成员可退出、仅可撤销一次、本地完整归档导出）；第 3 步仍受真实 Agora App ID 与 App Certificate 阻塞，凭据到位后验证 Windows↔Android 同频道双向通话、延迟/音质与掉线重连，以及 Android 后台保活与真实语音会话中的租约替换/权限撤销推送；然后依次推进第 5 步屏幕分享闭环、§2.7 录音/设备/回放确认、§2.8/§2.9 悬浮层与 Android 通知等。
 
 第 3 步需要真实的 Agora App ID 与 App Certificate（用于 Cloudflare 本地签发 Token）。当前工程与文档中未提供凭据，开始前需由用户提供或确认测试项目；不要用占位凭据假装完成语音验证。

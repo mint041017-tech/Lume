@@ -6,12 +6,17 @@ import {
   formatDate,
   formatDateTime,
   initialOf,
+  moderationActionLabel,
+  moderationDecisionLabel,
   normalizeError,
   presenceDot,
   presenceLabel,
+  reportCategoryLabel,
   roleLabel,
   visibilityLabel,
   type GroupDetail,
+  type GroupModeration,
+  type GroupReport,
   type Invite,
   type Member,
   type User,
@@ -76,6 +81,39 @@ const MUTE_OPTIONS = [
   { duration: 86400, label: "24 小时" },
   { duration: 604800, label: "7 天" },
 ] as const;
+const REPORT_CATEGORIES = [
+  { value: "spam", label: "垃圾广告" },
+  { value: "abuse", label: "辱骂攻击" },
+  { value: "harassment", label: "骚扰" },
+  { value: "other", label: "其他" },
+] as const;
+const DECISION_OPTIONS = [
+  { value: "warning", label: "警告" },
+  { value: "mute", label: "禁言" },
+  { value: "remove", label: "移除成员" },
+  { value: "no_action", label: "无需处理" },
+] as const;
+
+const reportTarget = ref<{ userId: string; displayName: string; username: string } | null>(null);
+const reportCategory = ref<string>("spam");
+const reportDetail = ref("");
+const reportMessageId = ref<string | null>(null);
+const reportBusy = ref(false);
+
+const showNote = ref(false);
+const noteTarget = ref<Member | null>(null);
+const noteText = ref("");
+const noteBusy = ref(false);
+
+const showModeration = ref(false);
+const moderation = ref<GroupModeration | null>(null);
+const moderationLoading = ref(false);
+const moderationError = ref<string | null>(null);
+const resolveTargetId = ref<string | null>(null);
+const resolveDecision = ref<string>("warning");
+const resolveDuration = ref<number>(3600);
+const resolveNote = ref("");
+const resolveBusy = ref(false);
 
 let confirmTimer: ReturnType<typeof setTimeout> | null = null;
 let copiedTimer: ReturnType<typeof setTimeout> | null = null;
@@ -95,6 +133,12 @@ function resetLocal() {
   retentionBusy.value = false;
   memberMenuId.value = null;
   mobileMembersOpen.value = false;
+  reportTarget.value = null;
+  showNote.value = false;
+  noteTarget.value = null;
+  showModeration.value = false;
+  moderation.value = null;
+  resolveTargetId.value = null;
 }
 
 watch(
@@ -191,6 +235,13 @@ const eventViews = computed<EventView[]>(() => {
   });
 });
 
+const openReports = computed(
+  () => moderation.value?.reports.filter((report) => report.status === "open") ?? [],
+);
+const resolvedReports = computed(
+  () => moderation.value?.reports.filter((report) => report.status === "resolved") ?? [],
+);
+
 function clearConfirm() {
   if (confirmTimer) {
     clearTimeout(confirmTimer);
@@ -238,12 +289,7 @@ function canTransfer(member: Member): boolean {
 }
 
 function canOpenMenu(member: Member): boolean {
-  return (
-    member.id !== props.user.id ||
-    canManageMember(member) ||
-    canChangeRole(member) ||
-    canTransfer(member)
-  );
+  return member.id !== props.user.id || isManager.value;
 }
 
 function isMuted(member: Member): boolean {
@@ -274,6 +320,176 @@ function toggleMemberMenu(member: Member) {
   }
   clearConfirm();
   memberMenuId.value = member.id;
+}
+
+function durationShortLabel(seconds: number | null | undefined): string {
+  const option = MUTE_OPTIONS.find((item) => item.duration === seconds);
+  if (option) return option.label;
+  if (!seconds) return "";
+  if (seconds % 86400 === 0) return `${seconds / 86400} 天`;
+  return `${Math.round(seconds / 3600)} 小时`;
+}
+
+function openReportDialog(userId: string, messageId?: string) {
+  const member = props.detail?.members.find((item) => item.id === userId);
+  reportTarget.value = {
+    userId,
+    displayName: member?.displayName ?? "该成员",
+    username: member?.username ?? "",
+  };
+  reportCategory.value = "spam";
+  reportDetail.value = "";
+  reportMessageId.value = messageId ?? null;
+  clearActionError();
+}
+
+function closeReportDialog() {
+  if (reportBusy.value) return;
+  reportTarget.value = null;
+  clearActionError();
+}
+
+async function submitReport() {
+  if (!group.value || !reportTarget.value || reportBusy.value) return;
+  const detail = reportDetail.value.trim();
+  if (reportCategory.value === "other" && !detail) {
+    actionError.value = "请填写举报说明";
+    return;
+  }
+  reportBusy.value = true;
+  clearActionError();
+  try {
+    await api.reportMember(
+      group.value.id,
+      reportTarget.value.userId,
+      reportCategory.value,
+      detail,
+      reportMessageId.value,
+    );
+    const name = reportTarget.value.displayName;
+    reportTarget.value = null;
+    emit("toast", `已举报 ${name}，群主与管理员会尽快处理`, "ok");
+    if (showModeration.value) void loadModeration();
+  } catch (error) {
+    fail(error, "提交举报失败");
+  } finally {
+    reportBusy.value = false;
+  }
+}
+
+function openNoteDialog(member: Member) {
+  if (!isManager.value) return;
+  noteTarget.value = member;
+  noteText.value = "";
+  showNote.value = true;
+  clearActionError();
+  memberMenuId.value = null;
+}
+
+function closeNoteDialog() {
+  if (noteBusy.value) return;
+  showNote.value = false;
+  noteTarget.value = null;
+  clearActionError();
+}
+
+async function submitNote() {
+  if (!group.value || !noteTarget.value || noteBusy.value) return;
+  const text = noteText.value.trim();
+  if (!text) {
+    actionError.value = "请输入处理备注";
+    return;
+  }
+  noteBusy.value = true;
+  clearActionError();
+  try {
+    const name = noteTarget.value.displayName;
+    await api.moderationNote(group.value.id, noteTarget.value.id, text);
+    showNote.value = false;
+    noteTarget.value = null;
+    emit("toast", `已为 ${name} 添加处理备注`, "ok");
+    if (showModeration.value) void loadModeration();
+  } catch (error) {
+    fail(error, "添加处理备注失败");
+  } finally {
+    noteBusy.value = false;
+  }
+}
+
+async function loadModeration() {
+  if (!group.value || moderationLoading.value) return;
+  moderationLoading.value = true;
+  moderationError.value = null;
+  try {
+    moderation.value = await api.groupModeration(group.value.id);
+  } catch (error) {
+    const normalized = normalizeError(error);
+    if (normalized.code === "unauthorized") {
+      emit("unauthorized");
+      return;
+    }
+    moderationError.value = normalized.message || "加载处理记录失败";
+  } finally {
+    moderationLoading.value = false;
+  }
+}
+
+function openModeration() {
+  if (!group.value || !isManager.value) return;
+  clearActionError();
+  moderationError.value = null;
+  resolveTargetId.value = null;
+  showModeration.value = true;
+  void loadModeration();
+}
+
+function closeModeration() {
+  if (resolveBusy.value) return;
+  showModeration.value = false;
+  resolveTargetId.value = null;
+  moderationError.value = null;
+}
+
+function startResolve(report: GroupReport) {
+  resolveTargetId.value = report.id;
+  resolveDecision.value = "warning";
+  resolveDuration.value = 3600;
+  resolveNote.value = "";
+  moderationError.value = null;
+}
+
+function cancelResolve() {
+  if (resolveBusy.value) return;
+  resolveTargetId.value = null;
+}
+
+async function submitResolve(report: GroupReport) {
+  if (!group.value || resolveBusy.value) return;
+  resolveBusy.value = true;
+  moderationError.value = null;
+  try {
+    const decision = resolveDecision.value;
+    const duration = decision === "mute" ? resolveDuration.value : null;
+    await api.resolveReport(group.value.id, report.id, decision, resolveNote.value.trim(), duration);
+    resolveTargetId.value = null;
+    const name = report.target.displayName;
+    const label =
+      decision === "mute"
+        ? `已禁言 ${name} ${durationShortLabel(duration)}`
+        : `已处理对 ${name} 的举报：${moderationDecisionLabel(decision)}`;
+    emit("toast", label, "ok");
+    await loadModeration();
+    emit("refresh");
+  } catch (error) {
+    const normalized = normalizeError(error);
+    if (normalized.code === "unauthorized") {
+      emit("unauthorized");
+      return;
+    }
+    moderationError.value = normalized.message || "处理举报失败";
+  } finally {
+    resolveBusy.value = false;
+  }
 }
 
 function clearActionError() {
@@ -557,6 +773,16 @@ defineExpose({ openInvite, openCreateChannel, requestLeave });
             v-if="isManager"
             class="dc-head-btn"
             type="button"
+            title="举报与处理记录"
+            @click="openModeration"
+          >
+            <Icon name="shield" :size="16" />
+            <span>处理记录</span>
+          </button>
+          <button
+            v-if="isManager"
+            class="dc-head-btn"
+            type="button"
             title="消息保留期限"
             @click="openRetention"
           >
@@ -600,6 +826,7 @@ defineExpose({ openInvite, openCreateChannel, requestLeave });
             :members="detail.members"
             @toast="forwardToast"
             @unauthorized="emit('unauthorized')"
+            @report="openReportDialog"
           >
             <template #top>
             <section class="dc-welcome">
@@ -804,6 +1031,24 @@ defineExpose({ openInvite, openCreateChannel, requestLeave });
                       <span>发消息</span>
                     </button>
                     <button
+                      v-if="member.id !== user.id"
+                      class="dc-menu-item"
+                      type="button"
+                      role="menuitem"
+                      @click="openReportDialog(member.id); memberMenuId = null"
+                    >
+                      <span>举报</span>
+                    </button>
+                    <button
+                      v-if="isManager && member.id !== user.id"
+                      class="dc-menu-item"
+                      type="button"
+                      role="menuitem"
+                      @click="openNoteDialog(member)"
+                    >
+                      <span>添加处理备注</span>
+                    </button>
+                    <button
                       v-if="canChangeRole(member)"
                       class="dc-menu-item"
                       type="button"
@@ -1003,6 +1248,257 @@ defineExpose({ openInvite, openCreateChannel, requestLeave });
         </button>
         <button class="btn primary" type="button" :disabled="retentionBusy" @click="saveRetention">
           {{ retentionBusy ? "保存中…" : "保存" }}
+        </button>
+      </template>
+    </Modal>
+
+    <Modal
+      v-if="reportTarget && group"
+      title="举报成员"
+      subtitle="举报只提交给本群组群主与管理员，形成组内处理记录。"
+      @close="closeReportDialog"
+    >
+      <div class="dc-report-target">
+        <span class="dc-avatar md" aria-hidden="true">{{ initialOf(reportTarget.displayName) }}</span>
+        <div>
+          <strong>{{ reportTarget.displayName }}</strong>
+          <span v-if="reportTarget.username">@{{ reportTarget.username }}</span>
+        </div>
+      </div>
+      <p v-if="reportMessageId" class="dc-report-context">
+        <Icon name="flag" :size="14" />
+        <span>已附带被举报的消息作为处理上下文</span>
+      </p>
+      <div class="dc-report-cats" role="group" aria-label="举报分类">
+        <button
+          v-for="item in REPORT_CATEGORIES"
+          :key="item.value"
+          type="button"
+          class="dc-chip"
+          :class="{ active: reportCategory === item.value }"
+          :disabled="reportBusy"
+          @click="reportCategory = item.value"
+        >
+          {{ item.label }}
+        </button>
+      </div>
+      <label class="field">
+        <span>补充说明（可选）</span>
+        <textarea
+          v-model="reportDetail"
+          rows="3"
+          maxlength="500"
+          placeholder="描述发生了什么，方便群主与管理员判断…"
+          :disabled="reportBusy"
+        ></textarea>
+      </label>
+      <p class="hint">
+        被举报者看不到举报人与举报说明；举报记录保留至问题被处理、被举报成员被移除或群组解散。
+      </p>
+      <p v-if="actionError" class="form-error" role="alert">{{ actionError }}</p>
+      <template #footer>
+        <button class="btn ghost" type="button" :disabled="reportBusy" @click="closeReportDialog">
+          取消
+        </button>
+        <button class="btn primary" type="button" :disabled="reportBusy" @click="submitReport">
+          {{ reportBusy ? "提交中…" : "提交举报" }}
+        </button>
+      </template>
+    </Modal>
+
+    <Modal
+      v-if="showNote && noteTarget && group && isManager"
+      title="添加处理备注"
+      :subtitle="`为 ${noteTarget.displayName} 添加一条仅群主与管理员可见的处理备注。`"
+      @close="closeNoteDialog"
+    >
+      <label class="field">
+        <span>处理备注</span>
+        <textarea
+          v-model="noteText"
+          rows="3"
+          maxlength="500"
+          placeholder="记录你对该成员的处理情况或观察…"
+          :disabled="noteBusy"
+          autofocus
+        ></textarea>
+      </label>
+      <p class="hint">处理备注会写入本群组的处理日志，并保留至群组解散。</p>
+      <p v-if="actionError" class="form-error" role="alert">{{ actionError }}</p>
+      <template #footer>
+        <button class="btn ghost" type="button" :disabled="noteBusy" @click="closeNoteDialog">
+          取消
+        </button>
+        <button class="btn primary" type="button" :disabled="noteBusy" @click="submitNote">
+          {{ noteBusy ? "保存中…" : "保存备注" }}
+        </button>
+      </template>
+    </Modal>
+
+    <Modal
+      v-if="showModeration && group && isManager"
+      title="处理记录"
+      subtitle="仅群主与管理员可见。举报、处理决定与处理备注都会保留在本群组记录中。"
+      wide
+      @close="closeModeration"
+    >
+      <div class="dc-moderation">
+        <div v-if="moderationLoading && !moderation" class="dc-modal-loading">
+          <span class="spinner" aria-hidden="true"></span>
+          <p>正在加载处理记录…</p>
+        </div>
+        <template v-else>
+          <p v-if="moderationError" class="form-error" role="alert">{{ moderationError }}</p>
+          <div class="dc-mod-toolbar">
+            <span>共 {{ moderation?.reports.length ?? 0 }} 条举报 · {{ moderation?.log.length ?? 0 }} 条日志</span>
+            <button
+              class="btn ghost sm"
+              type="button"
+              :disabled="moderationLoading"
+              @click="loadModeration"
+            >
+              {{ moderationLoading ? "刷新中…" : "刷新" }}
+            </button>
+          </div>
+
+          <section class="dc-mod-section">
+            <h3>待处理举报 <span>{{ openReports.length }}</span></h3>
+            <p v-if="openReports.length === 0" class="dc-empty-line">暂无待处理举报</p>
+            <article v-for="report in openReports" :key="report.id" class="dc-report-card">
+              <header>
+                <span class="dc-report-cat">{{ reportCategoryLabel(report.category) }}</span>
+                <strong>{{ report.target.displayName }}</strong>
+                <span class="dc-report-handle">@{{ report.target.username }}</span>
+                <em class="dc-report-status open">待处理</em>
+              </header>
+              <p v-if="report.detail" class="dc-report-detail">{{ report.detail }}</p>
+              <blockquote v-if="report.message" class="dc-report-message">
+                <span>{{ report.message.content || "（消息内容已过期或为空）" }}</span>
+                <time v-if="report.message.createdAt">
+                  {{ formatDateTime(report.message.createdAt) }}
+                </time>
+              </blockquote>
+              <p class="dc-report-meta">
+                举报人：{{ report.reporter.displayName }} · {{ formatDateTime(report.createdAt) }}
+              </p>
+
+              <div v-if="resolveTargetId === report.id" class="dc-resolve-form">
+                <div class="dc-report-cats" role="group" aria-label="处理决定">
+                  <button
+                    v-for="item in DECISION_OPTIONS"
+                    :key="item.value"
+                    type="button"
+                    class="dc-chip"
+                    :class="{ active: resolveDecision === item.value }"
+                    :disabled="resolveBusy"
+                    @click="resolveDecision = item.value"
+                  >
+                    {{ item.label }}
+                  </button>
+                </div>
+                <div v-if="resolveDecision === 'mute'" class="dc-report-cats" role="group" aria-label="禁言时长">
+                  <button
+                    v-for="option in MUTE_OPTIONS"
+                    :key="option.duration"
+                    type="button"
+                    class="dc-chip"
+                    :class="{ active: resolveDuration === option.duration }"
+                    :disabled="resolveBusy"
+                    @click="resolveDuration = option.duration"
+                  >
+                    禁言 {{ option.label }}
+                  </button>
+                </div>
+                <label class="field">
+                  <span>处理说明（可选）</span>
+                  <textarea
+                    v-model="resolveNote"
+                    rows="2"
+                    maxlength="500"
+                    placeholder="说明处理依据，会展示在处理记录中…"
+                    :disabled="resolveBusy"
+                  ></textarea>
+                </label>
+                <div class="dc-resolve-actions">
+                  <button class="btn ghost sm" type="button" :disabled="resolveBusy" @click="cancelResolve">
+                    取消
+                  </button>
+                  <button
+                    class="btn primary sm"
+                    type="button"
+                    :disabled="resolveBusy"
+                    @click="submitResolve(report)"
+                  >
+                    {{ resolveBusy ? "处理中…" : "提交处理" }}
+                  </button>
+                </div>
+              </div>
+              <button
+                v-else
+                class="btn ghost sm dc-report-resolve-btn"
+                type="button"
+                @click="startResolve(report)"
+              >
+                处理这条举报
+              </button>
+            </article>
+          </section>
+
+          <section v-if="resolvedReports.length" class="dc-mod-section">
+            <h3>已处理举报 <span>{{ resolvedReports.length }}</span></h3>
+            <article
+              v-for="report in resolvedReports"
+              :key="report.id"
+              class="dc-report-card resolved"
+            >
+              <header>
+                <span class="dc-report-cat">{{ reportCategoryLabel(report.category) }}</span>
+                <strong>{{ report.target.displayName }}</strong>
+                <em class="dc-report-status resolved">
+                  {{ moderationDecisionLabel(report.decision) }}
+                </em>
+              </header>
+              <p v-if="report.detail" class="dc-report-detail">{{ report.detail }}</p>
+              <blockquote v-if="report.message" class="dc-report-message">
+                <span>{{ report.message.content || "（消息内容已过期或为空）" }}</span>
+              </blockquote>
+              <p v-if="report.decisionNote" class="dc-report-decision">
+                处理说明：{{ report.decisionNote }}
+              </p>
+              <p class="dc-report-meta">
+                举报人：{{ report.reporter.displayName }}
+                <template v-if="report.resolvedAt">
+                  · 处理于 {{ formatDateTime(report.resolvedAt) }}
+                </template>
+              </p>
+            </article>
+          </section>
+
+          <section class="dc-mod-section">
+            <h3>处理日志 <span>{{ moderation?.log.length ?? 0 }}</span></h3>
+            <p v-if="!moderation?.log.length" class="dc-empty-line">暂无处理记录</p>
+            <ul v-else class="dc-mod-log">
+              <li v-for="entry in moderation?.log ?? []" :key="entry.id">
+                <div class="dc-mod-log-head">
+                  <strong>{{ moderationActionLabel(entry.action) }}</strong>
+                  <span>
+                    {{ entry.actor.displayName }}
+                    <template v-if="entry.target"> → {{ entry.target.displayName }}</template>
+                    <template v-if="entry.durationSeconds">
+                      · {{ durationShortLabel(entry.durationSeconds) }}
+                    </template>
+                  </span>
+                  <time>{{ formatDateTime(entry.createdAt) }}</time>
+                </div>
+                <p v-if="entry.note">{{ entry.note }}</p>
+              </li>
+            </ul>
+          </section>
+        </template>
+      </div>
+      <template #footer>
+        <button class="btn ghost" type="button" :disabled="resolveBusy" @click="closeModeration">
+          关闭
         </button>
       </template>
     </Modal>

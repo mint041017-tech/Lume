@@ -2,7 +2,7 @@
 
 面向游戏开黑与朋友日常语音的 Windows + Android 客户端（Tauri 2 + Vue 3 + Rust + C++）。
 
-当前进度：第 1 步工程骨架、第 2 步「账号与群组闭环」、在线状态（在线/空闲/勿扰/隐身与隐藏“语音中”）、群组禁言（§2.4 固定时长禁言与消息/语音拦截）、第 2.5 步「好友与私聊」（含桌面独立私聊窗口）、第 4 步语音会话租约与第 7 步「文字聊天与文件」已完成；第 3 步「Agora 语音闭环」进行中（Token 签发、Windows 与 Android 原生 Agora SDK 接入、Android 前台服务与 Discord 风格界面已落地，尚待真实 Agora 凭据完成真实通话验证）。决策与需求唯一来源见 [`docs/project-memory.md`](docs/project-memory.md)，实现交接见 [`docs/design-handoff.md`](docs/design-handoff.md)。
+当前进度：第 1 步工程骨架、第 2 步「账号与群组闭环」、在线状态（在线/空闲/勿扰/隐身与隐藏“语音中”）、群组禁言（§2.4 固定时长禁言与消息/语音拦截）、群组举报与处理记录（§2.4 举报、处理备注、处理记录与处理决定）、第 2.5 步「好友与私聊」（含桌面独立私聊窗口）、第 4 步语音会话租约与第 7 步「文字聊天与文件」已完成；第 3 步「Agora 语音闭环」进行中（Token 签发、Windows 与 Android 原生 Agora SDK 接入、Android 前台服务与 Discord 风格界面已落地，尚待真实 Agora 凭据完成真实通话验证）。决策与需求唯一来源见 [`docs/project-memory.md`](docs/project-memory.md)，实现交接见 [`docs/design-handoff.md`](docs/design-handoff.md)。
 
 ## 环境要求
 

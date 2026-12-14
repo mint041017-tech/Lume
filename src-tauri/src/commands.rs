@@ -16,8 +16,8 @@ use crate::api::{
     ApiClient, ApiError, AppConfig, AttachmentInput, AuthResponse, AuthSettings, Channel,
     ChatMessage, DownloadedAttachment, DmMessage, DmMessagePage, DmReadResult, DmThread,
     FriendGroup, FriendRequestEntry, FriendUpdateResult, FriendsResponse, Group, GroupDetail,
-    Invite, JoinResult, ListMessagesQuery, MeResponse, MessagePage, PresenceSettings, RtcToken,
-    SearchGroup, SearchUser, User, UserProfile,
+    GroupModeration, Invite, JoinResult, ListMessagesQuery, MeResponse, MessagePage,
+    PresenceSettings, ReportCreated, RtcToken, SearchGroup, SearchUser, User, UserProfile,
 };
 use crate::native;
 
@@ -790,6 +790,79 @@ pub async fn member_unmute(
     state
         .with_token(|api, token| async move {
             api.unmute_member(&token, &group_id, &user_id).await
+        })
+        .await
+}
+
+#[tauri::command]
+pub async fn member_report(
+    state: State<'_, AppState>,
+    group_id: String,
+    user_id: String,
+    category: String,
+    detail: String,
+    message_id: Option<String>,
+) -> Result<ReportCreated, ApiError> {
+    state
+        .with_token(|api, token| async move {
+            api.create_report(
+                &token,
+                &group_id,
+                &user_id,
+                &category,
+                &detail,
+                message_id.as_deref(),
+            )
+            .await
+        })
+        .await
+}
+
+#[tauri::command]
+pub async fn group_moderation(
+    state: State<'_, AppState>,
+    group_id: String,
+) -> Result<GroupModeration, ApiError> {
+    state
+        .with_token(|api, token| async move { api.group_moderation(&token, &group_id).await })
+        .await
+}
+
+#[tauri::command]
+pub async fn report_resolve(
+    state: State<'_, AppState>,
+    group_id: String,
+    report_id: String,
+    decision: String,
+    note: String,
+    duration_seconds: Option<i64>,
+) -> Result<Option<i64>, ApiError> {
+    state
+        .with_token(|api, token| async move {
+            api.resolve_report(
+                &token,
+                &group_id,
+                &report_id,
+                &decision,
+                &note,
+                duration_seconds,
+            )
+            .await
+        })
+        .await
+}
+
+#[tauri::command]
+pub async fn moderation_note(
+    state: State<'_, AppState>,
+    group_id: String,
+    user_id: String,
+    note: String,
+) -> Result<(), ApiError> {
+    state
+        .with_token(|api, token| async move {
+            api.add_moderation_note(&token, &group_id, &user_id, &note)
+                .await
         })
         .await
 }

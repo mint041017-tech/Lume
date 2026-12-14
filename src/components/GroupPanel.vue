@@ -7,6 +7,8 @@ import {
   formatDateTime,
   initialOf,
   normalizeError,
+  presenceDot,
+  presenceLabel,
   roleLabel,
   visibilityLabel,
   type GroupDetail,
@@ -698,7 +700,11 @@ defineExpose({ openInvite, openCreateChannel, requestLeave });
                         {{ member.displayName }}
                         <em v-if="member.id === user.id">我</em>
                       </strong>
-                      <span>@{{ member.username }}</span>
+                      <span class="dc-member-status">
+                        <i class="dc-presence-dot" :class="presenceDot(member.status)"></i>
+                        {{ presenceLabel(member.status) }} · @{{ member.username }}
+                        <em v-if="member.inVoice" class="dc-fs-voice-tag">语音中</em>
+                      </span>
                     </span>
                     <span v-if="canOpenMenu(member)" class="dc-member-more" aria-hidden="true">
                       <Icon name="more" :size="16" />

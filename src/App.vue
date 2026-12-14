@@ -4,6 +4,7 @@ import { listen } from "@tauri-apps/api/event";
 import {
   api,
   normalizeError,
+  presenceLabel,
   type AuthSettings,
   type Channel,
   type DmThread,
@@ -11,6 +12,9 @@ import {
   type FriendsTab,
   type Group,
   type GroupDetail,
+  type MeResponse,
+  type PresenceSettings,
+  type PresenceStatus,
   type User,
 } from "./lib/api";
 import {
@@ -58,12 +62,14 @@ const friendsTab = ref<FriendsTab>("friends");
 const selectedThreadId = ref<string | null>(null);
 const profileDialog = ref<{ targetId: string | null; isSelf: boolean } | null>(null);
 const settings = ref<AuthSettings | null>(null);
+const presence = ref<PresenceSettings | null>(null);
 const toasts = ref<Toast[]>([]);
 const groupPanelRef = ref<InstanceType<typeof GroupPanel> | null>(null);
 const isMobileClient = /Android|iPhone|iPad|iPod/i.test(navigator.userAgent);
 let toastSeq = 0;
 let friendsTimer: ReturnType<typeof setInterval> | null = null;
 let friendsRefreshing = false;
+let presenceTimer: ReturnType<typeof setInterval> | null = null;
 
 const dmUnread = computed(() =>
   dmThreads.value.reduce((total, thread) => total + thread.unreadCount, 0),
@@ -166,6 +172,15 @@ function failAndLeaveVoice(message: string) {
   pushToast(message, "bad");
   clearVoiceUi();
   void voiceApi.leave().catch(() => {});
+  syncVoicePresence();
+}
+
+function syncVoicePresence() {
+  if (!user.value) return;
+  void api.presenceHeartbeat().catch(() => {});
+  if (activeSection.value === "groups" && selectedId.value && !detailLoading.value) {
+    void loadDetail(selectedId.value, true);
+  }
 }
 
 function handleVoiceEvent(payload: VoiceEventPayload) {
@@ -292,6 +307,7 @@ async function joinVoice(groupId: string, channelId: string, channelName: string
     voiceMuted.value = info.muted;
     voiceStatus.value = "connecting";
     pendingVoiceEvents = [];
+    syncVoicePresence();
     for (const event of queued) {
       if (!event.channelId || event.channelId === info.channelId) handleVoiceEvent(event);
     }
@@ -336,6 +352,7 @@ async function leaveVoice() {
     pushToast(normalizeError(error).message, "bad");
     return;
   }
+  syncVoicePresence();
   pushToast(`已离开语音 #${name}`, "ok");
 }
 
@@ -369,6 +386,8 @@ function clearSessionState() {
   selectedThreadId.value = null;
   profileDialog.value = null;
   settings.value = null;
+  presence.value = null;
+  stopPresenceHeartbeat();
 }
 
 function handleUnauthorized() {
@@ -420,10 +439,58 @@ function stopFriendsPolling() {
   }
 }
 
+function stopPresenceHeartbeat() {
+  if (presenceTimer) {
+    clearInterval(presenceTimer);
+    presenceTimer = null;
+  }
+}
+
+function startPresenceHeartbeat() {
+  stopPresenceHeartbeat();
+  presenceTimer = setInterval(() => {
+    if (!user.value) return;
+    void api.presenceHeartbeat().catch((error) => {
+      if (normalizeError(error).code === "unauthorized") handleUnauthorized();
+    });
+  }, 60000);
+  void api.presenceHeartbeat().catch(() => {});
+}
+
+async function changePresenceStatus(status: PresenceStatus) {
+  try {
+    presence.value = await api.updatePresence({ status });
+    pushToast(`状态已切换为「${presenceLabel(presence.value.status)}」`, "ok");
+    void refreshFriends(true);
+    if (activeSection.value === "groups" && selectedId.value) void loadDetail(selectedId.value, true);
+  } catch (error) {
+    const normalized = normalizeError(error);
+    if (normalized.code === "unauthorized") handleUnauthorized();
+    else pushToast(normalized.message, "bad");
+  }
+}
+
+async function changeVoiceVisibility(visible: boolean) {
+  try {
+    presence.value = await api.updatePresence({ voiceVisible: visible });
+    pushToast(visible ? "已向他人显示「语音中」" : "已向他人隐藏「语音中」", "ok");
+    void refreshFriends(true);
+    if (activeSection.value === "groups" && selectedId.value) void loadDetail(selectedId.value, true);
+  } catch (error) {
+    const normalized = normalizeError(error);
+    if (normalized.code === "unauthorized") handleUnauthorized();
+    else pushToast(normalized.message, "bad");
+  }
+}
+
 function startFriendsPolling() {
   stopFriendsPolling();
   friendsTimer = setInterval(() => {
-    if (user.value) void refreshFriends(true);
+    if (!user.value) return;
+    void refreshFriends(true);
+    if (activeSection.value === "groups" && selectedId.value && !detailLoading.value) {
+      void loadDetail(selectedId.value, true);
+    }
   }, 8000);
 }
 
@@ -457,6 +524,8 @@ async function refreshSelfProfile() {
     const me = await api.authProfile();
     user.value = me.user;
     settings.value = me.settings;
+    if (me.presence) presence.value = me.presence;
+    else presence.value = await api.getPresence();
   } catch (error) {
     const normalized = normalizeError(error);
     if (normalized.code === "unauthorized") handleUnauthorized();
@@ -508,9 +577,10 @@ function handleFriendsChanged() {
   if (activeSection.value === "groups" && selectedId.value) void loadDetail(selectedId.value, true);
 }
 
-function handleUserUpdated(me: { user: User; settings: AuthSettings }) {
+function handleUserUpdated(me: MeResponse) {
   user.value = me.user;
   settings.value = me.settings;
+  if (me.presence) presence.value = me.presence;
   void refreshFriends(true);
   if (activeSection.value === "groups" && selectedId.value) void loadDetail(selectedId.value, true);
 }
@@ -623,6 +693,7 @@ async function handleAuthenticated(nextUser: User) {
   await loadGroups();
   await Promise.all([refreshFriends(), refreshSelfProfile()]);
   startFriendsPolling();
+  startPresenceHeartbeat();
 }
 
 async function logout() {
@@ -645,6 +716,7 @@ onBeforeUnmount(() => {
     voiceNoticeTimer = null;
   }
   stopFriendsPolling();
+  stopPresenceHeartbeat();
 });
 
 onMounted(async () => {
@@ -662,6 +734,7 @@ onMounted(async () => {
       await loadGroups();
       await Promise.all([refreshFriends(), refreshSelfProfile()]);
       startFriendsPolling();
+      startPresenceHeartbeat();
     }
   } catch (error) {
     const normalized = normalizeError(error);
@@ -714,6 +787,7 @@ onMounted(async () => {
       :voice-participants="voiceParticipants"
       :user="user"
       :role="detail?.group.role ?? 'member'"
+      :presence="presence"
       @select-channel="selectChannel"
       @join-voice="selectVoiceFromSidebar"
       @leave-voice="leaveVoice"
@@ -722,6 +796,8 @@ onMounted(async () => {
       @open-create-channel="groupPanelRef?.openCreateChannel()"
       @leave-group="groupPanelRef?.requestLeave()"
       @logout="logout"
+      @status-change="changePresenceStatus"
+      @voice-visible="changeVoiceVisibility"
     />
 
     <GroupPanel
@@ -762,10 +838,13 @@ onMounted(async () => {
         :unread-total="dmUnread"
         :loading="friendsLoading"
         :user="user"
+        :presence="presence"
         @select-tab="selectFriendsTab"
         @select-thread="openDm($event.peer.id)"
         @logout="logout"
         @open-profile="profileDialog = { targetId: null, isSelf: true }"
+        @status-change="changePresenceStatus"
+        @voice-visible="changeVoiceVisibility"
       />
 
       <DmChat

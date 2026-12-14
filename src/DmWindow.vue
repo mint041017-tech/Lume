@@ -15,6 +15,7 @@ const notice = ref<string | null>(null);
 let unlistenPeer: UnlistenFn | null = null;
 let noticeTimer: ReturnType<typeof setTimeout> | null = null;
 let refreshSeq = 0;
+let heartbeatTimer: ReturnType<typeof setInterval> | null = null;
 
 function showNotice(message: string) {
   notice.value = message;
@@ -81,6 +82,10 @@ onMounted(async () => {
       return;
     }
     user.value = current;
+    void api.presenceHeartbeat().catch(() => {});
+    heartbeatTimer = setInterval(() => {
+      void api.presenceHeartbeat().catch(() => {});
+    }, 60000);
     const initialPeer = await api.dmWindowPeer();
     if (!initialPeer) {
       return;
@@ -97,6 +102,7 @@ onMounted(async () => {
 onBeforeUnmount(() => {
   unlistenPeer?.();
   if (noticeTimer) clearTimeout(noticeTimer);
+  if (heartbeatTimer) clearInterval(heartbeatTimer);
 });
 </script>
 

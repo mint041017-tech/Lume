@@ -5,6 +5,8 @@ import {
   formatDateTime,
   initialOf,
   normalizeError,
+  presenceDot,
+  presenceLabel,
   type FriendsResponse,
   type FriendEntry,
   type SearchUser,
@@ -297,7 +299,8 @@ async function deleteGroup(groupId: string, name: string) {
                   <span class="dc-fs-row-text">
                     <strong>{{ friendName(entry) }}</strong>
                     <span>
-                      @{{ entry.user.username }}
+                      <i class="dc-presence-dot" :class="presenceDot(entry.user.status)"></i>
+                      {{ presenceLabel(entry.user.status) }} · @{{ entry.user.username }}
                       <em v-if="entry.inVoice" class="dc-fs-voice-tag">语音中</em>
                     </span>
                   </span>
@@ -470,7 +473,8 @@ async function deleteGroup(groupId: string, name: string) {
                 <span class="dc-fs-row-text">
                   <strong>{{ item.displayName }}</strong>
                   <span>
-                    @{{ item.username }}
+                    <i class="dc-presence-dot" :class="presenceDot(item.status)"></i>
+                    {{ presenceLabel(item.status) }} · @{{ item.username }}
                     <em v-if="item.inVoice" class="dc-fs-voice-tag">语音中</em>
                   </span>
                   <span v-if="item.publicGroups.length > 0" class="dc-fs-groups">

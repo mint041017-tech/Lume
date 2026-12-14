@@ -1,8 +1,17 @@
 <script setup lang="ts">
 import { computed, ref, watch } from "vue";
-import { initialOf, type Channel, type Group, type Role, type User } from "../lib/api";
+import {
+  initialOf,
+  type Channel,
+  type Group,
+  type PresenceSettings,
+  type PresenceStatus,
+  type Role,
+  type User,
+} from "../lib/api";
 import type { VoiceConnection, VoiceParticipantView } from "../lib/voice";
 import Icon from "./Icon.vue";
+import PresenceMenu from "./PresenceMenu.vue";
 
 const props = defineProps<{
   group: Group | null;
@@ -18,6 +27,7 @@ const props = defineProps<{
   voiceParticipants: VoiceParticipantView[];
   user: User;
   role: Role;
+  presence: PresenceSettings | null;
 }>();
 
 const emit = defineEmits<{
@@ -29,6 +39,8 @@ const emit = defineEmits<{
   openCreateChannel: [];
   leaveGroup: [];
   logout: [];
+  statusChange: [status: PresenceStatus];
+  voiceVisible: [visible: boolean];
 }>();
 
 const menuOpen = ref(false);
@@ -242,13 +254,14 @@ function pick(action: "invite" | "create" | "leave") {
       </div>
 
       <div class="dc-user-panel">
-        <span class="dc-avatar sm" :class="role" aria-hidden="true">
-          {{ initialOf(user.displayName) }}
-        </span>
-        <div class="dc-user-meta">
-          <strong>{{ user.displayName }}</strong>
-          <span>@{{ user.username }}</span>
-        </div>
+        <PresenceMenu
+          :presence="presence"
+          :display-name="user.displayName"
+          :username="user.username"
+          :avatar-class="role"
+          @change="emit('statusChange', $event)"
+          @voice-visible="emit('voiceVisible', $event)"
+        />
         <button
           class="dc-icon-btn"
           type="button"

@@ -16,8 +16,8 @@ use crate::api::{
     ApiClient, ApiError, AppConfig, AttachmentInput, AuthResponse, AuthSettings, Channel,
     ChatMessage, DownloadedAttachment, DmMessage, DmMessagePage, DmReadResult, DmThread,
     FriendGroup, FriendRequestEntry, FriendUpdateResult, FriendsResponse, Group, GroupDetail,
-    Invite, JoinResult, ListMessagesQuery, MeResponse, MessagePage, RtcToken, SearchGroup, SearchUser,
-    User, UserProfile,
+    Invite, JoinResult, ListMessagesQuery, MeResponse, MessagePage, PresenceSettings, RtcToken,
+    SearchGroup, SearchUser, User, UserProfile,
 };
 use crate::native;
 
@@ -325,6 +325,36 @@ pub async fn auth_update_settings(
                 friend_request_policy.as_deref(),
             )
             .await
+        })
+        .await
+}
+
+#[tauri::command]
+pub async fn presence_get(state: State<'_, AppState>) -> Result<PresenceSettings, ApiError> {
+    state
+        .with_token(|api, token| async move { api.get_presence(&token).await })
+        .await
+}
+
+#[tauri::command]
+pub async fn presence_update(
+    state: State<'_, AppState>,
+    status: Option<String>,
+    voice_visible: Option<bool>,
+) -> Result<PresenceSettings, ApiError> {
+    state
+        .with_token(|api, token| async move {
+            api.update_presence(&token, status.as_deref(), voice_visible, true)
+                .await
+        })
+        .await
+}
+
+#[tauri::command]
+pub async fn presence_heartbeat(state: State<'_, AppState>) -> Result<PresenceSettings, ApiError> {
+    state
+        .with_token(|api, token| async move {
+            api.update_presence(&token, None, None, true).await
         })
         .await
 }

@@ -22,9 +22,17 @@ export interface AuthSettings {
   friendRequestPolicy: FriendRequestPolicy;
 }
 
+export type PresenceStatus = "online" | "idle" | "dnd" | "invisible";
+
+export interface PresenceSettings {
+  status: PresenceStatus;
+  voiceVisible: boolean;
+}
+
 export interface MeResponse {
   user: User;
   settings: AuthSettings;
+  presence?: PresenceSettings | null;
 }
 
 export interface PublicGroup {
@@ -39,6 +47,7 @@ export interface PublicUser {
   bio: string;
   publicGroups: PublicGroup[];
   inVoice: boolean;
+  status?: string;
 }
 
 export type UserRelation =
@@ -169,6 +178,8 @@ export interface Member {
   displayName: string;
   role: Role;
   joinedAt: number;
+  inVoice?: boolean;
+  status?: string;
 }
 
 export interface GroupEvent {
@@ -315,6 +326,13 @@ export const api = {
       allowStrangerDm: input.allowStrangerDm ?? null,
       friendRequestPolicy: input.friendRequestPolicy ?? null,
     }),
+  getPresence: () => invoke<PresenceSettings>("presence_get"),
+  updatePresence: (input: { status?: PresenceStatus; voiceVisible?: boolean }) =>
+    invoke<PresenceSettings>("presence_update", {
+      status: input.status ?? null,
+      voiceVisible: input.voiceVisible ?? null,
+    }),
+  presenceHeartbeat: () => invoke<PresenceSettings>("presence_heartbeat"),
   searchUsers: (query: string) => invoke<SearchUser[]>("users_search", { query }),
   userProfile: (userId: string) => invoke<UserProfile>("user_profile", { userId }),
   listFriends: () => invoke<FriendsResponse>("friends_list"),
@@ -432,6 +450,34 @@ export function roleLabel(role: Role): string {
 
 export function visibilityLabel(visibility: Visibility): string {
   return visibility === "public" ? "公开" : "私密";
+}
+
+export function presenceLabel(status?: string | null): string {
+  switch (status) {
+    case "online":
+      return "在线";
+    case "idle":
+      return "空闲";
+    case "dnd":
+      return "勿扰";
+    case "invisible":
+      return "隐身";
+    default:
+      return "离线";
+  }
+}
+
+export function presenceDot(status?: string | null): string {
+  switch (status) {
+    case "online":
+      return "online";
+    case "idle":
+      return "idle";
+    case "dnd":
+      return "dnd";
+    default:
+      return "offline";
+  }
 }
 
 export function formatDate(ts: number): string {

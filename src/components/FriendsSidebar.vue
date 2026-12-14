@@ -2,12 +2,16 @@
 import {
   formatDateTime,
   initialOf,
+  presenceDot,
   type DmThread,
   type FriendsResponse,
   type FriendsTab,
+  type PresenceSettings,
+  type PresenceStatus,
   type User,
 } from "../lib/api";
 import Icon from "./Icon.vue";
+import PresenceMenu from "./PresenceMenu.vue";
 
 defineProps<{
   friends: FriendsResponse | null;
@@ -18,6 +22,7 @@ defineProps<{
   unreadTotal: number;
   loading: boolean;
   user: User;
+  presence: PresenceSettings | null;
 }>();
 
 const emit = defineEmits<{
@@ -25,6 +30,8 @@ const emit = defineEmits<{
   selectThread: [thread: DmThread];
   logout: [];
   openProfile: [];
+  statusChange: [status: PresenceStatus];
+  voiceVisible: [visible: boolean];
 }>();
 
 function displayName(thread: DmThread): string {
@@ -90,7 +97,10 @@ function displayName(thread: DmThread): string {
           type="button"
           @click="emit('selectThread', thread)"
         >
-          <span class="dc-avatar xs" aria-hidden="true">{{ initialOf(displayName(thread)) }}</span>
+          <span class="dc-avatar xs" aria-hidden="true">
+            {{ initialOf(displayName(thread)) }}
+            <i class="dc-avatar-dot" :class="presenceDot(thread.peer.status)"></i>
+          </span>
           <span class="dc-fs-dm-body">
             <span class="dc-fs-dm-top">
               <span class="dc-fs-dm-name">{{ displayName(thread) }}</span>
@@ -107,11 +117,13 @@ function displayName(thread: DmThread): string {
 
     <div class="dc-side-bottom">
       <div class="dc-user-panel">
-        <span class="dc-avatar sm" aria-hidden="true">{{ initialOf(user.displayName) }}</span>
-        <div class="dc-user-meta">
-          <strong>{{ user.displayName }}</strong>
-          <span>@{{ user.username }}</span>
-        </div>
+        <PresenceMenu
+          :presence="presence"
+          :display-name="user.displayName"
+          :username="user.username"
+          @change="emit('statusChange', $event)"
+          @voice-visible="emit('voiceVisible', $event)"
+        />
         <button
           class="dc-icon-btn"
           type="button"

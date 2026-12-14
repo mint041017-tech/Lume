@@ -5,6 +5,8 @@ import {
   copyText,
   initialOf,
   normalizeError,
+  presenceDot,
+  presenceLabel,
   type AuthSettings,
   type FriendRequestPolicy,
   type FriendsResponse,
@@ -296,6 +298,10 @@ async function saveSelf() {
                 <span>@{{ profile.username }}</span>
                 <Icon name="copy" :size="14" />
               </button>
+              <p class="dc-profile-presence">
+                <i class="dc-presence-dot" :class="presenceDot(profile.status)"></i>
+                {{ presenceLabel(profile.status) }}
+              </p>
               <div class="dc-profile-tags">
                 <span v-if="!isSelf" class="dc-dm-tag" :class="{ warn: relation !== 'friend' }">
                   {{ relationLabel(relation) }}

@@ -1069,6 +1069,56 @@ async function main() {
     assert.equal(r.data.profile.relation, "friend");
   });
 
+  await step("在线状态、隐身与语音可见性", async () => {
+    let r = await api("GET", "/api/auth/presence", { token: state.aliceToken });
+    assert.equal(r.status, 200);
+    assert.deepEqual(r.data.presence, { status: "online", voiceVisible: true });
+
+    r = await api("PUT", "/api/auth/presence", {
+      token: state.bobToken,
+      body: { status: "dnd", voiceVisible: false },
+    });
+    assert.equal(r.status, 200);
+    assert.deepEqual(r.data.presence, { status: "dnd", voiceVisible: false });
+
+    r = await api("PUT", "/api/auth/presence", {
+      token: state.aliceToken,
+      body: { status: "busy" },
+    });
+    assert.equal(r.status, 400);
+    assert.equal(r.data.error.code, "validation_error");
+
+    r = await api("GET", "/api/friends", { token: state.aliceToken });
+    let bobEntry = r.data.friends.find((item) => item.user.id === state.bobId);
+    assert.equal(bobEntry.status, "dnd");
+    assert.equal(bobEntry.user.status, "dnd");
+    assert.equal(bobEntry.inVoice, false);
+
+    r = await api("PUT", "/api/auth/presence", {
+      token: state.bobToken,
+      body: { status: "invisible" },
+    });
+    assert.equal(r.status, 200);
+    r = await api("GET", "/api/friends", { token: state.aliceToken });
+    bobEntry = r.data.friends.find((item) => item.user.id === state.bobId);
+    assert.equal(bobEntry.status, "offline");
+    assert.equal(bobEntry.user.status, "offline");
+    assert.equal(bobEntry.user.inVoice, false);
+
+    r = await api("GET", "/api/auth/me", { token: state.bobToken });
+    assert.deepEqual(r.data.presence, { status: "invisible", voiceVisible: false });
+
+    r = await api("PUT", "/api/auth/presence", {
+      token: state.bobToken,
+      body: { status: "online", voiceVisible: true, heartbeat: true },
+    });
+    assert.equal(r.status, 200);
+    assert.deepEqual(r.data.presence, { status: "online", voiceVisible: true });
+    r = await api("GET", "/api/friends", { token: state.aliceToken });
+    bobEntry = r.data.friends.find((item) => item.user.id === state.bobId);
+    assert.equal(bobEntry.status, "online");
+  });
+
   await step("好友备注、分组与私聊已读", async () => {
     let r = await api("POST", "/api/friend-groups", {
       token: state.aliceToken,

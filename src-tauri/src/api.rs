@@ -199,9 +199,18 @@ pub struct AuthSettings {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct PresenceSettings {
+    pub status: String,
+    pub voice_visible: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct MeResponse {
     pub user: User,
     pub settings: AuthSettings,
+    #[serde(default)]
+    pub presence: Option<PresenceSettings>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -248,6 +257,10 @@ pub struct Member {
     pub display_name: String,
     pub role: String,
     pub joined_at: i64,
+    #[serde(default)]
+    pub in_voice: bool,
+    #[serde(default)]
+    pub status: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -454,6 +467,8 @@ pub struct PublicUser {
     pub public_groups: Vec<PublicGroup>,
     #[serde(default)]
     pub in_voice: bool,
+    #[serde(default)]
+    pub status: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -642,6 +657,11 @@ struct DmSendResponse {
 #[derive(Debug, Deserialize)]
 struct SettingsResponse {
     settings: AuthSettings,
+}
+
+#[derive(Debug, Deserialize)]
+struct PresenceResponse {
+    presence: PresenceSettings,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1171,6 +1191,42 @@ impl ApiClient {
             )
             .await?;
         Ok(response.settings)
+    }
+
+    pub async fn get_presence(&self, token: &str) -> Result<PresenceSettings, ApiError> {
+        let response: PresenceResponse = self
+            .request(Method::GET, "/api/auth/presence", Some(token), None)
+            .await?;
+        Ok(response.presence)
+    }
+
+    pub async fn update_presence(
+        &self,
+        token: &str,
+        status: Option<&str>,
+        voice_visible: Option<bool>,
+        heartbeat: bool,
+    ) -> Result<PresenceSettings, ApiError> {
+        let mut map = Map::new();
+        if let Some(value) = status {
+            map.insert("status".to_owned(), Value::String(value.to_owned()));
+        }
+        if let Some(value) = voice_visible {
+            map.insert("voiceVisible".to_owned(), Value::Bool(value));
+        }
+        if heartbeat {
+            map.insert("heartbeat".to_owned(), Value::Bool(true));
+        }
+        let body = Value::Object(map);
+        let response: PresenceResponse = self
+            .request(
+                Method::PUT,
+                "/api/auth/presence",
+                Some(token),
+                Some(&body),
+            )
+            .await?;
+        Ok(response.presence)
     }
 
     pub async fn search_users(&self, token: &str, query: &str) -> Result<Vec<SearchUser>, ApiError> {

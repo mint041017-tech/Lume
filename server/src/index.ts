@@ -43,6 +43,70 @@ interface AuthContext {
 }
 
 type FriendRequestPolicy = "1d" | "7d" | "never";
+type PresenceStatus = "online" | "idle" | "dnd" | "invisible";
+const PRESENCE_STATUSES: PresenceStatus[] = ["online", "idle", "dnd", "invisible"];
+const PRESENCE_ONLINE_WINDOW_MS = 5 * 60 * 1000;
+
+interface PresenceRow {
+  status: PresenceStatus;
+  voice_visible: number;
+  last_seen_at: number;
+}
+
+function presenceSelfDto(row?: PresenceRow | null): Record<string, unknown> {
+  return {
+    status: row?.status ?? "online",
+    voiceVisible: row ? Boolean(row.voice_visible) : true,
+  };
+}
+
+function visiblePresenceStatus(
+  row: PresenceRow | null | undefined,
+  now: number,
+): "online" | "idle" | "dnd" | "offline" {
+  if (!row || now - row.last_seen_at > PRESENCE_ONLINE_WINDOW_MS) return "offline";
+  if (row.status === "invisible") return "offline";
+  return row.status;
+}
+
+async function readPresence(env: Env, userId: string): Promise<PresenceRow | null> {
+  return env.DB.prepare(
+    "SELECT status, voice_visible, last_seen_at FROM user_presence WHERE user_id = ?",
+  )
+    .bind(userId)
+    .first<PresenceRow>();
+}
+
+async function touchPresence(
+  env: Env,
+  userId: string,
+  patch: { status?: PresenceStatus; voiceVisible?: boolean } = {},
+  now = Date.now(),
+): Promise<PresenceRow> {
+  const current = await readPresence(env, userId);
+  const next: PresenceRow = {
+    status: patch.status ?? current?.status ?? "online",
+    voice_visible:
+      patch.voiceVisible === undefined
+        ? (current?.voice_visible ?? 1)
+        : patch.voiceVisible
+          ? 1
+          : 0,
+    last_seen_at: now,
+  };
+  await env.DB.prepare(
+    `INSERT INTO user_presence (user_id, status, voice_visible, last_seen_at, updated_at)
+     VALUES (?, ?, ?, ?, ?)
+     ON CONFLICT(user_id) DO UPDATE SET
+       status = excluded.status,
+       voice_visible = excluded.voice_visible,
+       last_seen_at = excluded.last_seen_at,
+       updated_at = excluded.updated_at`,
+  )
+    .bind(userId, next.status, next.voice_visible, next.last_seen_at, now)
+    .run();
+  return next;
+}
 
 function userDto(user: AuthContext["user"]): Record<string, unknown> {
   return {
@@ -1068,11 +1132,13 @@ async function handleRegister(request: Request, env: Env): Promise<Response> {
     throw error;
   }
   const token = await createSession(env, env.DB, userId);
+  const presence = await touchPresence(env, userId, {}, now);
   return json(
     {
       token,
       user: { id: userId, username, displayName, bio: "", createdAt: now },
       settings: settingsDto(1, "1d"),
+      presence: presenceSelfDto(presence),
     },
     201,
   );
@@ -1096,6 +1162,7 @@ async function handleLogin(request: Request, env: Env): Promise<Response> {
     throw new HttpError(401, "invalid_credentials", "账号或密码错误");
   }
   const token = await createSession(env, env.DB, user.id);
+  const presence = await touchPresence(env, user.id);
   return json({
     token,
     user: {
@@ -1106,6 +1173,7 @@ async function handleLogin(request: Request, env: Env): Promise<Response> {
       createdAt: user.created_at,
     },
     settings: settingsDto(user.allow_stranger_dm, user.friend_request_policy),
+    presence: presenceSelfDto(presence),
   });
 }
 
@@ -1115,6 +1183,18 @@ async function handleLogout(request: Request, env: Env): Promise<Response> {
     env.DB.prepare("DELETE FROM sessions WHERE token_hash = ?").bind(auth.tokenHash),
     env.DB.prepare("DELETE FROM voice_sessions WHERE session_hash = ?").bind(auth.tokenHash),
   ]);
+  const remaining = await env.DB.prepare(
+    "SELECT COUNT(*) AS count FROM sessions WHERE user_id = ? AND expires_at > ?",
+  )
+    .bind(auth.user.id, Date.now())
+    .first<{ count: number }>();
+  if (!remaining || remaining.count === 0) {
+    await env.DB.prepare(
+      "UPDATE user_presence SET last_seen_at = 0, updated_at = ? WHERE user_id = ?",
+    )
+      .bind(Date.now(), auth.user.id)
+      .run();
+  }
   return json({ ok: true });
 }
 
@@ -1125,10 +1205,41 @@ async function handleMe(request: Request, env: Env): Promise<Response> {
   )
     .bind(auth.user.id)
     .first<{ allow_stranger_dm: number; friend_request_policy: FriendRequestPolicy }>();
+  const presence = await touchPresence(env, auth.user.id);
   return json({
     user: userDto(auth.user),
     settings: settingsDto(row?.allow_stranger_dm ?? 1, row?.friend_request_policy ?? "1d"),
+    presence: presenceSelfDto(presence),
   });
+}
+
+async function handleGetPresence(request: Request, env: Env): Promise<Response> {
+  const auth = await authenticate(request, env);
+  const presence = await touchPresence(env, auth.user.id);
+  return json({ presence: presenceSelfDto(presence) });
+}
+
+async function handleUpdatePresence(request: Request, env: Env): Promise<Response> {
+  const auth = await authenticate(request, env);
+  const body = await readJson(request);
+  const patch: { status?: PresenceStatus; voiceVisible?: boolean } = {};
+  if (body.status !== undefined) {
+    if (!PRESENCE_STATUSES.includes(body.status as PresenceStatus)) {
+      throw new HttpError(400, "validation_error", "在线状态只能是 online、idle、dnd 或 invisible");
+    }
+    patch.status = body.status as PresenceStatus;
+  }
+  if (body.voiceVisible !== undefined) {
+    if (typeof body.voiceVisible !== "boolean") {
+      throw new HttpError(400, "validation_error", "语音状态可见性格式无效");
+    }
+    patch.voiceVisible = body.voiceVisible;
+  }
+  if (body.heartbeat !== undefined && typeof body.heartbeat !== "boolean") {
+    throw new HttpError(400, "validation_error", "心跳标记格式无效");
+  }
+  const presence = await touchPresence(env, auth.user.id, patch);
+  return json({ presence: presenceSelfDto(presence) });
 }
 
 async function handleListGroups(request: Request, env: Env): Promise<Response> {
@@ -1265,8 +1376,10 @@ async function handleGetGroup(request: Request, env: Env, groupId: string): Prom
     env.DB.prepare(
       `SELECT u.id, u.username, u.display_name, gm.role, gm.joined_at,
               EXISTS (SELECT 1 FROM voice_sessions vs
-                       WHERE vs.user_id = u.id AND vs.expires_at > ?) AS in_voice
+                       WHERE vs.user_id = u.id AND vs.expires_at > ?) AS in_voice,
+              up.status AS presence_status, up.voice_visible AS voice_visible, up.last_seen_at AS last_seen_at
          FROM group_members gm JOIN users u ON u.id = gm.user_id
+         LEFT JOIN user_presence up ON up.user_id = u.id
         WHERE gm.group_id = ?
         ORDER BY CASE gm.role WHEN 'owner' THEN 0 WHEN 'admin' THEN 1 ELSE 2 END,
                  u.display_name COLLATE NOCASE ASC`,
@@ -1279,6 +1392,9 @@ async function handleGetGroup(request: Request, env: Env, groupId: string): Prom
         role: Role;
         joined_at: number;
         in_voice: number;
+        presence_status: PresenceStatus | null;
+        voice_visible: number | null;
+        last_seen_at: number | null;
       }>(),
     env.DB.prepare(
       `SELECT id, channel_id, content, created_at FROM messages
@@ -1315,7 +1431,18 @@ async function handleGetGroup(request: Request, env: Env, groupId: string): Prom
       displayName: member.display_name,
       role: member.role,
       joinedAt: member.joined_at,
-      inVoice: Boolean(member.in_voice),
+      inVoice:
+        Boolean(member.in_voice) && (member.voice_visible === null || Boolean(member.voice_visible)),
+      status: visiblePresenceStatus(
+        member.presence_status === null
+          ? null
+          : {
+              status: member.presence_status,
+              voice_visible: member.voice_visible ?? 1,
+              last_seen_at: member.last_seen_at ?? 0,
+            },
+        now,
+      ),
     })),
     events: (eventsResult.results ?? []).map((event) => ({
       id: event.id,
@@ -1860,11 +1987,14 @@ async function publicProfile(
     .bind(userId)
     .first<PublicUserRow>();
   if (!row) return null;
+  const now = Date.now();
   const voice = await env.DB.prepare(
     "SELECT 1 AS x FROM voice_sessions WHERE user_id = ? AND expires_at > ? LIMIT 1",
   )
-    .bind(userId, Date.now())
+    .bind(userId, now)
     .first<{ x: number }>();
+  const presence = await readPresence(env, userId);
+  const voiceVisible = presence === null || Boolean(presence.voice_visible);
   let publicGroups: Array<{ id: string; name: string }> = [];
   if (withPublicGroups) {
     const groups = await env.DB.prepare(
@@ -1882,7 +2012,8 @@ async function publicProfile(
     displayName: row.display_name,
     bio: row.bio ?? "",
     publicGroups,
-    inVoice: Boolean(voice),
+    inVoice: Boolean(voice) && voiceVisible,
+    status: visiblePresenceStatus(presence, now),
   };
 }
 
@@ -2051,7 +2182,8 @@ async function handleListFriends(request: Request, env: Env): Promise<Response> 
       user: profile,
       remark: row.remark ?? null,
       groupId: row.group_id ?? null,
-      inVoice: Boolean(row.in_voice),
+      inVoice: Boolean(profile.inVoice),
+      status: profile.status ?? "offline",
       since: row.since,
     });
   }
@@ -2790,6 +2922,12 @@ async function route(request: Request, env: Env): Promise<Response> {
       segments[3] === "settings"
     ) {
       return handleUpdateSettings(request, env);
+    }
+    if (method === "GET" && action === "presence" && segments.length === 3) {
+      return handleGetPresence(request, env);
+    }
+    if (method === "PUT" && action === "presence" && segments.length === 3) {
+      return handleUpdatePresence(request, env);
     }
   }
 

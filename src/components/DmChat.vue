@@ -5,6 +5,8 @@ import {
   formatDateTime,
   initialOf,
   normalizeError,
+  presenceDot,
+  presenceLabel,
   type DmMessage,
   type DmThread,
   type PublicUser,
@@ -166,6 +168,7 @@ async function pollNewMessages() {
   try {
     const page = await api.listDmMessages(peerId, { after: last.id, limit: 100 });
     if (peerId !== props.peerId) return;
+    if (page.peer) peer.value = page.peer;
     peerReadAt.value = page.peerReadAt ?? peerReadAt.value;
     const before = messages.value.length;
     mergeMessages(page.messages);
@@ -244,7 +247,13 @@ onBeforeUnmount(() => {
       <div class="dc-head-text">
         <h1>{{ displayName() }}</h1>
         <span class="dc-dm-sub">
-          @{{ peer?.username ?? thread?.peer.username ?? "" }}
+          <i
+            class="dc-presence-dot"
+            :class="presenceDot(peer?.status ?? thread?.peer.status)"
+          ></i>
+          {{ presenceLabel(peer?.status ?? thread?.peer.status) }} · @{{
+            peer?.username ?? thread?.peer.username ?? ""
+          }}
           <em v-if="isFriend" class="dc-dm-tag">好友</em>
           <em v-else class="dc-dm-tag warn">陌生人消息</em>
         </span>

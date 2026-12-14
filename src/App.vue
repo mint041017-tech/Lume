@@ -4,7 +4,11 @@ import { listen } from "@tauri-apps/api/event";
 import {
   api,
   normalizeError,
+  type AuthSettings,
   type Channel,
+  type DmThread,
+  type FriendsResponse,
+  type FriendsTab,
   type Group,
   type GroupDetail,
   type User,
@@ -20,6 +24,10 @@ import AuthScreen from "./components/AuthScreen.vue";
 import GroupRail from "./components/GroupRail.vue";
 import ChannelSidebar from "./components/ChannelSidebar.vue";
 import GroupPanel from "./components/GroupPanel.vue";
+import FriendsSidebar from "./components/FriendsSidebar.vue";
+import FriendsHome from "./components/FriendsHome.vue";
+import DmChat from "./components/DmChat.vue";
+import ProfileDialog from "./components/ProfileDialog.vue";
 import CreateGroupDialog from "./components/CreateGroupDialog.vue";
 import JoinGroupDialog from "./components/JoinGroupDialog.vue";
 import logoLight from "./assets/lume-logo-light.png";
@@ -42,9 +50,28 @@ const mobileView = ref<"channels" | "chat">("channels");
 const groupsLoading = ref(false);
 const detailLoading = ref(false);
 const dialog = ref<"create" | "join" | null>(null);
+const activeSection = ref<"groups" | "friends">("groups");
+const friends = ref<FriendsResponse | null>(null);
+const dmThreads = ref<DmThread[]>([]);
+const friendsLoading = ref(false);
+const friendsTab = ref<FriendsTab>("friends");
+const selectedThreadId = ref<string | null>(null);
+const profileDialog = ref<{ targetId: string | null; isSelf: boolean } | null>(null);
+const settings = ref<AuthSettings | null>(null);
 const toasts = ref<Toast[]>([]);
 const groupPanelRef = ref<InstanceType<typeof GroupPanel> | null>(null);
+const isMobileClient = /Android|iPhone|iPad|iPod/i.test(navigator.userAgent);
 let toastSeq = 0;
+let friendsTimer: ReturnType<typeof setInterval> | null = null;
+let friendsRefreshing = false;
+
+const dmUnread = computed(() =>
+  dmThreads.value.reduce((total, thread) => total + thread.unreadCount, 0),
+);
+const pendingCount = computed(() => friends.value?.incoming.length ?? 0);
+const selectedThread = computed(
+  () => dmThreads.value.find((thread) => thread.peer.id === selectedThreadId.value) ?? null,
+);
 
 const voice = ref<VoiceJoinInfo | null>(null);
 const voiceStatus = ref<VoiceConnection>("connecting");
@@ -327,6 +354,7 @@ function clearSessionState() {
   const hadVoice = voice.value !== null;
   clearVoiceUi();
   if (hadVoice) void voiceApi.leave().catch(() => {});
+  stopFriendsPolling();
   user.value = null;
   groups.value = [];
   selectedId.value = null;
@@ -334,6 +362,13 @@ function clearSessionState() {
   mobileView.value = "channels";
   detail.value = null;
   dialog.value = null;
+  activeSection.value = "groups";
+  friends.value = null;
+  dmThreads.value = [];
+  friendsTab.value = "friends";
+  selectedThreadId.value = null;
+  profileDialog.value = null;
+  settings.value = null;
 }
 
 function handleUnauthorized() {
@@ -378,6 +413,108 @@ async function refreshGroupsOnly() {
   }
 }
 
+function stopFriendsPolling() {
+  if (friendsTimer) {
+    clearInterval(friendsTimer);
+    friendsTimer = null;
+  }
+}
+
+function startFriendsPolling() {
+  stopFriendsPolling();
+  friendsTimer = setInterval(() => {
+    if (user.value) void refreshFriends(true);
+  }, 8000);
+}
+
+async function refreshFriends(quiet = false) {
+  if (!user.value || friendsRefreshing) return;
+  friendsRefreshing = true;
+  if (!quiet && !friends.value) friendsLoading.value = true;
+  try {
+    const [nextFriends, nextThreads] = await Promise.all([
+      api.listFriends(),
+      api.listDmThreads(),
+    ]);
+    friends.value = nextFriends;
+    dmThreads.value = nextThreads;
+  } catch (error) {
+    const normalized = normalizeError(error);
+    if (normalized.code === "unauthorized") {
+      handleUnauthorized();
+    } else if (!quiet) {
+      pushToast(normalized.message, "bad");
+    }
+  } finally {
+    friendsRefreshing = false;
+    friendsLoading.value = false;
+  }
+}
+
+async function refreshSelfProfile() {
+  if (!user.value) return;
+  try {
+    const me = await api.authProfile();
+    user.value = me.user;
+    settings.value = me.settings;
+  } catch (error) {
+    const normalized = normalizeError(error);
+    if (normalized.code === "unauthorized") handleUnauthorized();
+  }
+}
+
+function selectHome() {
+  activeSection.value = "friends";
+  selectedThreadId.value = null;
+  mobileView.value = "channels";
+  void refreshFriends();
+}
+
+function selectFriendsTab(tab: FriendsTab) {
+  activeSection.value = "friends";
+  friendsTab.value = tab;
+  selectedThreadId.value = null;
+  mobileView.value = "chat";
+  if (!friends.value) void refreshFriends();
+}
+
+function selectThread(peerId: string) {
+  activeSection.value = "friends";
+  selectedThreadId.value = peerId;
+  mobileView.value = "chat";
+}
+
+async function openDm(peerId: string) {
+  profileDialog.value = null;
+  if (isMobileClient) {
+    selectThread(peerId);
+    void refreshFriends(true);
+    return;
+  }
+  try {
+    await api.openDmWindow(peerId);
+    void refreshFriends(true);
+  } catch (error) {
+    pushToast(normalizeError(error).message, "bad");
+  }
+}
+
+function openProfile(targetId: string | null, isSelf = false) {
+  profileDialog.value = { targetId, isSelf };
+}
+
+function handleFriendsChanged() {
+  void refreshFriends();
+  if (activeSection.value === "groups" && selectedId.value) void loadDetail(selectedId.value, true);
+}
+
+function handleUserUpdated(me: { user: User; settings: AuthSettings }) {
+  user.value = me.user;
+  settings.value = me.settings;
+  void refreshFriends(true);
+  if (activeSection.value === "groups" && selectedId.value) void loadDetail(selectedId.value, true);
+}
+
 async function loadGroups(preferredId?: string | null) {
   groupsLoading.value = true;
   try {
@@ -417,6 +554,7 @@ async function loadGroups(preferredId?: string | null) {
 }
 
 async function selectGroup(groupId: string) {
+  activeSection.value = "groups";
   if (selectedId.value === groupId && detail.value?.group.id === groupId) return;
   selectedId.value = groupId;
   selectedChannelId.value = null;
@@ -477,7 +615,14 @@ async function handleAuthenticated(nextUser: User) {
   selectedChannelId.value = null;
   mobileView.value = "channels";
   detail.value = null;
+  activeSection.value = "groups";
+  friends.value = null;
+  dmThreads.value = [];
+  friendsTab.value = "friends";
+  selectedThreadId.value = null;
   await loadGroups();
+  await Promise.all([refreshFriends(), refreshSelfProfile()]);
+  startFriendsPolling();
 }
 
 async function logout() {
@@ -499,6 +644,7 @@ onBeforeUnmount(() => {
     clearTimeout(voiceNoticeTimer);
     voiceNoticeTimer = null;
   }
+  stopFriendsPolling();
 });
 
 onMounted(async () => {
@@ -514,6 +660,8 @@ onMounted(async () => {
     user.value = await api.authRestore();
     if (user.value) {
       await loadGroups();
+      await Promise.all([refreshFriends(), refreshSelfProfile()]);
+      startFriendsPolling();
     }
   } catch (error) {
     const normalized = normalizeError(error);
@@ -542,12 +690,17 @@ onMounted(async () => {
       :voice-group-id="voice?.groupId ?? null"
       :voice-status="voice ? voiceStatus : null"
       :loading="groupsLoading"
+      :home-active="activeSection === 'friends'"
+      :dm-unread="dmUnread"
+      :pending-count="pendingCount"
       @select="selectGroup"
+      @home="selectHome"
       @create="dialog = 'create'"
       @join="dialog = 'join'"
     />
 
     <ChannelSidebar
+      v-if="activeSection === 'groups'"
       :group="detail?.group ?? null"
       :channels="detail?.channels ?? []"
       :selected-channel-id="selectedChannelId"
@@ -572,6 +725,7 @@ onMounted(async () => {
     />
 
     <GroupPanel
+      v-if="activeSection === 'groups'"
       ref="groupPanelRef"
       :detail="detail"
       :user="user"
@@ -594,11 +748,70 @@ onMounted(async () => {
       @join-voice="joinVoice"
       @leave-voice="leaveVoice"
       @toggle-mute="toggleVoiceMute"
+      @open-dm="openDm"
       @back="mobileView = 'channels'"
     />
 
+    <template v-else>
+      <FriendsSidebar
+        :friends="friends"
+        :threads="dmThreads"
+        :tab="friendsTab"
+        :selected-thread-id="selectedThreadId"
+        :pending-count="pendingCount"
+        :unread-total="dmUnread"
+        :loading="friendsLoading"
+        :user="user"
+        @select-tab="selectFriendsTab"
+        @select-thread="openDm($event.peer.id)"
+        @logout="logout"
+        @open-profile="profileDialog = { targetId: null, isSelf: true }"
+      />
+
+      <DmChat
+        v-if="selectedThreadId"
+        :key="selectedThreadId"
+        :peer-id="selectedThreadId"
+        :thread="selectedThread"
+        :current-user="user"
+        @back="mobileView = 'channels'"
+        @open-profile="openProfile($event)"
+        @threads-changed="refreshFriends(true)"
+        @toast="pushToast"
+        @unauthorized="handleUnauthorized"
+      />
+      <FriendsHome
+        v-else
+        :friends="friends"
+        :loading="friendsLoading"
+        :tab="friendsTab"
+        :current-user="user"
+        @tab-change="selectFriendsTab"
+        @open-profile="openProfile($event)"
+        @open-dm="openDm"
+        @friends-changed="handleFriendsChanged"
+        @toast="pushToast"
+        @unauthorized="handleUnauthorized"
+        @back="mobileView = 'channels'"
+      />
+    </template>
+
     <CreateGroupDialog v-if="dialog === 'create'" @close="dialog = null" @created="handleCreated" />
     <JoinGroupDialog v-if="dialog === 'join'" @close="dialog = null" @joined="handleJoined" />
+    <ProfileDialog
+      v-if="profileDialog"
+      :target-id="profileDialog.targetId"
+      :is-self="profileDialog.isSelf"
+      :current-user="user"
+      :friends="friends"
+      :settings="settings"
+      @close="profileDialog = null"
+      @changed="handleFriendsChanged"
+      @user-updated="handleUserUpdated"
+      @open-dm="openDm"
+      @toast="pushToast"
+      @unauthorized="handleUnauthorized"
+    />
   </div>
 
   <div class="toast-stack" aria-live="polite" aria-atomic="false">

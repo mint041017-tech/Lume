@@ -45,6 +45,7 @@ const emit = defineEmits<{
   joinVoice: [groupId: string, channelId: string, channelName: string];
   leaveVoice: [];
   toggleMute: [];
+  openDm: [userId: string];
 }>();
 
 const busy = ref(false);
@@ -217,7 +218,12 @@ function canTransfer(member: Member): boolean {
 }
 
 function canOpenMenu(member: Member): boolean {
-  return canManageMember(member) || canChangeRole(member) || canTransfer(member);
+  return (
+    member.id !== props.user.id ||
+    canManageMember(member) ||
+    canChangeRole(member) ||
+    canTransfer(member)
+  );
 }
 
 function toggleMemberMenu(member: Member) {
@@ -681,7 +687,7 @@ defineExpose({ openInvite, openCreateChannel, requestLeave });
                     class="dc-member-row"
                     type="button"
                     :disabled="!canOpenMenu(member)"
-                    :title="canOpenMenu(member) ? '管理成员' : undefined"
+                    :title="canOpenMenu(member) ? '成员操作' : undefined"
                     @click.stop="toggleMemberMenu(member)"
                   >
                     <span class="dc-avatar md" :class="member.role" aria-hidden="true">
@@ -705,6 +711,15 @@ defineExpose({ openInvite, openCreateChannel, requestLeave });
                     role="menu"
                     @click.stop
                   >
+                    <button
+                      v-if="member.id !== user.id"
+                      class="dc-menu-item"
+                      type="button"
+                      role="menuitem"
+                      @click="emit('openDm', member.id); memberMenuId = null"
+                    >
+                      <span>发消息</span>
+                    </button>
                     <button
                       v-if="canChangeRole(member)"
                       class="dc-menu-item"

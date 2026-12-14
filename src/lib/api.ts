@@ -10,7 +10,136 @@ export interface User {
   id: string;
   username: string;
   displayName: string;
+  bio: string;
   createdAt: number;
+}
+
+export type FriendRequestPolicy = "1d" | "7d" | "never";
+export type FriendsTab = "friends" | "pending" | "add";
+
+export interface AuthSettings {
+  allowStrangerDm: boolean;
+  friendRequestPolicy: FriendRequestPolicy;
+}
+
+export interface MeResponse {
+  user: User;
+  settings: AuthSettings;
+}
+
+export interface PublicGroup {
+  id: string;
+  name: string;
+}
+
+export interface PublicUser {
+  id: string;
+  username: string;
+  displayName: string;
+  bio: string;
+  publicGroups: PublicGroup[];
+  inVoice: boolean;
+}
+
+export type UserRelation =
+  | "self"
+  | "friend"
+  | "incoming"
+  | "outgoing"
+  | "rejected"
+  | "pending"
+  | "none";
+
+export interface SearchUser extends PublicUser {
+  relation: string;
+}
+
+export interface UserProfile extends PublicUser {
+  relation: string;
+  remark?: string | null;
+  groupId?: string | null;
+}
+
+export interface FriendEntry {
+  user: PublicUser;
+  remark?: string | null;
+  groupId?: string | null;
+  inVoice: boolean;
+  since: number;
+}
+
+export interface FriendGroup {
+  id: string;
+  name: string;
+  createdAt: number;
+}
+
+export interface FriendRequestEntry {
+  id: string;
+  status: string;
+  createdAt: number;
+  respondedAt?: number | null;
+  profile: PublicUser;
+}
+
+export interface RejectedForMe {
+  requestId: string;
+  profile: PublicUser;
+  rejectedAt: number;
+}
+
+export interface FriendsResponse {
+  friends: FriendEntry[];
+  groups: FriendGroup[];
+  incoming: FriendRequestEntry[];
+  outgoing: FriendRequestEntry[];
+  rejectedForMe: RejectedForMe[];
+}
+
+export interface FriendUpdateResult {
+  remark?: string | null;
+  groupId?: string | null;
+}
+
+export interface DmLastMessage {
+  id: string;
+  senderId: string;
+  content: string;
+  createdAt: number;
+}
+
+export interface DmThread {
+  id: string;
+  peer: PublicUser;
+  isFriend: boolean;
+  remark?: string | null;
+  stranger: boolean;
+  lastMessage: DmLastMessage;
+  lastMessageAt: number;
+  unreadCount: number;
+  peerReadAt?: number | null;
+}
+
+export interface DmMessage {
+  id: string;
+  senderId: string;
+  content: string;
+  createdAt: number;
+}
+
+export interface DmMessagePage {
+  messages: DmMessage[];
+  nextCursor?: string | null;
+  hasMore: boolean;
+  peer: PublicUser;
+  isFriend: boolean;
+  stranger: boolean;
+  peerReadAt?: number | null;
+}
+
+export interface DmReadResult {
+  ok: boolean;
+  lastReadAt?: number | null;
 }
 
 export interface Group {
@@ -172,6 +301,61 @@ export const LUME_MAX_GROUPS = 100;
 export const api = {
   baseUrl: () => invoke<string>("api_base_url"),
   authRestore: () => invoke<User | null>("auth_restore"),
+  authProfile: () => invoke<MeResponse>("auth_profile"),
+  updateProfile: (displayName?: string, bio?: string) =>
+    invoke<MeResponse>("auth_update_profile", {
+      displayName: displayName ?? null,
+      bio: bio ?? null,
+    }),
+  updateSettings: (input: {
+    allowStrangerDm?: boolean;
+    friendRequestPolicy?: FriendRequestPolicy;
+  }) =>
+    invoke<AuthSettings>("auth_update_settings", {
+      allowStrangerDm: input.allowStrangerDm ?? null,
+      friendRequestPolicy: input.friendRequestPolicy ?? null,
+    }),
+  searchUsers: (query: string) => invoke<SearchUser[]>("users_search", { query }),
+  userProfile: (userId: string) => invoke<UserProfile>("user_profile", { userId }),
+  listFriends: () => invoke<FriendsResponse>("friends_list"),
+  createFriendRequest: (userId: string) =>
+    invoke<FriendRequestEntry>("friend_request_create", { userId }),
+  acceptFriendRequest: (requestId: string) =>
+    invoke<void>("friend_request_accept", { requestId }),
+  rejectFriendRequest: (requestId: string) =>
+    invoke<void>("friend_request_reject", { requestId }),
+  cancelFriendRequest: (requestId: string) =>
+    invoke<void>("friend_request_cancel", { requestId }),
+  deleteFriend: (friendId: string) => invoke<void>("friend_delete", { friendId }),
+  deleteRejection: (applicantId: string) =>
+    invoke<void>("friend_rejection_delete", { applicantId }),
+  updateFriend: (friendId: string, remark?: string | null, groupId?: string | null) =>
+    invoke<FriendUpdateResult>("friend_update", {
+      friendId,
+      remark: remark === undefined ? null : remark,
+      groupId: groupId === undefined ? null : groupId,
+    }),
+  createFriendGroup: (name: string) =>
+    invoke<FriendGroup>("friend_group_create", { name }),
+  updateFriendGroup: (groupId: string, name: string) =>
+    invoke<void>("friend_group_update", { groupId, name }),
+  deleteFriendGroup: (groupId: string) =>
+    invoke<void>("friend_group_delete", { groupId }),
+  listDmThreads: () => invoke<DmThread[]>("dm_threads"),
+  listDmMessages: (peerId: string, query: { before?: string; after?: string; limit?: number } = {}) =>
+    invoke<DmMessagePage>("dm_messages", {
+      peerId,
+      before: query.before ?? null,
+      after: query.after ?? null,
+      limit: query.limit ?? null,
+    }),
+  sendDm: (peerId: string, content: string) =>
+    invoke<DmMessage>("dm_send", { peerId, content }),
+  markDmRead: (peerId: string) => invoke<DmReadResult>("dm_mark_read", { peerId }),
+  openDmWindow: (peerId: string) => invoke<void>("dm_window_open", { peerId }),
+  dmWindowPeer: () => invoke<string | null>("dm_window_peer"),
+  setDmWindowPinned: (pinned: boolean) => invoke<void>("dm_window_pin", { pinned }),
+  closeDmWindow: () => invoke<void>("dm_window_close"),
   register: (input: { username: string; password: string; displayName: string }) =>
     invoke<User>("auth_register", { input }),
   login: (input: { username: string; password: string }) => invoke<User>("auth_login", { input }),

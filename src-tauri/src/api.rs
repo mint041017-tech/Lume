@@ -185,7 +185,23 @@ pub struct User {
     pub id: String,
     pub username: String,
     pub display_name: String,
+    #[serde(default)]
+    pub bio: String,
     pub created_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AuthSettings {
+    pub allow_stranger_dm: bool,
+    pub friend_request_policy: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MeResponse {
+    pub user: User,
+    pub settings: AuthSettings,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -419,9 +435,213 @@ pub struct DownloadedAttachment {
     pub data_base64: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PublicGroup {
+    pub id: String,
+    pub name: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PublicUser {
+    pub id: String,
+    pub username: String,
+    pub display_name: String,
+    #[serde(default)]
+    pub bio: String,
+    #[serde(default)]
+    pub public_groups: Vec<PublicGroup>,
+    #[serde(default)]
+    pub in_voice: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SearchUser {
+    pub id: String,
+    pub username: String,
+    pub display_name: String,
+    #[serde(default)]
+    pub bio: String,
+    #[serde(default)]
+    pub public_groups: Vec<PublicGroup>,
+    #[serde(default)]
+    pub in_voice: bool,
+    pub relation: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UserProfile {
+    pub id: String,
+    pub username: String,
+    pub display_name: String,
+    #[serde(default)]
+    pub bio: String,
+    #[serde(default)]
+    pub public_groups: Vec<PublicGroup>,
+    #[serde(default)]
+    pub in_voice: bool,
+    pub relation: String,
+    #[serde(default)]
+    pub remark: Option<String>,
+    #[serde(default)]
+    pub group_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FriendEntry {
+    pub user: PublicUser,
+    #[serde(default)]
+    pub remark: Option<String>,
+    #[serde(default)]
+    pub group_id: Option<String>,
+    pub in_voice: bool,
+    pub since: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FriendGroup {
+    pub id: String,
+    pub name: String,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FriendRequestEntry {
+    pub id: String,
+    pub status: String,
+    pub created_at: i64,
+    #[serde(default)]
+    pub responded_at: Option<i64>,
+    pub profile: PublicUser,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RejectedForMe {
+    pub request_id: String,
+    pub profile: PublicUser,
+    pub rejected_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FriendsResponse {
+    pub friends: Vec<FriendEntry>,
+    pub groups: Vec<FriendGroup>,
+    pub incoming: Vec<FriendRequestEntry>,
+    pub outgoing: Vec<FriendRequestEntry>,
+    pub rejected_for_me: Vec<RejectedForMe>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FriendUpdateResult {
+    #[serde(default)]
+    pub remark: Option<String>,
+    #[serde(default)]
+    pub group_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DmLastMessage {
+    pub id: String,
+    pub sender_id: String,
+    pub content: String,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DmThread {
+    pub id: String,
+    pub peer: PublicUser,
+    pub is_friend: bool,
+    #[serde(default)]
+    pub remark: Option<String>,
+    pub stranger: bool,
+    pub last_message: DmLastMessage,
+    pub last_message_at: i64,
+    pub unread_count: i64,
+    #[serde(default)]
+    pub peer_read_at: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DmMessage {
+    pub id: String,
+    pub sender_id: String,
+    pub content: String,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DmMessagePage {
+    pub messages: Vec<DmMessage>,
+    #[serde(default)]
+    pub next_cursor: Option<String>,
+    pub has_more: bool,
+    pub peer: PublicUser,
+    pub is_friend: bool,
+    pub stranger: bool,
+    #[serde(default)]
+    pub peer_read_at: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DmReadResult {
+    pub ok: bool,
+    #[serde(default)]
+    pub last_read_at: Option<i64>,
+}
+
 #[derive(Debug, Deserialize)]
 struct MessageResponse {
     message: ChatMessage,
+}
+
+#[derive(Debug, Deserialize)]
+struct UserSearchResponse {
+    users: Vec<SearchUser>,
+}
+
+#[derive(Debug, Deserialize)]
+struct UserProfileResponse {
+    profile: UserProfile,
+}
+
+#[derive(Debug, Deserialize)]
+struct FriendRequestResponse {
+    request: FriendRequestEntry,
+}
+
+#[derive(Debug, Deserialize)]
+struct FriendGroupResponse {
+    group: FriendGroup,
+}
+
+#[derive(Debug, Deserialize)]
+struct DmThreadsResponse {
+    threads: Vec<DmThread>,
+}
+
+#[derive(Debug, Deserialize)]
+struct DmSendResponse {
+    message: DmMessage,
+}
+
+#[derive(Debug, Deserialize)]
+struct SettingsResponse {
+    settings: AuthSettings,
 }
 
 #[derive(Debug, Deserialize)]
@@ -447,11 +667,6 @@ struct ChannelResponse {
 #[derive(Debug, Deserialize)]
 struct InviteResponse {
     invite: Invite,
-}
-
-#[derive(Debug, Deserialize)]
-struct UserResponse {
-    user: User,
 }
 
 #[derive(Debug, Serialize)]
@@ -519,11 +734,9 @@ impl ApiClient {
         Ok(())
     }
 
-    pub async fn me(&self, token: &str) -> Result<User, ApiError> {
-        let response: UserResponse = self
-            .request(Method::GET, "/api/auth/me", Some(token), None)
-            .await?;
-        Ok(response.user)
+    pub async fn me(&self, token: &str) -> Result<MeResponse, ApiError> {
+        self.request(Method::GET, "/api/auth/me", Some(token), None)
+            .await
     }
 
     pub async fn list_groups(&self, token: &str) -> Result<Vec<Group>, ApiError> {
@@ -912,6 +1125,291 @@ impl ApiClient {
             content_type,
             data_base64: base64::engine::general_purpose::STANDARD.encode(bytes),
         })
+    }
+
+    pub async fn update_profile(
+        &self,
+        token: &str,
+        display_name: Option<&str>,
+        bio: Option<&str>,
+    ) -> Result<MeResponse, ApiError> {
+        let mut map = Map::new();
+        if let Some(value) = display_name {
+            map.insert("displayName".to_owned(), Value::String(value.to_owned()));
+        }
+        if let Some(value) = bio {
+            map.insert("bio".to_owned(), Value::String(value.to_owned()));
+        }
+        let body = Value::Object(map);
+        self.request(Method::PATCH, "/api/auth/me", Some(token), Some(&body))
+            .await
+    }
+
+    pub async fn update_settings(
+        &self,
+        token: &str,
+        allow_stranger_dm: Option<bool>,
+        friend_request_policy: Option<&str>,
+    ) -> Result<AuthSettings, ApiError> {
+        let mut map = Map::new();
+        if let Some(value) = allow_stranger_dm {
+            map.insert("allowStrangerDm".to_owned(), Value::Bool(value));
+        }
+        if let Some(value) = friend_request_policy {
+            map.insert(
+                "friendRequestPolicy".to_owned(),
+                Value::String(value.to_owned()),
+            );
+        }
+        let body = Value::Object(map);
+        let response: SettingsResponse = self
+            .request(
+                Method::PATCH,
+                "/api/auth/me/settings",
+                Some(token),
+                Some(&body),
+            )
+            .await?;
+        Ok(response.settings)
+    }
+
+    pub async fn search_users(&self, token: &str, query: &str) -> Result<Vec<SearchUser>, ApiError> {
+        let response: UserSearchResponse = self
+            .request(
+                Method::GET,
+                &format!("/api/users/search?q={}", url_encode(query)),
+                Some(token),
+                None,
+            )
+            .await?;
+        Ok(response.users)
+    }
+
+    pub async fn get_user(&self, token: &str, user_id: &str) -> Result<UserProfile, ApiError> {
+        let response: UserProfileResponse = self
+            .request(
+                Method::GET,
+                &format!("/api/users/{}", url_encode(user_id)),
+                Some(token),
+                None,
+            )
+            .await?;
+        Ok(response.profile)
+    }
+
+    pub async fn list_friends(&self, token: &str) -> Result<FriendsResponse, ApiError> {
+        self.request(Method::GET, "/api/friends", Some(token), None)
+            .await
+    }
+
+    pub async fn create_friend_request(
+        &self,
+        token: &str,
+        user_id: &str,
+    ) -> Result<FriendRequestEntry, ApiError> {
+        let body = serde_json::json!({ "userId": user_id });
+        let response: FriendRequestResponse = self
+            .request(
+                Method::POST,
+                "/api/friends/requests",
+                Some(token),
+                Some(&body),
+            )
+            .await?;
+        Ok(response.request)
+    }
+
+    pub async fn accept_friend_request(&self, token: &str, request_id: &str) -> Result<(), ApiError> {
+        let _: Value = self
+            .request(
+                Method::POST,
+                &format!("/api/friends/requests/{}/accept", url_encode(request_id)),
+                Some(token),
+                None,
+            )
+            .await?;
+        Ok(())
+    }
+
+    pub async fn reject_friend_request(&self, token: &str, request_id: &str) -> Result<(), ApiError> {
+        let _: Value = self
+            .request(
+                Method::POST,
+                &format!("/api/friends/requests/{}/reject", url_encode(request_id)),
+                Some(token),
+                None,
+            )
+            .await?;
+        Ok(())
+    }
+
+    pub async fn cancel_friend_request(&self, token: &str, request_id: &str) -> Result<(), ApiError> {
+        let _: Value = self
+            .request(
+                Method::DELETE,
+                &format!("/api/friends/requests/{}", url_encode(request_id)),
+                Some(token),
+                None,
+            )
+            .await?;
+        Ok(())
+    }
+
+    pub async fn delete_friend(&self, token: &str, friend_id: &str) -> Result<(), ApiError> {
+        let _: Value = self
+            .request(
+                Method::DELETE,
+                &format!("/api/friends/{}", url_encode(friend_id)),
+                Some(token),
+                None,
+            )
+            .await?;
+        Ok(())
+    }
+
+    pub async fn delete_rejection(&self, token: &str, applicant_id: &str) -> Result<(), ApiError> {
+        let _: Value = self
+            .request(
+                Method::DELETE,
+                &format!("/api/friends/rejections/{}", url_encode(applicant_id)),
+                Some(token),
+                None,
+            )
+            .await?;
+        Ok(())
+    }
+
+    pub async fn update_friend(
+        &self,
+        token: &str,
+        friend_id: &str,
+        remark: Option<Option<&str>>,
+        group_id: Option<Option<&str>>,
+    ) -> Result<FriendUpdateResult, ApiError> {
+        let mut map = Map::new();
+        if let Some(value) = remark {
+            map.insert(
+                "remark".to_owned(),
+                value.map_or(Value::Null, |text| Value::String(text.to_owned())),
+            );
+        }
+        if let Some(value) = group_id {
+            map.insert(
+                "groupId".to_owned(),
+                value.map_or(Value::Null, |text| Value::String(text.to_owned())),
+            );
+        }
+        let body = Value::Object(map);
+        self.request(
+            Method::PATCH,
+            &format!("/api/friends/{}", url_encode(friend_id)),
+            Some(token),
+            Some(&body),
+        )
+        .await
+    }
+
+    pub async fn create_friend_group(&self, token: &str, name: &str) -> Result<FriendGroup, ApiError> {
+        let body = serde_json::json!({ "name": name });
+        let response: FriendGroupResponse = self
+            .request(
+                Method::POST,
+                "/api/friend-groups",
+                Some(token),
+                Some(&body),
+            )
+            .await?;
+        Ok(response.group)
+    }
+
+    pub async fn update_friend_group(
+        &self,
+        token: &str,
+        group_id: &str,
+        name: &str,
+    ) -> Result<(), ApiError> {
+        let body = serde_json::json!({ "name": name });
+        let _: Value = self
+            .request(
+                Method::PATCH,
+                &format!("/api/friend-groups/{}", url_encode(group_id)),
+                Some(token),
+                Some(&body),
+            )
+            .await?;
+        Ok(())
+    }
+
+    pub async fn delete_friend_group(&self, token: &str, group_id: &str) -> Result<(), ApiError> {
+        let _: Value = self
+            .request(
+                Method::DELETE,
+                &format!("/api/friend-groups/{}", url_encode(group_id)),
+                Some(token),
+                None,
+            )
+            .await?;
+        Ok(())
+    }
+
+    pub async fn list_dms(&self, token: &str) -> Result<Vec<DmThread>, ApiError> {
+        let response: DmThreadsResponse = self
+            .request(Method::GET, "/api/dms", Some(token), None)
+            .await?;
+        Ok(response.threads)
+    }
+
+    pub async fn list_dm_messages(
+        &self,
+        token: &str,
+        peer_id: &str,
+        before: Option<&str>,
+        after: Option<&str>,
+        limit: Option<i64>,
+    ) -> Result<DmMessagePage, ApiError> {
+        let mut params: Vec<String> = Vec::new();
+        if let Some(value) = before.filter(|value| !value.is_empty()) {
+            params.push(format!("before={}", url_encode(value)));
+        }
+        if let Some(value) = after.filter(|value| !value.is_empty()) {
+            params.push(format!("after={}", url_encode(value)));
+        }
+        if let Some(value) = limit {
+            params.push(format!("limit={value}"));
+        }
+        let path = if params.is_empty() {
+            format!("/api/dms/{}/messages", url_encode(peer_id))
+        } else {
+            format!(
+                "/api/dms/{}/messages?{}",
+                url_encode(peer_id),
+                params.join("&")
+            )
+        };
+        self.request(Method::GET, &path, Some(token), None).await
+    }
+
+    pub async fn send_dm_message(&self, token: &str, peer_id: &str, content: &str) -> Result<DmMessage, ApiError> {
+        let body = serde_json::json!({ "content": content });
+        let response: DmSendResponse = self
+            .request(
+                Method::POST,
+                &format!("/api/dms/{}/messages", url_encode(peer_id)),
+                Some(token),
+                Some(&body),
+            )
+            .await?;
+        Ok(response.message)
+    }
+
+    pub async fn mark_dm_read(&self, token: &str, peer_id: &str) -> Result<DmReadResult, ApiError> {
+        self.request(
+            Method::POST,
+            &format!("/api/dms/{}/read", url_encode(peer_id)),
+            Some(token),
+            None,
+        )
+        .await
     }
 }
 

@@ -26,6 +26,9 @@ interface UserRow {
   display_name: string;
   password_hash: string;
   created_at: number;
+  bio: string;
+  allow_stranger_dm: number;
+  friend_request_policy: FriendRequestPolicy;
 }
 
 interface AuthContext {
@@ -34,7 +37,27 @@ interface AuthContext {
     id: string;
     username: string;
     displayName: string;
+    bio: string;
     createdAt: number;
+  };
+}
+
+type FriendRequestPolicy = "1d" | "7d" | "never";
+
+function userDto(user: AuthContext["user"]): Record<string, unknown> {
+  return {
+    id: user.id,
+    username: user.username,
+    displayName: user.displayName,
+    bio: user.bio,
+    createdAt: user.createdAt,
+  };
+}
+
+function settingsDto(allowStrangerDm: number, friendRequestPolicy: FriendRequestPolicy): Record<string, unknown> {
+  return {
+    allowStrangerDm: Boolean(allowStrangerDm),
+    friendRequestPolicy,
   };
 }
 
@@ -272,7 +295,7 @@ async function authenticate(request: Request, env: Env): Promise<AuthContext> {
   const tokenHash = await sha256Hex(match[1]);
   const now = Date.now();
   const row = await env.DB.prepare(
-    `SELECT s.token_hash, u.id, u.username, u.display_name, u.created_at
+    `SELECT s.token_hash, u.id, u.username, u.display_name, u.bio, u.created_at
        FROM sessions s JOIN users u ON u.id = s.user_id
       WHERE s.token_hash = ? AND s.expires_at > ?`,
   )
@@ -282,6 +305,7 @@ async function authenticate(request: Request, env: Env): Promise<AuthContext> {
       id: string;
       username: string;
       display_name: string;
+      bio: string;
       created_at: number;
     }>();
   if (!row) {
@@ -293,6 +317,7 @@ async function authenticate(request: Request, env: Env): Promise<AuthContext> {
       id: row.id,
       username: row.username,
       displayName: row.display_name,
+      bio: row.bio ?? "",
       createdAt: row.created_at,
     },
   };
@@ -1046,7 +1071,8 @@ async function handleRegister(request: Request, env: Env): Promise<Response> {
   return json(
     {
       token,
-      user: { id: userId, username, displayName, createdAt: now },
+      user: { id: userId, username, displayName, bio: "", createdAt: now },
+      settings: settingsDto(1, "1d"),
     },
     201,
   );
@@ -1060,7 +1086,9 @@ async function handleLogin(request: Request, env: Env): Promise<Response> {
     throw new HttpError(400, "validation_error", "账号和密码不能为空");
   }
   const user = await env.DB.prepare(
-    "SELECT id, username, display_name, password_hash, created_at FROM users WHERE username = ?",
+    `SELECT id, username, display_name, password_hash, bio, allow_stranger_dm,
+            friend_request_policy, created_at
+       FROM users WHERE username = ?`,
   )
     .bind(rawUsername)
     .first<UserRow>();
@@ -1074,8 +1102,10 @@ async function handleLogin(request: Request, env: Env): Promise<Response> {
       id: user.id,
       username: user.username,
       displayName: user.display_name,
+      bio: user.bio ?? "",
       createdAt: user.created_at,
     },
+    settings: settingsDto(user.allow_stranger_dm, user.friend_request_policy),
   });
 }
 
@@ -1090,7 +1120,15 @@ async function handleLogout(request: Request, env: Env): Promise<Response> {
 
 async function handleMe(request: Request, env: Env): Promise<Response> {
   const auth = await authenticate(request, env);
-  return json({ user: auth.user });
+  const row = await env.DB.prepare(
+    "SELECT allow_stranger_dm, friend_request_policy FROM users WHERE id = ?",
+  )
+    .bind(auth.user.id)
+    .first<{ allow_stranger_dm: number; friend_request_policy: FriendRequestPolicy }>();
+  return json({
+    user: userDto(auth.user),
+    settings: settingsDto(row?.allow_stranger_dm ?? 1, row?.friend_request_policy ?? "1d"),
+  });
 }
 
 async function handleListGroups(request: Request, env: Env): Promise<Response> {
@@ -1217,6 +1255,7 @@ async function handleGetGroup(request: Request, env: Env, groupId: string): Prom
   const auth = await authenticate(request, env);
   const { role, group } = await requireMember(env, groupId, auth.user.id);
 
+  const now = Date.now();
   const [channelsResult, membersResult, eventsResult, countResult] = await Promise.all([
     env.DB.prepare(
       "SELECT id, name, created_at FROM channels WHERE group_id = ? ORDER BY created_at ASC, rowid ASC",
@@ -1224,19 +1263,22 @@ async function handleGetGroup(request: Request, env: Env, groupId: string): Prom
       .bind(groupId)
       .all<{ id: string; name: string; created_at: number }>(),
     env.DB.prepare(
-      `SELECT u.id, u.username, u.display_name, gm.role, gm.joined_at
+      `SELECT u.id, u.username, u.display_name, gm.role, gm.joined_at,
+              EXISTS (SELECT 1 FROM voice_sessions vs
+                       WHERE vs.user_id = u.id AND vs.expires_at > ?) AS in_voice
          FROM group_members gm JOIN users u ON u.id = gm.user_id
         WHERE gm.group_id = ?
         ORDER BY CASE gm.role WHEN 'owner' THEN 0 WHEN 'admin' THEN 1 ELSE 2 END,
                  u.display_name COLLATE NOCASE ASC`,
     )
-      .bind(groupId)
+      .bind(now, groupId)
       .all<{
         id: string;
         username: string;
         display_name: string;
         role: Role;
         joined_at: number;
+        in_voice: number;
       }>(),
     env.DB.prepare(
       `SELECT id, channel_id, content, created_at FROM messages
@@ -1273,6 +1315,7 @@ async function handleGetGroup(request: Request, env: Env, groupId: string): Prom
       displayName: member.display_name,
       role: member.role,
       joinedAt: member.joined_at,
+      inVoice: Boolean(member.in_voice),
     })),
     events: (eventsResult.results ?? []).map((event) => ({
       id: event.id,
@@ -1762,6 +1805,946 @@ async function handleSetMemberRole(
 }
 
 // ---------------------------------------------------------------------------
+// 好友与私聊（第 8 步）
+// ---------------------------------------------------------------------------
+
+interface PublicUserRow {
+  id: string;
+  username: string;
+  display_name: string;
+  bio: string;
+}
+
+interface FriendRequestRow {
+  id: string;
+  from_user_id: string;
+  to_user_id: string;
+  status: "pending" | "accepted" | "rejected" | "cancelled";
+  created_at: number;
+  responded_at: number | null;
+}
+
+interface DmThreadRow {
+  id: string;
+  user_low_id: string;
+  user_high_id: string;
+  created_at: number;
+}
+
+const FRIEND_GROUP_MAX = 20;
+const FRIEND_REQUEST_POLICIES: FriendRequestPolicy[] = ["1d", "7d", "never"];
+const DAY_MS = 24 * 60 * 60 * 1000;
+
+function orderedUserPair(a: string, b: string): [string, string] {
+  return a < b ? [a, b] : [b, a];
+}
+
+async function areFriends(env: Env, a: string, b: string): Promise<boolean> {
+  const [low, high] = orderedUserPair(a, b);
+  const row = await env.DB.prepare(
+    "SELECT 1 AS x FROM friendships WHERE user_low_id = ? AND user_high_id = ?",
+  )
+    .bind(low, high)
+    .first<{ x: number }>();
+  return Boolean(row);
+}
+
+async function publicProfile(
+  env: Env,
+  userId: string,
+  withPublicGroups = false,
+): Promise<Record<string, unknown> | null> {
+  const row = await env.DB.prepare(
+    "SELECT id, username, display_name, bio FROM users WHERE id = ?",
+  )
+    .bind(userId)
+    .first<PublicUserRow>();
+  if (!row) return null;
+  const voice = await env.DB.prepare(
+    "SELECT 1 AS x FROM voice_sessions WHERE user_id = ? AND expires_at > ? LIMIT 1",
+  )
+    .bind(userId, Date.now())
+    .first<{ x: number }>();
+  let publicGroups: Array<{ id: string; name: string }> = [];
+  if (withPublicGroups) {
+    const groups = await env.DB.prepare(
+      `SELECT g.id, g.name FROM groups g JOIN group_members gm ON gm.group_id = g.id
+        WHERE gm.user_id = ? AND g.visibility = 'public'
+        ORDER BY g.created_at DESC LIMIT 20`,
+    )
+      .bind(userId)
+      .all<{ id: string; name: string }>();
+    publicGroups = (groups.results ?? []).map((group) => ({ id: group.id, name: group.name }));
+  }
+  return {
+    id: row.id,
+    username: row.username,
+    displayName: row.display_name,
+    bio: row.bio ?? "",
+    publicGroups,
+    inVoice: Boolean(voice),
+  };
+}
+
+async function userRelation(env: Env, me: string, target: string): Promise<string> {
+  if (me === target) return "self";
+  if (await areFriends(env, me, target)) return "friend";
+  const pending = await env.DB.prepare(
+    `SELECT from_user_id FROM friend_requests
+      WHERE status = 'pending'
+        AND ((from_user_id = ? AND to_user_id = ?) OR (from_user_id = ? AND to_user_id = ?))
+      ORDER BY created_at DESC LIMIT 1`,
+  )
+    .bind(me, target, target, me)
+    .first<{ from_user_id: string }>();
+  if (pending) return pending.from_user_id === me ? "outgoing" : "incoming";
+  const rejected = await env.DB.prepare(
+    `SELECT 1 AS x FROM friend_requests
+      WHERE from_user_id = ? AND to_user_id = ? AND status = 'rejected' LIMIT 1`,
+  )
+    .bind(me, target)
+    .first<{ x: number }>();
+  return rejected ? "rejected" : "none";
+}
+
+async function handleUpdateMe(request: Request, env: Env): Promise<Response> {
+  const auth = await authenticate(request, env);
+  const body = await readJson(request);
+  const displayName =
+    body.displayName === undefined
+      ? auth.user.displayName
+      : requireString(body, "displayName", "昵称", { min: 1, max: 32 });
+  let bio = auth.user.bio;
+  if (body.bio !== undefined) {
+    if (typeof body.bio !== "string") {
+      throw new HttpError(400, "validation_error", "简介格式无效");
+    }
+    bio = body.bio.trim();
+    if (bio.length > 120) {
+      throw new HttpError(400, "validation_error", "简介长度不能超过 120 个字符");
+    }
+  }
+  await env.DB.prepare("UPDATE users SET display_name = ?, bio = ? WHERE id = ?")
+    .bind(displayName, bio, auth.user.id)
+    .run();
+  return handleMe(request, env);
+}
+
+async function handleUpdateSettings(request: Request, env: Env): Promise<Response> {
+  const auth = await authenticate(request, env);
+  const body = await readJson(request);
+  const row = await env.DB.prepare(
+    "SELECT allow_stranger_dm, friend_request_policy FROM users WHERE id = ?",
+  )
+    .bind(auth.user.id)
+    .first<{ allow_stranger_dm: number; friend_request_policy: FriendRequestPolicy }>();
+  let allowStrangerDm = row?.allow_stranger_dm ?? 1;
+  let policy: FriendRequestPolicy = row?.friend_request_policy ?? "1d";
+  if (body.allowStrangerDm !== undefined) {
+    if (typeof body.allowStrangerDm !== "boolean") {
+      throw new HttpError(400, "validation_error", "陌生人私聊开关格式无效");
+    }
+    allowStrangerDm = body.allowStrangerDm ? 1 : 0;
+  }
+  if (body.friendRequestPolicy !== undefined) {
+    if (!FRIEND_REQUEST_POLICIES.includes(body.friendRequestPolicy as FriendRequestPolicy)) {
+      throw new HttpError(400, "validation_error", "好友申请限制只能是 1d、7d 或 never");
+    }
+    policy = body.friendRequestPolicy as FriendRequestPolicy;
+  }
+  await env.DB.prepare(
+    "UPDATE users SET allow_stranger_dm = ?, friend_request_policy = ? WHERE id = ?",
+  )
+    .bind(allowStrangerDm, policy, auth.user.id)
+    .run();
+  return json({ settings: settingsDto(allowStrangerDm, policy) });
+}
+
+async function handleSearchUsers(request: Request, env: Env, url: URL): Promise<Response> {
+  const auth = await authenticate(request, env);
+  const q = (url.searchParams.get("q") ?? "").trim();
+  if (!q) return json({ users: [] });
+  if (q.length > 32) {
+    throw new HttpError(400, "validation_error", "搜索关键词过长");
+  }
+  const pattern = `%${escapeLike(q)}%`;
+  const rows = await env.DB.prepare(
+    `SELECT id, username, display_name, bio FROM users
+      WHERE id <> ? AND (username LIKE ? ESCAPE '\\' OR display_name LIKE ? ESCAPE '\\')
+      ORDER BY CASE WHEN username = ? THEN 0 ELSE 1 END, username COLLATE NOCASE ASC
+      LIMIT 20`,
+  )
+    .bind(auth.user.id, pattern, pattern, q.toLowerCase())
+    .all<PublicUserRow>();
+  const users: Array<Record<string, unknown>> = [];
+  for (const row of rows.results ?? []) {
+    const profile = await publicProfile(env, row.id, false);
+    if (!profile) continue;
+    users.push({
+      ...profile,
+      relation: await userRelation(env, auth.user.id, row.id),
+    });
+  }
+  return json({ users });
+}
+
+async function handleGetUser(request: Request, env: Env, userId: string): Promise<Response> {
+  const auth = await authenticate(request, env);
+  const profile = await publicProfile(env, userId, true);
+  if (!profile) {
+    throw new HttpError(404, "user_not_found", "用户不存在");
+  }
+  const relation = await userRelation(env, auth.user.id, userId);
+  const meta =
+    relation === "friend"
+      ? await env.DB.prepare(
+          "SELECT remark, group_id FROM friend_meta WHERE user_id = ? AND friend_user_id = ?",
+        )
+          .bind(auth.user.id, userId)
+          .first<{ remark: string | null; group_id: string | null }>()
+      : null;
+  return json({
+    profile: {
+      ...profile,
+      relation,
+      remark: meta?.remark ?? null,
+      groupId: meta?.group_id ?? null,
+    },
+  });
+}
+
+async function handleListFriends(request: Request, env: Env): Promise<Response> {
+  const auth = await authenticate(request, env);
+  const me = auth.user.id;
+  const now = Date.now();
+
+  const friendRows = await env.DB.prepare(
+    `SELECT u.id, f.created_at AS since, fm.remark, fm.group_id,
+            EXISTS (SELECT 1 FROM voice_sessions vs
+                     WHERE vs.user_id = u.id AND vs.expires_at > ?) AS in_voice
+       FROM friendships f
+       JOIN users u ON u.id = CASE WHEN f.user_low_id = ? THEN f.user_high_id ELSE f.user_low_id END
+       LEFT JOIN friend_meta fm ON fm.user_id = ? AND fm.friend_user_id = u.id
+      WHERE f.user_low_id = ? OR f.user_high_id = ?
+      ORDER BY u.display_name COLLATE NOCASE ASC`,
+  )
+    .bind(now, me, me, me, me)
+    .all<{
+      id: string;
+      since: number;
+      remark: string | null;
+      group_id: string | null;
+      in_voice: number;
+    }>();
+
+  const groupsResult = await env.DB.prepare(
+    "SELECT id, name, created_at FROM friend_groups WHERE user_id = ? ORDER BY name COLLATE NOCASE ASC",
+  )
+    .bind(me)
+    .all<{ id: string; name: string; created_at: number }>();
+
+  const friends: Array<Record<string, unknown>> = [];
+  for (const row of friendRows.results ?? []) {
+    const profile = await publicProfile(env, row.id, false);
+    if (!profile) continue;
+    friends.push({
+      user: profile,
+      remark: row.remark ?? null,
+      groupId: row.group_id ?? null,
+      inVoice: Boolean(row.in_voice),
+      since: row.since,
+    });
+  }
+
+  const incomingRows = await env.DB.prepare(
+    `SELECT id, from_user_id, to_user_id, status, created_at, responded_at
+       FROM friend_requests WHERE to_user_id = ? AND status = 'pending'
+      ORDER BY created_at DESC`,
+  )
+    .bind(me)
+    .all<FriendRequestRow>();
+  const incoming: Array<Record<string, unknown>> = [];
+  for (const row of incomingRows.results ?? []) {
+    const profile = await publicProfile(env, row.from_user_id, true);
+    if (!profile) continue;
+    incoming.push({
+      id: row.id,
+      status: row.status,
+      createdAt: row.created_at,
+      profile,
+    });
+  }
+
+  const outgoingRows = await env.DB.prepare(
+    `SELECT id, from_user_id, to_user_id, status, created_at, responded_at
+       FROM friend_requests
+      WHERE from_user_id = ? AND status IN ('pending', 'rejected')
+      ORDER BY created_at DESC`,
+  )
+    .bind(me)
+    .all<FriendRequestRow>();
+  const outgoing: Array<Record<string, unknown>> = [];
+  const seenOutgoing = new Set<string>();
+  for (const row of outgoingRows.results ?? []) {
+    if (seenOutgoing.has(row.to_user_id)) continue;
+    seenOutgoing.add(row.to_user_id);
+    const profile = await publicProfile(env, row.to_user_id, false);
+    if (!profile) continue;
+    outgoing.push({
+      id: row.id,
+      status: row.status,
+      createdAt: row.created_at,
+      respondedAt: row.responded_at,
+      profile,
+    });
+  }
+
+  const rejectedRows = await env.DB.prepare(
+    `SELECT id, from_user_id, created_at, responded_at
+       FROM friend_requests
+      WHERE to_user_id = ? AND status = 'rejected'
+      ORDER BY created_at DESC`,
+  )
+    .bind(me)
+    .all<{ id: string; from_user_id: string; created_at: number; responded_at: number | null }>();
+  const rejectedForMe: Array<Record<string, unknown>> = [];
+  const seenRejected = new Set<string>();
+  for (const row of rejectedRows.results ?? []) {
+    if (seenRejected.has(row.from_user_id)) continue;
+    seenRejected.add(row.from_user_id);
+    const profile = await publicProfile(env, row.from_user_id, true);
+    if (!profile) continue;
+    rejectedForMe.push({
+      requestId: row.id,
+      profile,
+      rejectedAt: row.responded_at ?? row.created_at,
+    });
+  }
+
+  return json({
+    friends,
+    groups: (groupsResult.results ?? []).map((group) => ({
+      id: group.id,
+      name: group.name,
+      createdAt: group.created_at,
+    })),
+    incoming,
+    outgoing,
+    rejectedForMe,
+  });
+}
+
+async function handleCreateFriendRequest(request: Request, env: Env): Promise<Response> {
+  const auth = await authenticate(request, env);
+  const body = await readJson(request);
+  const targetId = requireString(body, "userId", "用户", { min: 1, max: 64 });
+  if (targetId === auth.user.id) {
+    throw new HttpError(400, "invalid_target", "不能添加自己为好友");
+  }
+  const target = await env.DB.prepare(
+    "SELECT id, friend_request_policy FROM users WHERE id = ?",
+  )
+    .bind(targetId)
+    .first<{ id: string; friend_request_policy: FriendRequestPolicy }>();
+  if (!target) {
+    throw new HttpError(404, "user_not_found", "用户不存在");
+  }
+  if (await areFriends(env, auth.user.id, targetId)) {
+    throw new HttpError(409, "already_friends", "你们已经是好友");
+  }
+  const pending = await env.DB.prepare(
+    `SELECT from_user_id FROM friend_requests
+      WHERE status = 'pending'
+        AND ((from_user_id = ? AND to_user_id = ?) OR (from_user_id = ? AND to_user_id = ?))
+      ORDER BY created_at DESC LIMIT 1`,
+  )
+    .bind(auth.user.id, targetId, targetId, auth.user.id)
+    .first<{ from_user_id: string }>();
+  if (pending) {
+    throw new HttpError(
+      409,
+      "request_pending",
+      pending.from_user_id === targetId ? "对方已向你发送好友申请，请处理" : "好友申请已发送，等待对方处理",
+    );
+  }
+  const rejected = await env.DB.prepare(
+    `SELECT responded_at FROM friend_requests
+      WHERE from_user_id = ? AND to_user_id = ? AND status = 'rejected'
+      ORDER BY created_at DESC LIMIT 1`,
+  )
+    .bind(auth.user.id, targetId)
+    .first<{ responded_at: number | null }>();
+  if (rejected?.responded_at) {
+    const policy = target.friend_request_policy ?? "1d";
+    const cooldownMs = policy === "never" ? null : (policy === "7d" ? 7 : 1) * DAY_MS;
+    if (cooldownMs === null || Date.now() < rejected.responded_at + cooldownMs) {
+      throw new HttpError(403, "friend_request_blocked", "对方暂时无法接收好友申请");
+    }
+  }
+  const now = Date.now();
+  const requestId = crypto.randomUUID();
+  await env.DB.prepare(
+    `INSERT INTO friend_requests (id, from_user_id, to_user_id, status, created_at)
+     VALUES (?, ?, ?, 'pending', ?)`,
+  )
+    .bind(requestId, auth.user.id, targetId, now)
+    .run();
+  const profile = await publicProfile(env, targetId, false);
+  return json(
+    {
+      request: {
+        id: requestId,
+        status: "pending",
+        createdAt: now,
+        profile,
+      },
+    },
+    201,
+  );
+}
+
+async function loadPendingRequest(
+  env: Env,
+  requestId: string,
+  userId: string,
+): Promise<FriendRequestRow> {
+  const row = await env.DB.prepare(
+    `SELECT id, from_user_id, to_user_id, status, created_at, responded_at
+       FROM friend_requests WHERE id = ?`,
+  )
+    .bind(requestId)
+    .first<FriendRequestRow>();
+  if (!row || row.to_user_id !== userId || row.status !== "pending") {
+    throw new HttpError(404, "request_not_found", "好友申请不存在或已处理");
+  }
+  return row;
+}
+
+async function handleAcceptFriendRequest(
+  request: Request,
+  env: Env,
+  requestId: string,
+): Promise<Response> {
+  const auth = await authenticate(request, env);
+  const row = await loadPendingRequest(env, requestId, auth.user.id);
+  const otherId = row.from_user_id;
+  if (otherId === auth.user.id) {
+    throw new HttpError(400, "invalid_target", "无效的好友申请");
+  }
+  const [low, high] = orderedUserPair(auth.user.id, otherId);
+  const now = Date.now();
+  await env.DB.batch([
+    env.DB.prepare(
+      "INSERT OR IGNORE INTO friendships (user_low_id, user_high_id, created_at) VALUES (?, ?, ?)",
+    ).bind(low, high, now),
+    env.DB.prepare(
+      "INSERT OR IGNORE INTO friend_meta (user_id, friend_user_id, created_at) VALUES (?, ?, ?)",
+    ).bind(auth.user.id, otherId, now),
+    env.DB.prepare(
+      "INSERT OR IGNORE INTO friend_meta (user_id, friend_user_id, created_at) VALUES (?, ?, ?)",
+    ).bind(otherId, auth.user.id, now),
+    env.DB.prepare(
+      "UPDATE friend_requests SET status = 'accepted', responded_at = ? WHERE id = ?",
+    ).bind(now, requestId),
+    env.DB.prepare(
+      `UPDATE friend_requests SET status = 'cancelled', responded_at = ?
+        WHERE status = 'pending' AND from_user_id = ? AND to_user_id = ?`,
+    ).bind(now, auth.user.id, otherId),
+    env.DB.prepare(
+      `DELETE FROM friend_requests WHERE status = 'rejected'
+        AND ((from_user_id = ? AND to_user_id = ?) OR (from_user_id = ? AND to_user_id = ?))`,
+    ).bind(auth.user.id, otherId, otherId, auth.user.id),
+  ]);
+  return json({ ok: true });
+}
+
+async function handleRejectFriendRequest(
+  request: Request,
+  env: Env,
+  requestId: string,
+): Promise<Response> {
+  const auth = await authenticate(request, env);
+  await loadPendingRequest(env, requestId, auth.user.id);
+  await env.DB.prepare(
+    "UPDATE friend_requests SET status = 'rejected', responded_at = ? WHERE id = ?",
+  )
+    .bind(Date.now(), requestId)
+    .run();
+  return json({ ok: true });
+}
+
+async function handleCancelFriendRequest(
+  request: Request,
+  env: Env,
+  requestId: string,
+): Promise<Response> {
+  const auth = await authenticate(request, env);
+  const row = await env.DB.prepare(
+    `SELECT id, from_user_id, to_user_id, status FROM friend_requests WHERE id = ?`,
+  )
+    .bind(requestId)
+    .first<FriendRequestRow>();
+  if (!row || row.from_user_id !== auth.user.id || row.status !== "pending") {
+    throw new HttpError(404, "request_not_found", "好友申请不存在或已处理");
+  }
+  await env.DB.prepare(
+    "UPDATE friend_requests SET status = 'cancelled', responded_at = ? WHERE id = ?",
+  )
+    .bind(Date.now(), requestId)
+    .run();
+  return json({ ok: true });
+}
+
+async function handleDeleteFriend(
+  request: Request,
+  env: Env,
+  friendId: string,
+): Promise<Response> {
+  const auth = await authenticate(request, env);
+  if (!(await areFriends(env, auth.user.id, friendId))) {
+    throw new HttpError(404, "friend_not_found", "对方不是你的好友");
+  }
+  const [low, high] = orderedUserPair(auth.user.id, friendId);
+  await env.DB.batch([
+    env.DB.prepare(
+      "DELETE FROM friendships WHERE user_low_id = ? AND user_high_id = ?",
+    ).bind(low, high),
+    env.DB.prepare(
+      `DELETE FROM friend_meta
+        WHERE (user_id = ? AND friend_user_id = ?) OR (user_id = ? AND friend_user_id = ?)`,
+    ).bind(auth.user.id, friendId, friendId, auth.user.id),
+  ]);
+  return json({ ok: true });
+}
+
+async function handleUpdateFriend(
+  request: Request,
+  env: Env,
+  friendId: string,
+): Promise<Response> {
+  const auth = await authenticate(request, env);
+  if (!(await areFriends(env, auth.user.id, friendId))) {
+    throw new HttpError(404, "friend_not_found", "对方不是你的好友");
+  }
+  const body = await readJson(request);
+  const existing = await env.DB.prepare(
+    "SELECT remark, group_id FROM friend_meta WHERE user_id = ? AND friend_user_id = ?",
+  )
+    .bind(auth.user.id, friendId)
+    .first<{ remark: string | null; group_id: string | null }>();
+  let remark = existing?.remark ?? null;
+  if (body.remark !== undefined) {
+    if (body.remark === null) {
+      remark = null;
+    } else if (typeof body.remark !== "string") {
+      throw new HttpError(400, "validation_error", "好友备注格式无效");
+    } else {
+      const trimmed = body.remark.trim();
+      if (trimmed.length > 32) {
+        throw new HttpError(400, "validation_error", "好友备注长度不能超过 32 个字符");
+      }
+      remark = trimmed || null;
+    }
+  }
+  let groupId = existing?.group_id ?? null;
+  if (body.groupId !== undefined) {
+    if (body.groupId === null || body.groupId === "") {
+      groupId = null;
+    } else if (typeof body.groupId !== "string") {
+      throw new HttpError(400, "validation_error", "好友分组格式无效");
+    } else {
+      const group = await env.DB.prepare(
+        "SELECT id FROM friend_groups WHERE id = ? AND user_id = ?",
+      )
+        .bind(body.groupId, auth.user.id)
+        .first<{ id: string }>();
+      if (!group) {
+        throw new HttpError(400, "validation_error", "好友分组不存在");
+      }
+      groupId = body.groupId;
+    }
+  }
+  await env.DB.prepare(
+    `INSERT INTO friend_meta (user_id, friend_user_id, remark, group_id, created_at)
+     VALUES (?, ?, ?, ?, ?)
+     ON CONFLICT (user_id, friend_user_id) DO UPDATE SET
+       remark = excluded.remark, group_id = excluded.group_id`,
+  )
+    .bind(auth.user.id, friendId, remark, groupId, Date.now())
+    .run();
+  return json({ ok: true, remark, groupId });
+}
+
+async function handleDeleteRejection(
+  request: Request,
+  env: Env,
+  applicantId: string,
+): Promise<Response> {
+  const auth = await authenticate(request, env);
+  await env.DB.prepare(
+    `DELETE FROM friend_requests
+      WHERE from_user_id = ? AND to_user_id = ? AND status = 'rejected'`,
+  )
+    .bind(applicantId, auth.user.id)
+    .run();
+  return json({ ok: true });
+}
+
+async function handleCreateFriendGroup(request: Request, env: Env): Promise<Response> {
+  const auth = await authenticate(request, env);
+  const body = await readJson(request);
+  const name = requireString(body, "name", "分组名称", { min: 1, max: 24 });
+  const count = await env.DB.prepare(
+    "SELECT COUNT(*) AS count FROM friend_groups WHERE user_id = ?",
+  )
+    .bind(auth.user.id)
+    .first<{ count: number }>();
+  if ((count?.count ?? 0) >= FRIEND_GROUP_MAX) {
+    throw new HttpError(409, "friend_group_limit", `好友分组数量已达上限（${FRIEND_GROUP_MAX} 个）`);
+  }
+  const now = Date.now();
+  const id = crypto.randomUUID();
+  try {
+    await env.DB.prepare(
+      "INSERT INTO friend_groups (id, user_id, name, created_at) VALUES (?, ?, ?, ?)",
+    )
+      .bind(id, auth.user.id, name, now)
+      .run();
+  } catch (error) {
+    if (String(error).includes("UNIQUE")) {
+      throw new HttpError(409, "friend_group_exists", "已存在同名好友分组");
+    }
+    throw error;
+  }
+  return json({ group: { id, name, createdAt: now } }, 201);
+}
+
+async function handleUpdateFriendGroup(
+  request: Request,
+  env: Env,
+  groupId: string,
+): Promise<Response> {
+  const auth = await authenticate(request, env);
+  const body = await readJson(request);
+  const name = requireString(body, "name", "分组名称", { min: 1, max: 24 });
+  const group = await env.DB.prepare(
+    "SELECT id FROM friend_groups WHERE id = ? AND user_id = ?",
+  )
+    .bind(groupId, auth.user.id)
+    .first<{ id: string }>();
+  if (!group) {
+    throw new HttpError(404, "friend_group_not_found", "好友分组不存在");
+  }
+  try {
+    await env.DB.prepare("UPDATE friend_groups SET name = ? WHERE id = ? AND user_id = ?")
+      .bind(name, groupId, auth.user.id)
+      .run();
+  } catch (error) {
+    if (String(error).includes("UNIQUE")) {
+      throw new HttpError(409, "friend_group_exists", "已存在同名好友分组");
+    }
+    throw error;
+  }
+  return json({ ok: true, name });
+}
+
+async function handleDeleteFriendGroup(
+  request: Request,
+  env: Env,
+  groupId: string,
+): Promise<Response> {
+  const auth = await authenticate(request, env);
+  const group = await env.DB.prepare(
+    "SELECT id FROM friend_groups WHERE id = ? AND user_id = ?",
+  )
+    .bind(groupId, auth.user.id)
+    .first<{ id: string }>();
+  if (!group) {
+    throw new HttpError(404, "friend_group_not_found", "好友分组不存在");
+  }
+  await env.DB.batch([
+    env.DB.prepare(
+      "UPDATE friend_meta SET group_id = NULL WHERE user_id = ? AND group_id = ?",
+    ).bind(auth.user.id, groupId),
+    env.DB.prepare("DELETE FROM friend_groups WHERE id = ? AND user_id = ?").bind(
+      groupId,
+      auth.user.id,
+    ),
+  ]);
+  return json({ ok: true });
+}
+
+async function findDmThread(
+  env: Env,
+  a: string,
+  b: string,
+): Promise<DmThreadRow | null> {
+  const [low, high] = orderedUserPair(a, b);
+  const row = await env.DB.prepare(
+    "SELECT id, user_low_id, user_high_id, created_at FROM dm_threads WHERE user_low_id = ? AND user_high_id = ?",
+  )
+    .bind(low, high)
+    .first<DmThreadRow>();
+  return row ?? null;
+}
+
+async function ensureDmThread(
+  env: Env,
+  a: string,
+  b: string,
+): Promise<DmThreadRow> {
+  const existing = await findDmThread(env, a, b);
+  if (existing) return existing;
+  const [low, high] = orderedUserPair(a, b);
+  const now = Date.now();
+  await env.DB.prepare(
+    "INSERT OR IGNORE INTO dm_threads (id, user_low_id, user_high_id, created_at) VALUES (?, ?, ?, ?)",
+  )
+    .bind(crypto.randomUUID(), low, high, now)
+    .run();
+  const row = await findDmThread(env, a, b);
+  if (!row) {
+    throw new HttpError(500, "internal_error", "无法创建私聊会话");
+  }
+  return row;
+}
+
+async function handleListDms(request: Request, env: Env): Promise<Response> {
+  const auth = await authenticate(request, env);
+  const me = auth.user.id;
+  const threads = await env.DB.prepare(
+    "SELECT id, user_low_id, user_high_id, created_at FROM dm_threads WHERE user_low_id = ? OR user_high_id = ?",
+  )
+    .bind(me, me)
+    .all<DmThreadRow>();
+  const out: Array<Record<string, unknown> & { lastMessageAt: number }> = [];
+  for (const thread of threads.results ?? []) {
+    const peerId = thread.user_low_id === me ? thread.user_high_id : thread.user_low_id;
+    const last = await env.DB.prepare(
+      `SELECT id, sender_id, content, created_at FROM dm_messages
+        WHERE thread_id = ? ORDER BY created_at DESC, rowid DESC LIMIT 1`,
+    )
+      .bind(thread.id)
+      .first<{ id: string; sender_id: string; content: string; created_at: number }>();
+    if (!last) continue;
+    const myRead = await env.DB.prepare(
+      "SELECT last_read_at FROM dm_reads WHERE thread_id = ? AND user_id = ?",
+    )
+      .bind(thread.id, me)
+      .first<{ last_read_at: number }>();
+    const peerRead = await env.DB.prepare(
+      "SELECT last_read_at FROM dm_reads WHERE thread_id = ? AND user_id = ?",
+    )
+      .bind(thread.id, peerId)
+      .first<{ last_read_at: number }>();
+    const unread = await env.DB.prepare(
+      "SELECT COUNT(*) AS count FROM dm_messages WHERE thread_id = ? AND sender_id <> ? AND created_at > ?",
+    )
+      .bind(thread.id, me, myRead?.last_read_at ?? 0)
+      .first<{ count: number }>();
+    const isFriend = await areFriends(env, me, peerId);
+    const meta = await env.DB.prepare(
+      "SELECT remark FROM friend_meta WHERE user_id = ? AND friend_user_id = ?",
+    )
+      .bind(me, peerId)
+      .first<{ remark: string | null }>();
+    const peer = await publicProfile(env, peerId, false);
+    if (!peer) continue;
+    out.push({
+      id: thread.id,
+      peer,
+      isFriend,
+      remark: meta?.remark ?? null,
+      stranger: !isFriend,
+      lastMessage: {
+        id: last.id,
+        senderId: last.sender_id,
+        content: last.content,
+        createdAt: last.created_at,
+      },
+      lastMessageAt: last.created_at,
+      unreadCount: unread?.count ?? 0,
+      peerReadAt: isFriend ? (peerRead?.last_read_at ?? null) : null,
+    });
+  }
+  out.sort((a, b) => b.lastMessageAt - a.lastMessageAt);
+  return json({ threads: out });
+}
+
+async function handleListDmMessages(
+  request: Request,
+  env: Env,
+  peerId: string,
+  url: URL,
+): Promise<Response> {
+  const auth = await authenticate(request, env);
+  const me = auth.user.id;
+  if (peerId === me) {
+    throw new HttpError(400, "invalid_target", "不能与自己私聊");
+  }
+  const peer = await publicProfile(env, peerId, false);
+  if (!peer) {
+    throw new HttpError(404, "user_not_found", "用户不存在");
+  }
+  const isFriend = await areFriends(env, me, peerId);
+  const thread = await findDmThread(env, me, peerId);
+  if (!thread) {
+    return json({
+      messages: [],
+      nextCursor: null,
+      hasMore: false,
+      peer,
+      isFriend,
+      stranger: !isFriend,
+      peerReadAt: null,
+    });
+  }
+  const limitRaw = Number.parseInt(url.searchParams.get("limit") ?? "", 10);
+  const limit = Number.isFinite(limitRaw)
+    ? Math.min(Math.max(limitRaw, 1), MESSAGE_PAGE_MAX)
+    : MESSAGE_PAGE_DEFAULT;
+  const before = url.searchParams.get("before");
+  const after = url.searchParams.get("after");
+  if (before && after) {
+    throw new HttpError(400, "validation_error", "before 与 after 不能同时使用");
+  }
+
+  const where: string[] = ["thread_id = ?"];
+  const binds: unknown[] = [thread.id];
+  const cursorId = before ?? after;
+  let cursorRow: { created_at: number; rid: number } | null = null;
+  if (cursorId) {
+    cursorRow =
+      (await env.DB.prepare(
+        "SELECT created_at, rowid AS rid FROM dm_messages WHERE id = ? AND thread_id = ?",
+      )
+        .bind(cursorId, thread.id)
+        .first<{ created_at: number; rid: number }>()) ?? null;
+    if (!cursorRow) {
+      throw new HttpError(400, "invalid_cursor", "分页游标无效");
+    }
+  }
+  let orderSql: string;
+  if (after && cursorRow) {
+    where.push("(created_at > ? OR (created_at = ? AND rowid > ?))");
+    binds.push(cursorRow.created_at, cursorRow.created_at, cursorRow.rid);
+    orderSql = "ORDER BY created_at ASC, rowid ASC";
+  } else if (before && cursorRow) {
+    where.push("(created_at < ? OR (created_at = ? AND rowid < ?))");
+    binds.push(cursorRow.created_at, cursorRow.created_at, cursorRow.rid);
+    orderSql = "ORDER BY created_at DESC, rowid DESC";
+  } else {
+    orderSql = "ORDER BY created_at DESC, rowid DESC";
+  }
+  const rows = await env.DB.prepare(
+    `SELECT id, sender_id, content, created_at FROM dm_messages
+      WHERE ${where.join(" AND ")} ${orderSql} LIMIT ?`,
+  )
+    .bind(...binds, limit + 1)
+    .all<{ id: string; sender_id: string; content: string; created_at: number }>();
+  const raw = rows.results ?? [];
+  const hasMore = raw.length > limit;
+  let page = raw.slice(0, limit);
+  let nextCursor: string | null = null;
+  if (!after) {
+    page = page.reverse();
+    if (hasMore && page.length > 0) nextCursor = page[0].id;
+  }
+  const peerRead = isFriend
+    ? await env.DB.prepare(
+        "SELECT last_read_at FROM dm_reads WHERE thread_id = ? AND user_id = ?",
+      )
+        .bind(thread.id, peerId)
+        .first<{ last_read_at: number }>()
+    : null;
+  return json({
+    messages: page.map((row) => ({
+      id: row.id,
+      senderId: row.sender_id,
+      content: row.content,
+      createdAt: row.created_at,
+    })),
+    nextCursor,
+    hasMore,
+    peer,
+    isFriend,
+    stranger: !isFriend,
+    peerReadAt: isFriend ? (peerRead?.last_read_at ?? null) : null,
+  });
+}
+
+async function handleSendDmMessage(
+  request: Request,
+  env: Env,
+  peerId: string,
+): Promise<Response> {
+  const auth = await authenticate(request, env);
+  const me = auth.user.id;
+  if (peerId === me) {
+    throw new HttpError(400, "invalid_target", "不能与自己私聊");
+  }
+  const peer = await env.DB.prepare(
+    "SELECT id, allow_stranger_dm FROM users WHERE id = ?",
+  )
+    .bind(peerId)
+    .first<{ id: string; allow_stranger_dm: number }>();
+  if (!peer) {
+    throw new HttpError(404, "user_not_found", "用户不存在");
+  }
+  const body = await readJson(request);
+  const content = requireString(body, "content", "消息内容", {
+    min: 1,
+    max: MESSAGE_MAX_CHARS,
+  });
+  let thread = await findDmThread(env, me, peerId);
+  if (!thread) {
+    const isFriend = await areFriends(env, me, peerId);
+    if (!isFriend && !peer.allow_stranger_dm) {
+      throw new HttpError(403, "dm_not_allowed", "对方暂不接受陌生人私聊");
+    }
+    thread = await ensureDmThread(env, me, peerId);
+  }
+  const now = Date.now();
+  const id = crypto.randomUUID();
+  await env.DB.prepare(
+    "INSERT INTO dm_messages (id, thread_id, sender_id, content, created_at) VALUES (?, ?, ?, ?, ?)",
+  )
+    .bind(id, thread.id, me, content, now)
+    .run();
+  return json(
+    {
+      message: { id, senderId: me, content, createdAt: now },
+      threadId: thread.id,
+    },
+    201,
+  );
+}
+
+async function handleMarkDmRead(
+  request: Request,
+  env: Env,
+  peerId: string,
+): Promise<Response> {
+  const auth = await authenticate(request, env);
+  if (peerId === auth.user.id) {
+    throw new HttpError(400, "invalid_target", "不能与自己私聊");
+  }
+  const thread = await findDmThread(env, auth.user.id, peerId);
+  if (!thread) {
+    return json({ ok: true, lastReadAt: null });
+  }
+  const now = Date.now();
+  await env.DB.prepare(
+    `INSERT INTO dm_reads (thread_id, user_id, last_read_at) VALUES (?, ?, ?)
+     ON CONFLICT (thread_id, user_id) DO UPDATE SET
+       last_read_at = MAX(dm_reads.last_read_at, excluded.last_read_at)`,
+  )
+    .bind(thread.id, auth.user.id, now)
+    .run();
+  return json({ ok: true, lastReadAt: now });
+}
+
+// ---------------------------------------------------------------------------
 // 路由入口
 // ---------------------------------------------------------------------------
 
@@ -1796,6 +2779,88 @@ async function route(request: Request, env: Env): Promise<Response> {
     }
     if (method === "GET" && action === "me" && segments.length === 3) {
       return handleMe(request, env);
+    }
+    if (method === "PATCH" && action === "me" && segments.length === 3) {
+      return handleUpdateMe(request, env);
+    }
+    if (
+      method === "PATCH" &&
+      action === "me" &&
+      segments.length === 4 &&
+      segments[3] === "settings"
+    ) {
+      return handleUpdateSettings(request, env);
+    }
+  }
+
+  if (segments[1] === "users") {
+    if (segments.length === 3 && segments[2] === "search" && method === "GET") {
+      return handleSearchUsers(request, env, url);
+    }
+    if (segments.length === 3 && method === "GET") {
+      return handleGetUser(request, env, segments[2]);
+    }
+  }
+
+  if (segments[1] === "friends") {
+    if (segments.length === 2 && method === "GET") {
+      return handleListFriends(request, env);
+    }
+    if (segments.length === 3 && segments[2] === "requests" && method === "POST") {
+      return handleCreateFriendRequest(request, env);
+    }
+    if (segments.length === 3 && method === "DELETE") {
+      return handleDeleteFriend(request, env, segments[2]);
+    }
+    if (segments.length === 3 && method === "PATCH") {
+      return handleUpdateFriend(request, env, segments[2]);
+    }
+    if (segments.length === 4 && segments[2] === "requests" && method === "DELETE") {
+      return handleCancelFriendRequest(request, env, segments[3]);
+    }
+    if (
+      segments.length === 5 &&
+      segments[2] === "requests" &&
+      segments[4] === "accept" &&
+      method === "POST"
+    ) {
+      return handleAcceptFriendRequest(request, env, segments[3]);
+    }
+    if (
+      segments.length === 5 &&
+      segments[2] === "requests" &&
+      segments[4] === "reject" &&
+      method === "POST"
+    ) {
+      return handleRejectFriendRequest(request, env, segments[3]);
+    }
+    if (segments.length === 4 && segments[2] === "rejections" && method === "DELETE") {
+      return handleDeleteRejection(request, env, segments[3]);
+    }
+  }
+
+  if (segments[1] === "friend-groups") {
+    if (segments.length === 2 && method === "POST") {
+      return handleCreateFriendGroup(request, env);
+    }
+    if (segments.length === 3 && method === "PATCH") {
+      return handleUpdateFriendGroup(request, env, segments[2]);
+    }
+    if (segments.length === 3 && method === "DELETE") {
+      return handleDeleteFriendGroup(request, env, segments[2]);
+    }
+  }
+
+  if (segments[1] === "dms") {
+    if (segments.length === 2 && method === "GET") {
+      return handleListDms(request, env);
+    }
+    if (segments.length === 4 && segments[3] === "messages") {
+      if (method === "GET") return handleListDmMessages(request, env, segments[2], url);
+      if (method === "POST") return handleSendDmMessage(request, env, segments[2]);
+    }
+    if (segments.length === 4 && segments[3] === "read" && method === "POST") {
+      return handleMarkDmRead(request, env, segments[2]);
     }
   }
 

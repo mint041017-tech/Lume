@@ -9,12 +9,16 @@ defineProps<{
   voiceGroupId: string | null;
   voiceStatus: VoiceConnection | null;
   loading: boolean;
+  homeActive: boolean;
+  dmUnread: number;
+  pendingCount: number;
 }>();
 
 const emit = defineEmits<{
   select: [groupId: string];
   create: [];
   join: [];
+  home: [];
 }>();
 </script>
 
@@ -26,6 +30,21 @@ const emit = defineEmits<{
     <div class="dc-rail-divider" aria-hidden="true"></div>
 
     <div class="dc-rail-list" :aria-busy="loading">
+      <button
+        class="dc-rail-item dc-rail-home-btn"
+        :class="{ active: homeActive }"
+        type="button"
+        title="好友与私信"
+        aria-label="好友与私信"
+        :aria-current="homeActive ? 'page' : undefined"
+        @click="emit('home')"
+      >
+        <span class="dc-rail-icon"><Icon name="users" :size="20" /></span>
+        <span v-if="dmUnread > 0 || pendingCount > 0" class="dc-rail-badge" aria-hidden="true">
+          {{ dmUnread + pendingCount > 99 ? "99+" : dmUnread + pendingCount }}
+        </span>
+      </button>
+      <div class="dc-rail-divider" aria-hidden="true"></div>
       <button
         v-for="group in groups"
         :key="group.id"

@@ -1,7 +1,7 @@
 # Lume 设计概览与实现交接
 
 > 完整决策见 `docs/project-memory.md`。本文面向接手实现的 Agent，只给出总体结构、模块边界与阅读顺序。
-> 当前状态：**实现阶段（2026-12-15）**。第 1 步工程骨架、第 2 步账号/群组闭环、第 4 步语音会话租约（服务端 + 客户端）与第 7 步文字聊天与文件已完成并验证；第 3 步「Agora 语音闭环」进行中：Token 签发、Windows 与 Android 原生 Agora SDK 适配、Android 前台服务与 Discord 风格前端界面已落地，两端均通过测试向量端到端验证到 Agora 返回 110，真实双向通话等待真实 Agora 凭据。
+> 当前状态：**实现阶段（2026-12-15）**。第 1 步工程骨架、第 2 步账号/群组闭环、第 2.5 步好友与私聊（含桌面独立私聊窗口）、第 4 步语音会话租约（服务端 + 客户端）与第 7 步文字聊天与文件已完成并验证；第 3 步「Agora 语音闭环」进行中：Token 签发、Windows 与 Android 原生 Agora SDK 适配、Android 前台服务与 Discord 风格前端界面已落地，两端均通过测试向量端到端验证到 Agora 返回 110，真实双向通话等待真实 Agora 凭据。
 >
 > **UI 与交互基线（2026-12-15 用户确认）**：界面布局和操作逻辑尽可能对齐 Discord：最左群组图标栏、频道侧栏、主内容区、右侧成员列表，语音频道下展示语音成员与加入入口，底部语音状态条提供静音/离开等控制。
 
@@ -65,6 +65,14 @@ Agora RTC
 - 后端：`server/src/index.ts`（Worker 路由）、`server/migrations/0001_init.sql`（users/sessions/groups/group_members/channels/invite_links/group_events/bans 等表）、`server/migrations/0002_voice_sessions.sql`（voice_sessions 表）、`server/migrations/0003_chat.sql`（messages 扩展 reply_to_id/expired_at 与游标索引、attachments 表）、`server/test/api.test.mjs`（18 步集成测试，含语音会话租约、聊天与附件、保留期限）。
 - 约定：API `/api` 前缀；错误体 `{ error: { code, message, ... } }`；群主不能直接退出，必须先转让；被移除成员进入黑名单；每用户最多加入 100 个群组，超限返回最不活跃群组列表；普通成员与管理员都可生成一次性入群链接。
 
+### 第 2.5 步好友与私聊已落地部分（2026-12-15）
+
+- 后端：`server/migrations/0004_friends_dm.sql`（好友分组、好友关系、好友申请、拒绝记录、私聊会话/消息/已读等表）；`server/src/index.ts` 增加 `/api/friends*`（列表、申请、接受/拒绝/取消、删除、备注名/分组、拒绝记录解除）、`/api/friend-groups`（单层分组 CRUD）、`/api/dms*`（会话列表、消息列表/发送、已读）、`/api/users/search` 与公开资料、账号设置中的好友申请策略/陌生人私聊开关；`server/test/api.test.mjs` 扩展至 22 步并全部通过。
+- 客户端核心：`src-tauri/src/api.rs` 增加好友/私聊/用户搜索/公开资料/设置相关方法与类型；`src-tauri/src/commands.rs` 增加对应命令并注册到 `src-tauri/src/lib.rs`；桌面独立私聊窗口命令 `dm_window_open`（async，单例 `dm` 窗口，已存在时发送 `dm-peer-changed` 复用切换会话）、`dm_window_peer`、`dm_window_pin`、`dm_window_close`；`src-tauri/capabilities/default.json` 的 `windows` 增加 `dm` 以允许其 `event.listen`。窗口相关命令保持 `async fn`，避免同步命令在主线程创建 WebView 时死锁。
+- 前端：`src/lib/api.ts` 增加好友/私聊/窗口命令封装；`App.vue` 接入好友/私聊视图与事件（好友列表、待处理、添加好友、群组成员“发消息”、移动端内联私聊）；`FriendsSidebar.vue`、`FriendsHome.vue`、`DmChat.vue`、`ProfileDialog.vue`、`CreateGroupDialog.vue`、`Icon.vue`、`discord.css` 新增对应界面；`DmWindow.vue` 为独立私聊窗口根组件，`main.ts` 按 `getCurrentWindow().label` 区分挂载 `App` 或 `DmWindow`，窗口标题“Lume · 私聊”，`DmChat.vue` 的 `windowMode` 提供置顶/关闭按钮并移除对方语音状态标签。桌面端好友列表与群组成员菜单的“发消息”打开独立窗口；移动端与窄屏仍使用主界面内联私聊。
+- 验证：`pnpm build`、`cargo test`、服务端 22 步测试通过；Windows 桌面端经 CDP 实测单窗口复用切换会话（好友列表与群组成员入口）、置顶状态、关闭后重开、不显示对方语音状态；Android 端重新构建 debug APK 安装验证。
+- 已知限制：好友语音房邀请尚未实现；悬浮层消息通知入口（含点击打开独立私聊窗口）属于后续步骤；非好友直接发起私聊的 UI 入口目前限于群组成员菜单，陌生人私聊通过好友请求/消息入口进入。
+
 ### 第 3 步已落地部分（2026-12-15，进行中）
 
 - `server/src/agora_token.ts`：纯 Web API 的 Agora AccessToken2（Token007）签发，默认授予加入/发布音频/发布视频/发布数据四类权限，TTL 默认 3600 秒、上限 86400 秒；`validateAgoraCredentials` 校验 32 位十六进制 App ID / App Certificate。
@@ -106,6 +114,6 @@ Agora RTC
 
 ## 7. 第一件事
 
-第 2 步**账号与群组闭环**、第 4 步语音会话租约的**服务端 + 客户端逻辑**与第 7 步**文字聊天与文件**已完成；第 3 步 Windows 与 Android 侧均已接入 Agora SDK 并完成失败路径端到端验证；Discord 风格界面改版已在桌面端与 Android 模拟器验证。下一步按第 5 节顺序继续第 3 步：需要真实的 Agora App ID 与 App Certificate 验证 Windows↔Android 同频道双向通话、延迟/音质与掉线重连，以及 Android 后台保活与真实语音会话中的租约替换/权限撤销推送；通过后进入第 5 步屏幕分享闭环。
+第 2 步**账号与群组闭环**、第 2.5 步**好友与私聊**（含桌面独立私聊窗口）、第 4 步语音会话租约的**服务端 + 客户端逻辑**与第 7 步**文字聊天与文件**已完成；第 3 步 Windows 与 Android 侧均已接入 Agora SDK 并完成失败路径端到端验证；Discord 风格界面改版已在桌面端与 Android 模拟器验证。下一步按第 5 节顺序继续第 3 步：需要真实的 Agora App ID 与 App Certificate 验证 Windows↔Android 同频道双向通话、延迟/音质与掉线重连，以及 Android 后台保活与真实语音会话中的租约替换/权限撤销推送；通过后进入第 5 步屏幕分享闭环。
 
 第 3 步需要真实的 Agora App ID 与 App Certificate（用于 Cloudflare 本地签发 Token）。当前工程与文档中未提供凭据，开始前需由用户提供或确认测试项目；不要用占位凭据假装完成语音验证。

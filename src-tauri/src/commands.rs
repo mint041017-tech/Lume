@@ -13,9 +13,11 @@ use tauri::{AppHandle, Emitter, State};
 
 use crate::agora::{AgoraEngine, AgoraError, AgoraEvent, AgoraEventKind};
 use crate::api::{
-    ApiClient, ApiError, AppConfig, AttachmentInput, AuthResponse, Channel, ChatMessage,
-    DownloadedAttachment, Group, GroupDetail, Invite, JoinResult, ListMessagesQuery, MessagePage,
-    RtcToken, SearchGroup, User,
+    ApiClient, ApiError, AppConfig, AttachmentInput, AuthResponse, AuthSettings, Channel,
+    ChatMessage, DownloadedAttachment, DmMessage, DmMessagePage, DmReadResult, DmThread,
+    FriendGroup, FriendRequestEntry, FriendUpdateResult, FriendsResponse, Group, GroupDetail,
+    Invite, JoinResult, ListMessagesQuery, MeResponse, MessagePage, RtcToken, SearchGroup, SearchUser,
+    User, UserProfile,
 };
 use crate::native;
 
@@ -41,6 +43,7 @@ pub struct AppState {
     session: Mutex<Option<StoredSession>>,
     session_path: Option<PathBuf>,
     voice: Arc<Mutex<Option<VoiceSession>>>,
+    dm_peer: Mutex<Option<String>>,
 }
 
 pub(crate) struct VoiceSession {
@@ -96,6 +99,7 @@ impl AppState {
             session: Mutex::new(session),
             session_path,
             voice: Arc::new(Mutex::new(None)),
+            dm_peer: Mutex::new(None),
         }
     }
 
@@ -143,6 +147,21 @@ impl AppState {
         }
         if let Ok(mut guard) = self.session.lock() {
             *guard = None;
+        }
+    }
+
+    fn store_user(&self, user: &User) {
+        let mut snapshot: Option<StoredSession> = None;
+        if let Ok(mut guard) = self.session.lock() {
+            if let Some(session) = guard.as_mut() {
+                session.user = user.clone();
+                snapshot = Some(session.clone());
+            }
+        }
+        if let (Some(path), Some(session)) = (&self.session_path, snapshot) {
+            if let Ok(text) = serde_json::to_string(&session) {
+                let _ = fs::write(path, text);
+            }
         }
     }
 
@@ -255,13 +274,9 @@ pub async fn auth_restore(state: State<'_, AppState>) -> Result<Option<User>, Ap
         return Ok(None);
     };
     match state.api.me(&token).await {
-        Ok(user) => {
-            if let Ok(mut guard) = state.session.lock() {
-                if let Some(session) = guard.as_mut() {
-                    session.user = user.clone();
-                }
-            }
-            Ok(Some(user))
+        Ok(me) => {
+            state.store_user(&me.user);
+            Ok(Some(me.user))
         }
         Err(error) if error.code == "unauthorized" => {
             state.clear_session();
@@ -269,6 +284,259 @@ pub async fn auth_restore(state: State<'_, AppState>) -> Result<Option<User>, Ap
         }
         Err(error) => Err(error),
     }
+}
+
+#[tauri::command]
+pub async fn auth_profile(state: State<'_, AppState>) -> Result<MeResponse, ApiError> {
+    let me = state
+        .with_token(|api, token| async move { api.me(&token).await })
+        .await?;
+    state.store_user(&me.user);
+    Ok(me)
+}
+
+#[tauri::command]
+pub async fn auth_update_profile(
+    state: State<'_, AppState>,
+    display_name: Option<String>,
+    bio: Option<String>,
+) -> Result<MeResponse, ApiError> {
+    let me = state
+        .with_token(|api, token| async move {
+            api.update_profile(&token, display_name.as_deref(), bio.as_deref())
+                .await
+        })
+        .await?;
+    state.store_user(&me.user);
+    Ok(me)
+}
+
+#[tauri::command]
+pub async fn auth_update_settings(
+    state: State<'_, AppState>,
+    allow_stranger_dm: Option<bool>,
+    friend_request_policy: Option<String>,
+) -> Result<AuthSettings, ApiError> {
+    state
+        .with_token(|api, token| async move {
+            api.update_settings(
+                &token,
+                allow_stranger_dm,
+                friend_request_policy.as_deref(),
+            )
+            .await
+        })
+        .await
+}
+
+#[tauri::command]
+pub async fn users_search(
+    state: State<'_, AppState>,
+    query: String,
+) -> Result<Vec<SearchUser>, ApiError> {
+    state
+        .with_token(|api, token| async move { api.search_users(&token, &query).await })
+        .await
+}
+
+#[tauri::command]
+pub async fn user_profile(
+    state: State<'_, AppState>,
+    user_id: String,
+) -> Result<UserProfile, ApiError> {
+    state
+        .with_token(|api, token| async move { api.get_user(&token, &user_id).await })
+        .await
+}
+
+#[tauri::command]
+pub async fn friends_list(state: State<'_, AppState>) -> Result<FriendsResponse, ApiError> {
+    state
+        .with_token(|api, token| async move { api.list_friends(&token).await })
+        .await
+}
+
+#[tauri::command]
+pub async fn friend_request_create(
+    state: State<'_, AppState>,
+    user_id: String,
+) -> Result<FriendRequestEntry, ApiError> {
+    state
+        .with_token(|api, token| async move { api.create_friend_request(&token, &user_id).await })
+        .await
+}
+
+#[tauri::command]
+pub async fn friend_request_accept(
+    state: State<'_, AppState>,
+    request_id: String,
+) -> Result<(), ApiError> {
+    state
+        .with_token(|api, token| async move {
+            api.accept_friend_request(&token, &request_id).await
+        })
+        .await
+}
+
+#[tauri::command]
+pub async fn friend_request_reject(
+    state: State<'_, AppState>,
+    request_id: String,
+) -> Result<(), ApiError> {
+    state
+        .with_token(|api, token| async move {
+            api.reject_friend_request(&token, &request_id).await
+        })
+        .await
+}
+
+#[tauri::command]
+pub async fn friend_request_cancel(
+    state: State<'_, AppState>,
+    request_id: String,
+) -> Result<(), ApiError> {
+    state
+        .with_token(|api, token| async move {
+            api.cancel_friend_request(&token, &request_id).await
+        })
+        .await
+}
+
+#[tauri::command]
+pub async fn friend_delete(state: State<'_, AppState>, friend_id: String) -> Result<(), ApiError> {
+    state
+        .with_token(|api, token| async move { api.delete_friend(&token, &friend_id).await })
+        .await
+}
+
+#[tauri::command]
+pub async fn friend_rejection_delete(
+    state: State<'_, AppState>,
+    applicant_id: String,
+) -> Result<(), ApiError> {
+    state
+        .with_token(|api, token| async move { api.delete_rejection(&token, &applicant_id).await })
+        .await
+}
+
+#[tauri::command]
+pub async fn friend_update(
+    state: State<'_, AppState>,
+    friend_id: String,
+    remark: Option<String>,
+    group_id: Option<String>,
+) -> Result<FriendUpdateResult, ApiError> {
+    let remark = remark.map(|value| {
+        let trimmed = value.trim();
+        if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.to_owned())
+        }
+    });
+    let group = group_id.map(|value| {
+        if value.trim().is_empty() {
+            None
+        } else {
+            Some(value)
+        }
+    });
+    state
+        .with_token(|api, token| async move {
+            api.update_friend(
+                &token,
+                &friend_id,
+                remark.as_ref().map(|value| value.as_deref()),
+                group.as_ref().map(|value| value.as_deref()),
+            )
+            .await
+        })
+        .await
+}
+
+#[tauri::command]
+pub async fn friend_group_create(
+    state: State<'_, AppState>,
+    name: String,
+) -> Result<FriendGroup, ApiError> {
+    state
+        .with_token(|api, token| async move { api.create_friend_group(&token, &name).await })
+        .await
+}
+
+#[tauri::command]
+pub async fn friend_group_update(
+    state: State<'_, AppState>,
+    group_id: String,
+    name: String,
+) -> Result<(), ApiError> {
+    state
+        .with_token(|api, token| async move {
+            api.update_friend_group(&token, &group_id, &name).await
+        })
+        .await
+}
+
+#[tauri::command]
+pub async fn friend_group_delete(
+    state: State<'_, AppState>,
+    group_id: String,
+) -> Result<(), ApiError> {
+    state
+        .with_token(|api, token| async move { api.delete_friend_group(&token, &group_id).await })
+        .await
+}
+
+#[tauri::command]
+pub async fn dm_threads(state: State<'_, AppState>) -> Result<Vec<DmThread>, ApiError> {
+    state
+        .with_token(|api, token| async move { api.list_dms(&token).await })
+        .await
+}
+
+#[tauri::command]
+pub async fn dm_messages(
+    state: State<'_, AppState>,
+    peer_id: String,
+    before: Option<String>,
+    after: Option<String>,
+    limit: Option<i64>,
+) -> Result<DmMessagePage, ApiError> {
+    state
+        .with_token(|api, token| async move {
+            api.list_dm_messages(
+                &token,
+                &peer_id,
+                before.as_deref(),
+                after.as_deref(),
+                limit,
+            )
+            .await
+        })
+        .await
+}
+
+#[tauri::command]
+pub async fn dm_send(
+    state: State<'_, AppState>,
+    peer_id: String,
+    content: String,
+) -> Result<DmMessage, ApiError> {
+    state
+        .with_token(|api, token| async move {
+            api.send_dm_message(&token, &peer_id, &content).await
+        })
+        .await
+}
+
+#[tauri::command]
+pub async fn dm_mark_read(
+    state: State<'_, AppState>,
+    peer_id: String,
+) -> Result<DmReadResult, ApiError> {
+    state
+        .with_token(|api, token| async move { api.mark_dm_read(&token, &peer_id).await })
+        .await
 }
 
 #[tauri::command]
@@ -836,4 +1104,87 @@ fn spawn_token_renewal(app: AppHandle, voice: Arc<Mutex<Option<VoiceSession>>>) 
         };
         let _ = app.emit("voice-event", payload);
     });
+}
+
+#[tauri::command]
+pub async fn dm_window_open(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    peer_id: String,
+) -> Result<(), String> {
+    let peer_id = peer_id.trim().to_owned();
+    if peer_id.is_empty() {
+        return Err("缺少私聊对象".to_owned());
+    }
+    if let Ok(mut guard) = state.dm_peer.lock() {
+        *guard = Some(peer_id.clone());
+    }
+    #[cfg(desktop)]
+    {
+        use tauri::{Manager, WebviewUrl, WebviewWindowBuilder};
+        if let Some(window) = app.get_webview_window("dm") {
+            window
+                .emit("dm-peer-changed", &peer_id)
+                .map_err(|error| format!("切换私聊会话失败：{error}"))?;
+            let _ = window.unminimize();
+            let _ = window.show();
+            return Ok(());
+        }
+        let window = WebviewWindowBuilder::new(&app, "dm", WebviewUrl::App("index.html".into()))
+            .title("Lume · 私聊")
+            .inner_size(440.0, 700.0)
+            .min_inner_size(360.0, 520.0)
+            .build()
+            .map_err(|error| format!("打开私聊窗口失败：{error}"))?;
+        let _ = window.set_always_on_top(false);
+        Ok(())
+    }
+    #[cfg(not(desktop))]
+    {
+        let _ = app;
+        Err("独立私聊窗口仅支持桌面端".to_owned())
+    }
+}
+
+#[tauri::command]
+pub fn dm_window_peer(state: State<'_, AppState>) -> Option<String> {
+    state.dm_peer.lock().ok().and_then(|guard| guard.clone())
+}
+
+#[tauri::command]
+pub async fn dm_window_pin(app: AppHandle, pinned: bool) -> Result<(), String> {
+    #[cfg(desktop)]
+    {
+        use tauri::Manager;
+        let window = app
+            .get_webview_window("dm")
+            .ok_or_else(|| "私聊窗口尚未打开".to_owned())?;
+        window
+            .set_always_on_top(pinned)
+            .map_err(|error| format!("设置窗口置顶失败：{error}"))
+    }
+    #[cfg(not(desktop))]
+    {
+        let _ = (app, pinned);
+        Err("独立私聊窗口仅支持桌面端".to_owned())
+    }
+}
+
+#[tauri::command]
+pub async fn dm_window_close(app: AppHandle) -> Result<(), String> {
+    #[cfg(desktop)]
+    {
+        use tauri::Manager;
+        if let Some(window) = app.get_webview_window("dm") {
+            window
+                .close()
+                .map_err(|error| format!("关闭私聊窗口失败：{error}"))?;
+        }
+        Ok(())
+    }
+    #[cfg(not(desktop))]
+    {
+        let _ = app;
+        Ok(())
+    }
 }

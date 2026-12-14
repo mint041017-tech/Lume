@@ -916,6 +916,382 @@ async function main() {
     assert.equal(r.data.group.retentionDays, null);
   });
 
+  await step("资料与隐私设置", async () => {
+    let r = await api("PATCH", "/api/auth/me", {
+      token: state.aliceToken,
+      body: { bio: " 喜欢开黑 " },
+    });
+    assert.equal(r.status, 200);
+    assert.equal(r.data.user.bio, "喜欢开黑");
+    assert.equal(r.data.user.displayName, "Alice");
+
+    r = await api("PATCH", "/api/auth/me", {
+      token: state.aliceToken,
+      body: { displayName: "" },
+    });
+    assert.equal(r.status, 400);
+
+    r = await api("PATCH", "/api/auth/me/settings", {
+      token: state.aliceToken,
+      body: { allowStrangerDm: false, friendRequestPolicy: "7d" },
+    });
+    assert.equal(r.status, 200);
+    assert.deepEqual(r.data.settings, { allowStrangerDm: false, friendRequestPolicy: "7d" });
+
+    r = await api("PATCH", "/api/auth/me/settings", {
+      token: state.aliceToken,
+      body: { friendRequestPolicy: "30d" },
+    });
+    assert.equal(r.status, 400);
+
+    r = await api("GET", "/api/auth/me", { token: state.aliceToken });
+    assert.equal(r.data.user.bio, "喜欢开黑");
+    assert.deepEqual(r.data.settings, { allowStrangerDm: false, friendRequestPolicy: "7d" });
+  });
+
+  await step("好友申请：拒绝、限制、解除与接受", async () => {
+    let r = await api("GET", `/api/users/search?q=${encodeURIComponent(bobName)}`, {
+      token: state.aliceToken,
+    });
+    assert.equal(r.status, 200);
+    const found = r.data.users.find((user) => user.id === state.bobId);
+    assert.ok(found);
+    assert.equal(found.relation, "none");
+
+    r = await api("GET", `/api/users/${state.bobId}`, { token: state.aliceToken });
+    assert.equal(r.status, 200);
+    assert.equal(r.data.profile.relation, "none");
+    assert.ok(Array.isArray(r.data.profile.publicGroups));
+    assert.equal(r.data.profile.bio, "");
+
+    r = await api("GET", `/api/users/${state.aliceId}`, { token: state.carolToken });
+    assert.equal(r.status, 200);
+    assert.equal(r.data.profile.bio, "喜欢开黑");
+    assert.ok(r.data.profile.publicGroups.length >= 1);
+    for (const group of r.data.profile.publicGroups) {
+      assert.equal(group.isPublic, undefined);
+    }
+
+    r = await api("POST", "/api/friends/requests", {
+      token: state.aliceToken,
+      body: { userId: state.aliceId },
+    });
+    assert.equal(r.status, 400);
+
+    r = await api("POST", "/api/friends/requests", {
+      token: state.aliceToken,
+      body: { userId: state.bobId },
+    });
+    assert.equal(r.status, 201);
+    assert.equal(r.data.request.status, "pending");
+    const firstRequestId = r.data.request.id;
+
+    r = await api("POST", "/api/friends/requests", {
+      token: state.aliceToken,
+      body: { userId: state.bobId },
+    });
+    assert.equal(r.status, 409);
+    assert.equal(r.data.error.code, "request_pending");
+
+    r = await api("GET", "/api/friends", { token: state.bobToken });
+    assert.equal(r.status, 200);
+    const incoming = r.data.incoming.find((item) => item.profile.id === state.aliceId);
+    assert.ok(incoming);
+    assert.equal(incoming.profile.bio, "喜欢开黑");
+    assert.ok(incoming.profile.publicGroups.some((group) => group.id === state.publicGroupId));
+    assert.equal(r.data.rejectedForMe.length, 0);
+
+    r = await api("POST", `/api/friends/requests/${firstRequestId}/reject`, {
+      token: state.bobToken,
+    });
+    assert.equal(r.status, 200);
+
+    r = await api("GET", "/api/friends", { token: state.aliceToken });
+    const rejectedOutgoing = r.data.outgoing.find((item) => item.profile.id === state.bobId);
+    assert.equal(rejectedOutgoing.status, "rejected");
+    assert.equal(rejectedOutgoing.reason, undefined);
+
+    r = await api("GET", `/api/users/${state.bobId}`, { token: state.aliceToken });
+    assert.equal(r.data.profile.relation, "rejected");
+
+    r = await api("POST", "/api/friends/requests", {
+      token: state.aliceToken,
+      body: { userId: state.bobId },
+    });
+    assert.equal(r.status, 403);
+    assert.equal(r.data.error.code, "friend_request_blocked");
+    assert.equal(r.data.error.message, "对方暂时无法接收好友申请");
+
+    r = await api("GET", "/api/friends", { token: state.bobToken });
+    const rejectedForMe = r.data.rejectedForMe.find((item) => item.profile.id === state.aliceId);
+    assert.ok(rejectedForMe);
+
+    r = await api("DELETE", `/api/friends/rejections/${state.aliceId}`, {
+      token: state.carolToken,
+    });
+    assert.equal(r.status, 200);
+    r = await api("GET", "/api/friends", { token: state.bobToken });
+    assert.ok(r.data.rejectedForMe.some((item) => item.profile.id === state.aliceId));
+
+    r = await api("DELETE", `/api/friends/rejections/${state.aliceId}`, {
+      token: state.bobToken,
+    });
+    assert.equal(r.status, 200);
+    r = await api("GET", "/api/friends", { token: state.bobToken });
+    assert.equal(r.data.rejectedForMe.some((item) => item.profile.id === state.aliceId), false);
+
+    r = await api("POST", "/api/friends/requests", {
+      token: state.aliceToken,
+      body: { userId: state.bobId },
+    });
+    assert.equal(r.status, 201);
+    const secondRequestId = r.data.request.id;
+
+    r = await api("POST", `/api/friends/requests/${secondRequestId}/accept`, {
+      token: state.aliceToken,
+    });
+    assert.equal(r.status, 404);
+    assert.equal(r.data.error.code, "request_not_found");
+
+    r = await api("POST", `/api/friends/requests/${secondRequestId}/accept`, {
+      token: state.bobToken,
+    });
+    assert.equal(r.status, 200);
+
+    r = await api("GET", "/api/friends", { token: state.aliceToken });
+    const aliceFriend = r.data.friends.find((item) => item.user.id === state.bobId);
+    assert.ok(aliceFriend);
+    assert.equal(aliceFriend.remark, null);
+    assert.equal(typeof aliceFriend.inVoice, "boolean");
+    r = await api("GET", "/api/friends", { token: state.bobToken });
+    assert.ok(r.data.friends.some((item) => item.user.id === state.aliceId));
+    r = await api("GET", `/api/users/${state.bobId}`, { token: state.aliceToken });
+    assert.equal(r.data.profile.relation, "friend");
+  });
+
+  await step("好友备注、分组与私聊已读", async () => {
+    let r = await api("POST", "/api/friend-groups", {
+      token: state.aliceToken,
+      body: { name: "战友" },
+    });
+    assert.equal(r.status, 201);
+    const groupId = r.data.group.id;
+    r = await api("POST", "/api/friend-groups", {
+      token: state.aliceToken,
+      body: { name: "战友" },
+    });
+    assert.equal(r.status, 409);
+    assert.equal(r.data.error.code, "friend_group_exists");
+
+    r = await api("PATCH", `/api/friends/${state.bobId}`, {
+      token: state.aliceToken,
+      body: { remark: " 鲍勃 ", groupId },
+    });
+    assert.equal(r.status, 200);
+    assert.equal(r.data.remark, "鲍勃");
+    assert.equal(r.data.groupId, groupId);
+
+    r = await api("GET", "/api/friends", { token: state.aliceToken });
+    const aliceFriend = r.data.friends.find((item) => item.user.id === state.bobId);
+    assert.equal(aliceFriend.remark, "鲍勃");
+    assert.equal(aliceFriend.groupId, groupId);
+    assert.ok(r.data.groups.some((group) => group.id === groupId));
+    r = await api("GET", "/api/friends", { token: state.bobToken });
+    const bobFriend = r.data.friends.find((item) => item.user.id === state.aliceId);
+    assert.equal(bobFriend.remark, null);
+    assert.equal(bobFriend.groupId, null);
+
+    r = await api("PATCH", `/api/friends/${state.bobId}`, {
+      token: state.aliceToken,
+      body: { groupId: "00000000-0000-0000-0000-000000000000" },
+    });
+    assert.equal(r.status, 400);
+
+    r = await api("POST", `/api/dms/${state.bobId}/messages`, {
+      token: state.aliceToken,
+      body: { content: "你好 Bob" },
+    });
+    assert.equal(r.status, 201);
+    const dmMessage = r.data.message;
+    assert.equal(dmMessage.senderId, state.aliceId);
+    assert.equal(dmMessage.content, "你好 Bob");
+    assert.ok(r.data.threadId);
+
+    r = await api("GET", "/api/dms", { token: state.bobToken });
+    let bobThread = r.data.threads.find((thread) => thread.peer.id === state.aliceId);
+    assert.ok(bobThread);
+    assert.equal(bobThread.stranger, false);
+    assert.equal(bobThread.isFriend, true);
+    assert.equal(bobThread.unreadCount, 1);
+    assert.equal(bobThread.lastMessage.content, "你好 Bob");
+    assert.equal(bobThread.peer.bio, "喜欢开黑");
+
+    r = await api("POST", `/api/dms/${state.aliceId}/read`, { token: state.bobToken });
+    assert.equal(r.status, 200);
+    assert.equal(typeof r.data.lastReadAt, "number");
+
+    r = await api("GET", `/api/dms/${state.bobId}/messages`, { token: state.aliceToken });
+    assert.equal(r.status, 200);
+    assert.equal(r.data.isFriend, true);
+    assert.equal(r.data.stranger, false);
+    assert.ok(r.data.peerReadAt >= dmMessage.createdAt);
+    assert.equal(r.data.messages.length, 1);
+
+    r = await api("GET", "/api/dms", { token: state.bobToken });
+    bobThread = r.data.threads.find((thread) => thread.peer.id === state.aliceId);
+    assert.equal(bobThread.unreadCount, 0);
+
+    r = await api("PATCH", "/api/auth/me/settings", {
+      token: state.bobToken,
+      body: { allowStrangerDm: false },
+    });
+    assert.equal(r.status, 200);
+    assert.deepEqual(r.data.settings, { allowStrangerDm: false, friendRequestPolicy: "1d" });
+
+    r = await api("POST", `/api/dms/${state.bobId}/messages`, {
+      token: state.carolToken,
+      body: { content: "陌生人消息" },
+    });
+    assert.equal(r.status, 403);
+    assert.equal(r.data.error.code, "dm_not_allowed");
+
+    r = await api("POST", `/api/dms/${state.aliceId}/messages`, {
+      token: state.carolToken,
+      body: { content: "陌生人消息" },
+    });
+    assert.equal(r.status, 403);
+    assert.equal(r.data.error.code, "dm_not_allowed");
+
+    r = await api("PATCH", "/api/auth/me/settings", {
+      token: state.aliceToken,
+      body: { allowStrangerDm: true },
+    });
+    assert.equal(r.status, 200);
+    assert.equal(r.data.settings.allowStrangerDm, true);
+    assert.equal(r.data.settings.friendRequestPolicy, "7d");
+
+    r = await api("POST", `/api/dms/${state.aliceId}/messages`, {
+      token: state.carolToken,
+      body: { content: "嗨，我是 Carol" },
+    });
+    assert.equal(r.status, 201);
+    r = await api("GET", "/api/dms", { token: state.aliceToken });
+    const carolThread = r.data.threads.find((thread) => thread.peer.id === state.carolId);
+    assert.ok(carolThread);
+    assert.equal(carolThread.stranger, true);
+    assert.equal(carolThread.isFriend, false);
+    assert.equal(carolThread.unreadCount, 1);
+    assert.equal(carolThread.lastMessage.content, "嗨，我是 Carol");
+
+    r = await api("GET", `/api/dms/${state.carolId}/messages`, { token: state.aliceToken });
+    assert.equal(r.data.stranger, true);
+    assert.equal(r.data.peerReadAt, null);
+    assert.equal(r.data.messages[0].content, "嗨，我是 Carol");
+
+    r = await api("POST", `/api/dms/${state.carolId}/read`, { token: state.aliceToken });
+    assert.equal(r.status, 200);
+    r = await api("GET", `/api/dms/${state.aliceId}/messages`, { token: state.carolToken });
+    assert.equal(r.data.peerReadAt, null);
+    assert.equal(r.data.isFriend, false);
+
+    r = await api("DELETE", `/api/friends/${state.bobId}`, { token: state.aliceToken });
+    assert.equal(r.status, 200);
+    r = await api("GET", "/api/friends", { token: state.aliceToken });
+    assert.equal(r.data.friends.some((item) => item.user.id === state.bobId), false);
+    r = await api("GET", "/api/friends", { token: state.bobToken });
+    assert.equal(r.data.friends.some((item) => item.user.id === state.aliceId), false);
+
+    r = await api("GET", `/api/dms/${state.bobId}/messages`, { token: state.aliceToken });
+    assert.equal(r.data.isFriend, false);
+    assert.equal(r.data.stranger, true);
+    assert.equal(r.data.peerReadAt, null);
+    assert.equal(r.data.messages[0].content, "你好 Bob");
+
+    r = await api("POST", `/api/dms/${state.bobId}/messages`, {
+      token: state.aliceToken,
+      body: { content: "删除好友后仍可私聊" },
+    });
+    assert.equal(r.status, 201);
+
+    r = await api("DELETE", `/api/friend-groups/${groupId}`, { token: state.aliceToken });
+    assert.equal(r.status, 200);
+    r = await api("GET", "/api/friends", { token: state.aliceToken });
+    assert.equal(r.data.groups.some((group) => group.id === groupId), false);
+  });
+
+  await step("私聊分页、校验与列表", async () => {
+    const base = `/api/dms/${state.aliceId}/messages`;
+    const sentIds = [];
+    for (const content of ["分页 1", "分页 2", "分页 3"]) {
+      const r = await api("POST", base, {
+        token: state.carolToken,
+        body: { content },
+      });
+      assert.equal(r.status, 201);
+      sentIds.push(r.data.message.id);
+    }
+
+    let r = await api("GET", `/api/dms/${state.carolId}/messages?limit=2`, {
+      token: state.aliceToken,
+    });
+    assert.equal(r.status, 200);
+    assert.equal(r.data.messages.length, 2);
+    assert.equal(r.data.hasMore, true);
+    assert.equal(r.data.messages[0].content, "分页 2");
+    assert.equal(r.data.messages[1].content, "分页 3");
+    assert.equal(r.data.nextCursor, sentIds[1]);
+
+    r = await api("GET", `/api/dms/${state.carolId}/messages?limit=2&before=${sentIds[1]}`, {
+      token: state.aliceToken,
+    });
+    assert.equal(r.data.messages.length, 2);
+    assert.equal(r.data.messages[0].content, "嗨，我是 Carol");
+    assert.equal(r.data.messages[1].content, "分页 1");
+    assert.equal(r.data.hasMore, false);
+    assert.equal(r.data.nextCursor, null);
+
+    r = await api("POST", base, {
+      token: state.carolToken,
+      body: { content: "分页 4" },
+    });
+    assert.equal(r.status, 201);
+    r = await api("GET", `/api/dms/${state.carolId}/messages?after=${sentIds[2]}`, {
+      token: state.aliceToken,
+    });
+    assert.equal(r.data.messages.length, 1);
+    assert.equal(r.data.messages[0].content, "分页 4");
+
+    r = await api("POST", base, { token: state.carolToken, body: { content: "   " } });
+    assert.equal(r.status, 400);
+    r = await api("POST", base, {
+      token: state.carolToken,
+      body: { content: "x".repeat(4001) },
+    });
+    assert.equal(r.status, 400);
+    r = await api("POST", `/api/dms/${state.carolId}/messages`, {
+      token: state.carolToken,
+      body: { content: "给自己" },
+    });
+    assert.equal(r.status, 400);
+    assert.equal(r.data.error.code, "invalid_target");
+    r = await api("POST", "/api/dms/00000000-0000-0000-0000-000000000000/messages", {
+      token: state.aliceToken,
+      body: { content: "给不存在的人" },
+    });
+    assert.equal(r.status, 404);
+    r = await api("GET", `/api/dms/${state.carolId}/messages?before=a&after=b`, {
+      token: state.aliceToken,
+    });
+    assert.equal(r.status, 400);
+
+    r = await api("GET", "/api/dms", { token: state.aliceToken });
+    const top = r.data.threads[0];
+    assert.equal(top.peer.id, state.carolId);
+    assert.equal(top.lastMessage.content, "分页 4");
+    assert.ok(top.unreadCount >= 4);
+    assert.equal(top.peerReadAt, null);
+  });
+
   await step("退出登录后令牌失效", async () => {
     let r = await api("POST", "/api/auth/logout", { token: state.bobToken });
     assert.equal(r.status, 200);

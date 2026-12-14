@@ -261,6 +261,15 @@ pub struct Member {
     pub in_voice: bool,
     #[serde(default)]
     pub status: String,
+    #[serde(default)]
+    pub muted_until: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct MuteMemberResponse {
+    #[serde(default)]
+    muted_until: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -923,6 +932,50 @@ impl ApiClient {
                 ),
                 Some(token),
                 Some(&payload),
+            )
+            .await?;
+        Ok(())
+    }
+
+    pub async fn mute_member(
+        &self,
+        token: &str,
+        group_id: &str,
+        user_id: &str,
+        duration_seconds: i64,
+    ) -> Result<Option<i64>, ApiError> {
+        let payload = serde_json::json!({ "durationSeconds": duration_seconds });
+        let response: MuteMemberResponse = self
+            .request(
+                Method::POST,
+                &format!(
+                    "/api/groups/{}/members/{}/mute",
+                    url_encode(group_id),
+                    url_encode(user_id)
+                ),
+                Some(token),
+                Some(&payload),
+            )
+            .await?;
+        Ok(response.muted_until)
+    }
+
+    pub async fn unmute_member(
+        &self,
+        token: &str,
+        group_id: &str,
+        user_id: &str,
+    ) -> Result<(), ApiError> {
+        let _: Value = self
+            .request(
+                Method::DELETE,
+                &format!(
+                    "/api/groups/{}/members/{}/mute",
+                    url_encode(group_id),
+                    url_encode(user_id)
+                ),
+                Some(token),
+                None,
             )
             .await?;
         Ok(())

@@ -180,6 +180,7 @@ export interface Member {
   joinedAt: number;
   inVoice?: boolean;
   status?: string;
+  mutedUntil?: number | null;
 }
 
 export interface GroupEvent {
@@ -402,6 +403,10 @@ export const api = {
     invoke<void>("member_remove", { groupId, userId }),
   setMemberRole: (groupId: string, userId: string, role: "admin" | "member") =>
     invoke<void>("member_set_role", { groupId, userId, role }),
+  muteMember: (groupId: string, userId: string, durationSeconds: number) =>
+    invoke<number | null>("member_mute", { groupId, userId, durationSeconds }),
+  unmuteMember: (groupId: string, userId: string) =>
+    invoke<void>("member_unmute", { groupId, userId }),
   channelRtcToken: (channelId: string) =>
     invoke<RtcToken>("channel_rtc_token", { channelId }),
   listMessages: (channelId: string, query: ListMessagesQuery = {}) =>

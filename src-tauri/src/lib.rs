@@ -88,6 +88,8 @@ pub fn run() {
             commands::groups_transfer,
             commands::member_remove,
             commands::member_set_role,
+            commands::member_mute,
+            commands::member_unmute,
             commands::channel_rtc_token,
             commands::voice_join,
             commands::voice_leave,

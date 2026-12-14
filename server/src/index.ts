@@ -408,13 +408,28 @@ async function getMembership(
   env: Env,
   groupId: string,
   userId: string,
-): Promise<{ role: Role } | null> {
+): Promise<{ role: Role; mutedUntil: number | null } | null> {
   const row = await env.DB.prepare(
-    "SELECT role FROM group_members WHERE group_id = ? AND user_id = ?",
+    "SELECT role, muted_until FROM group_members WHERE group_id = ? AND user_id = ?",
   )
     .bind(groupId, userId)
-    .first<{ role: Role }>();
-  return row ?? null;
+    .first<{ role: Role; muted_until: number | null }>();
+  return row ? { role: row.role, mutedUntil: row.muted_until ?? null } : null;
+}
+
+function activeMuteUntil(
+  membership: { mutedUntil: number | null } | null | undefined,
+  now = Date.now(),
+): number | null {
+  const mutedUntil = membership?.mutedUntil ?? null;
+  return mutedUntil !== null && mutedUntil > now ? mutedUntil : null;
+}
+
+function throwIfMuted(membership: { mutedUntil: number | null } | null | undefined): void {
+  const mutedUntil = activeMuteUntil(membership);
+  if (mutedUntil !== null) {
+    throw new HttpError(403, "muted", "你已被禁言，暂时无法发送消息或加入语音", { mutedUntil });
+  }
 }
 
 async function isBanned(env: Env, groupId: string, userId: string): Promise<boolean> {
@@ -430,7 +445,7 @@ async function requireMember(
   env: Env,
   groupId: string,
   userId: string,
-): Promise<{ role: Role; group: GroupRow }> {
+): Promise<{ role: Role; mutedUntil: number | null; group: GroupRow }> {
   const group = await env.DB.prepare(
     "SELECT id, name, description, visibility, owner_id, created_at, retention_days FROM groups WHERE id = ?",
   )
@@ -444,7 +459,7 @@ async function requireMember(
     // 非成员（包括被移除进入黑名单者）看不到群组存在
     throw new HttpError(404, "group_not_found", "群组不存在或你没有访问权限");
   }
-  return { role: membership.role, group };
+  return { role: membership.role, mutedUntil: membership.mutedUntil, group };
 }
 
 function requireManager(role: Role): void {
@@ -628,7 +643,7 @@ async function requireChannel(
   env: Env,
   channelId: string,
   userId: string,
-): Promise<{ channel: ChannelRow; role: Role; group: GroupRow }> {
+): Promise<{ channel: ChannelRow; role: Role; mutedUntil: number | null; group: GroupRow }> {
   const channel = await env.DB.prepare(
     "SELECT id, group_id, name FROM channels WHERE id = ?",
   )
@@ -889,7 +904,8 @@ async function handleSendMessage(
   channelId: string,
 ): Promise<Response> {
   const auth = await authenticate(request, env);
-  const { channel } = await requireChannel(env, channelId, auth.user.id);
+  const { channel, mutedUntil } = await requireChannel(env, channelId, auth.user.id);
+  throwIfMuted({ mutedUntil });
   await applyGroupRetention(env, channel.group_id);
 
   let content = "";
@@ -1374,7 +1390,7 @@ async function handleGetGroup(request: Request, env: Env, groupId: string): Prom
       .bind(groupId)
       .all<{ id: string; name: string; created_at: number }>(),
     env.DB.prepare(
-      `SELECT u.id, u.username, u.display_name, gm.role, gm.joined_at,
+      `SELECT u.id, u.username, u.display_name, gm.role, gm.joined_at, gm.muted_until,
               EXISTS (SELECT 1 FROM voice_sessions vs
                        WHERE vs.user_id = u.id AND vs.expires_at > ?) AS in_voice,
               up.status AS presence_status, up.voice_visible AS voice_visible, up.last_seen_at AS last_seen_at
@@ -1391,6 +1407,7 @@ async function handleGetGroup(request: Request, env: Env, groupId: string): Prom
         display_name: string;
         role: Role;
         joined_at: number;
+        muted_until: number | null;
         in_voice: number;
         presence_status: PresenceStatus | null;
         voice_visible: number | null;
@@ -1431,6 +1448,8 @@ async function handleGetGroup(request: Request, env: Env, groupId: string): Prom
       displayName: member.display_name,
       role: member.role,
       joinedAt: member.joined_at,
+      mutedUntil:
+        member.muted_until !== null && member.muted_until > now ? member.muted_until : null,
       inVoice:
         Boolean(member.in_voice) && (member.voice_visible === null || Boolean(member.voice_visible)),
       status: visiblePresenceStatus(
@@ -1495,7 +1514,8 @@ async function handleCreateRtcToken(
   if (!channel) {
     throw new HttpError(404, "channel_not_found", "频道不存在或你没有访问权限");
   }
-  await requireMember(env, channel.group_id, auth.user.id);
+  const membership = await requireMember(env, channel.group_id, auth.user.id);
+  throwIfMuted(membership);
 
   const appId = (env.AGORA_APP_ID ?? "").trim();
   const appCertificate = (env.AGORA_APP_CERTIFICATE ?? "").trim();
@@ -1603,6 +1623,13 @@ async function handleVoiceState(
       .bind(channel.group_id, auth.user.id)
       .run();
     throw new HttpError(403, "voice_revoked", "你已失去该群组的语音权限");
+  }
+  const mutedUntil = activeMuteUntil(membership);
+  if (mutedUntil !== null) {
+    await env.DB.prepare("DELETE FROM voice_sessions WHERE group_id = ? AND user_id = ?")
+      .bind(channel.group_id, auth.user.id)
+      .run();
+    throw new HttpError(403, "muted", "你已被禁言，已离开语音", { mutedUntil });
   }
   const leaseId = (url.searchParams.get("leaseId") ?? "").trim();
   if (!leaseId) {
@@ -1929,6 +1956,79 @@ async function handleSetMemberRole(
     .bind(nextRole, groupId, targetUserId)
     .run();
   return json({ ok: true, role: nextRole });
+}
+
+const MUTE_DURATIONS = new Set([3600, 86400, 604800]);
+
+async function handleMuteMember(
+  request: Request,
+  env: Env,
+  groupId: string,
+  targetUserId: string,
+): Promise<Response> {
+  const auth = await authenticate(request, env);
+  const { role } = await requireMember(env, groupId, auth.user.id);
+  requireManager(role);
+  if (targetUserId === auth.user.id) {
+    throw new HttpError(400, "validation_error", "不能禁言自己");
+  }
+  const target = await getMembership(env, groupId, targetUserId);
+  if (!target) {
+    throw new HttpError(404, "member_not_found", "目标用户不是群组成员");
+  }
+  if (target.role === "owner") {
+    throw new HttpError(403, "cannot_mute_owner", "不能禁言群主");
+  }
+  if (role === "admin" && target.role === "admin") {
+    throw new HttpError(403, "forbidden", "管理员不能禁言其他管理员");
+  }
+  const body = await readJson(request);
+  const durationSeconds = body.durationSeconds;
+  if (
+    typeof durationSeconds !== "number" ||
+    !Number.isInteger(durationSeconds) ||
+    !MUTE_DURATIONS.has(durationSeconds)
+  ) {
+    throw new HttpError(400, "validation_error", "禁言时长只能是 1 小时、24 小时或 7 天");
+  }
+  const mutedUntil = Date.now() + durationSeconds * 1000;
+  await env.DB.batch([
+    env.DB.prepare(
+      "UPDATE group_members SET muted_until = ? WHERE group_id = ? AND user_id = ?",
+    ).bind(mutedUntil, groupId, targetUserId),
+    env.DB.prepare("DELETE FROM voice_sessions WHERE group_id = ? AND user_id = ?").bind(
+      groupId,
+      targetUserId,
+    ),
+  ]);
+  return json({ ok: true, mutedUntil });
+}
+
+async function handleUnmuteMember(
+  request: Request,
+  env: Env,
+  groupId: string,
+  targetUserId: string,
+): Promise<Response> {
+  const auth = await authenticate(request, env);
+  const { role } = await requireMember(env, groupId, auth.user.id);
+  requireManager(role);
+  const target = await getMembership(env, groupId, targetUserId);
+  if (!target) {
+    throw new HttpError(404, "member_not_found", "目标用户不是群组成员");
+  }
+  if (target.role === "owner") {
+    throw new HttpError(403, "cannot_mute_owner", "不能操作群主的禁言状态");
+  }
+  if (role === "admin" && target.role === "admin") {
+    throw new HttpError(403, "forbidden", "管理员不能操作其他管理员");
+  }
+  await env.DB.prepare(
+    "UPDATE group_members SET muted_until = NULL WHERE group_id = ? AND user_id = ?",
+  )
+    .bind(groupId, targetUserId)
+    .run();
+  return json({ ok: true, mutedUntil: null });
 }
 
 // ---------------------------------------------------------------------------
@@ -3080,6 +3180,14 @@ async function route(request: Request, env: Env): Promise<Response> {
       method === "POST"
     ) {
       return handleSetMemberRole(request, env, segments[2], segments[4]);
+    }
+    if (segments.length === 6 && segments[3] === "members" && segments[5] === "mute") {
+      if (method === "POST") {
+        return handleMuteMember(request, env, segments[2], segments[4]);
+      }
+      if (method === "DELETE") {
+        return handleUnmuteMember(request, env, segments[2], segments[4]);
+      }
     }
   }
 

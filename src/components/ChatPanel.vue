@@ -58,6 +58,8 @@ const pendingFiles = ref<File[]>([]);
 const sending = ref(false);
 const sendingError = ref<string | null>(null);
 const downloadBusyId = ref<string | null>(null);
+const now = ref(Date.now());
+let clockTimer: ReturnType<typeof setInterval> | null = null;
 
 const searchOpen = ref(false);
 const filterQ = ref("");
@@ -73,6 +75,30 @@ let flashTimer: ReturnType<typeof setTimeout> | null = null;
 const filterActive = computed(
   () => !!(filterQ.value.trim() || filterAuthor.value || filterFrom.value || filterTo.value),
 );
+
+const selfMutedUntil = computed(() => {
+  const self = props.members.find((member) => member.id === props.user.id);
+  return typeof self?.mutedUntil === "number" ? self.mutedUntil : null;
+});
+const selfMuted = computed(
+  () => selfMutedUntil.value !== null && selfMutedUntil.value > now.value,
+);
+const muteRemaining = computed(() =>
+  formatMuteWait((selfMutedUntil.value ?? 0) - now.value),
+);
+
+function formatMuteWait(ms: number): string {
+  if (ms <= 0) return "0 秒";
+  const total = Math.ceil(ms / 1000);
+  const days = Math.floor(total / 86400);
+  const hours = Math.floor((total % 86400) / 3600);
+  const minutes = Math.floor((total % 3600) / 60);
+  const seconds = total % 60;
+  if (days > 0) return `${days} 天 ${hours} 小时 ${minutes} 分钟`;
+  if (hours > 0) return `${hours} 小时 ${minutes} 分钟 ${seconds} 秒`;
+  if (minutes > 0) return `${minutes} 分 ${seconds} 秒`;
+  return `${seconds} 秒`;
+}
 
 interface RenderItem {
   key: string;
@@ -379,6 +405,10 @@ function onComposerKeydown(event: KeyboardEvent) {
 async function submit() {
   if (sending.value) return;
   sendingError.value = null;
+  if (selfMuted.value) {
+    sendingError.value = "你已被禁言，暂时无法发送消息";
+    return;
+  }
   const content = draft.value.trim();
   if (!content && pendingFiles.value.length === 0) return;
   if (content.length > config.value.messageMaxChars) {
@@ -510,12 +540,16 @@ onMounted(async () => {
     // 配置读取失败时沿用默认上限
   }
   pollTimer = setInterval(() => void pollOnce(), POLL_INTERVAL_MS);
+  clockTimer = setInterval(() => {
+    if (selfMutedUntil.value !== null) now.value = Date.now();
+  }, 1000);
 });
 
 onBeforeUnmount(() => {
   loadSeq += 1;
   if (pollTimer) clearInterval(pollTimer);
   if (flashTimer) clearTimeout(flashTimer);
+  if (clockTimer) clearInterval(clockTimer);
 });
 </script>
 
@@ -680,6 +714,10 @@ onBeforeUnmount(() => {
     </button>
 
     <footer class="chat-composer">
+      <p v-if="selfMuted" class="chat-muted-banner" role="status">
+        <Icon name="mic-off" :size="14" />
+        <span>你已被禁言，暂时无法发送消息或加入语音 · 剩余 {{ muteRemaining }}</span>
+      </p>
       <div v-if="replyTarget" class="chat-reply-bar">
         <span>
           回复
@@ -710,7 +748,7 @@ onBeforeUnmount(() => {
           type="button"
           title="添加附件"
           aria-label="添加附件"
-          :disabled="sending"
+          :disabled="sending || selfMuted"
           @click="fileInput?.click()"
         >
           <Icon name="plus" :size="18" />
@@ -729,16 +767,16 @@ onBeforeUnmount(() => {
           v-model="draft"
           rows="1"
           :maxlength="config.messageMaxChars"
-          :placeholder="`发消息到 #${channelName}`"
-          :disabled="sending"
+          :placeholder="selfMuted ? '你已被禁言，暂时无法发送消息' : `发消息到 #${channelName}`"
+          :disabled="sending || selfMuted"
           @input="resizeComposer"
           @keydown="onComposerKeydown"
         ></textarea>
         <button
           class="chat-send-btn"
           type="button"
-          :disabled="sending || (!draft.trim() && pendingFiles.length === 0)"
-          :title="sending ? '发送中…' : '发送消息'"
+          :disabled="sending || selfMuted || (!draft.trim() && pendingFiles.length === 0)"
+          :title="selfMuted ? '你已被禁言，暂时无法发送消息' : sending ? '发送中…' : '发送消息'"
           aria-label="发送消息"
           @click="submit"
         >

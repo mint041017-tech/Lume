@@ -767,6 +767,34 @@ pub async fn member_set_role(
 }
 
 #[tauri::command]
+pub async fn member_mute(
+    state: State<'_, AppState>,
+    group_id: String,
+    user_id: String,
+    duration_seconds: i64,
+) -> Result<Option<i64>, ApiError> {
+    state
+        .with_token(|api, token| async move {
+            api.mute_member(&token, &group_id, &user_id, duration_seconds)
+                .await
+        })
+        .await
+}
+
+#[tauri::command]
+pub async fn member_unmute(
+    state: State<'_, AppState>,
+    group_id: String,
+    user_id: String,
+) -> Result<(), ApiError> {
+    state
+        .with_token(|api, token| async move {
+            api.unmute_member(&token, &group_id, &user_id).await
+        })
+        .await
+}
+
+#[tauri::command]
 pub async fn channel_rtc_token(
     state: State<'_, AppState>,
     channel_id: String,
@@ -977,6 +1005,7 @@ pub(crate) fn spawn_voice_lease_monitor(
             Err(error) => {
                 let (message, kind) = match error.code.as_str() {
                     "voice_revoked" => ("你已不在该群组中，语音连接已断开", "voiceLeaseEnded"),
+                    "muted" => ("你已被禁言，语音连接已断开", "voiceLeaseEnded"),
                     "unauthorized" => ("登录状态已失效，请重新登录", "unauthorized"),
                     _ => continue,
                 };

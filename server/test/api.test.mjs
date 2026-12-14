@@ -1342,6 +1342,117 @@ async function main() {
     assert.equal(top.peerReadAt, null);
   });
 
+  await step("群组禁言：权限、即时移出语音与消息/语音拦截", async () => {
+    const groupId = state.chatGroupId;
+    const channelId = state.chatChannelId;
+    const memberPath = `/api/groups/${groupId}/members/${state.chatMemberId}/mute`;
+
+    // 普通成员不能禁言
+    let r = await api("POST", `/api/groups/${groupId}/members/${state.chatOwnerId}/mute`, {
+      token: state.chatMemberToken,
+      body: { durationSeconds: 3600 },
+    });
+    assert.equal(r.status, 403);
+    assert.equal(r.data.error.code, "forbidden");
+
+    // 目标成员先进入语音
+    r = await api("POST", `/api/channels/${channelId}/token`, {
+      token: state.chatMemberToken,
+    });
+    assert.equal(r.status, 200, JSON.stringify(r.data));
+    const leaseId = r.data.rtc.leaseId;
+    assert.ok(leaseId);
+
+    // 非法时长
+    for (const durationSeconds of [0, 3601, "3600"]) {
+      r = await api("POST", memberPath, {
+        token: state.chatOwnerToken,
+        body: { durationSeconds },
+      });
+      assert.equal(r.status, 400);
+      assert.equal(r.data.error.code, "validation_error");
+    }
+
+    // 群主禁言普通成员 1 小时
+    const before = Date.now();
+    r = await api("POST", memberPath, {
+      token: state.chatOwnerToken,
+      body: { durationSeconds: 3600 },
+    });
+    assert.equal(r.status, 200, JSON.stringify(r.data));
+    assert.ok(r.data.mutedUntil >= before + 3600 * 1000 - 1000);
+    assert.ok(r.data.mutedUntil <= Date.now() + 3600 * 1000 + 1000);
+    const mutedUntil = r.data.mutedUntil;
+
+    // 群详情展示禁言截止时间；已过期的空值不显示
+    r = await api("GET", `/api/groups/${groupId}`, { token: state.chatOwnerToken });
+    assert.equal(r.status, 200);
+    const mutedMember = r.data.members.find((m) => m.id === state.chatMemberId);
+    assert.equal(mutedMember.mutedUntil, mutedUntil);
+    const ownerMember = r.data.members.find((m) => m.id === state.chatOwnerId);
+    assert.equal(ownerMember.mutedUntil, null);
+
+    // 禁言后不能发消息，也不可重新申请语音 Token
+    r = await api("POST", `/api/channels/${channelId}/messages`, {
+      token: state.chatMemberToken,
+      body: { content: "禁言中发消息" },
+    });
+    assert.equal(r.status, 403);
+    assert.equal(r.data.error.code, "muted");
+    assert.equal(r.data.error.mutedUntil, mutedUntil);
+    r = await api("POST", `/api/channels/${channelId}/token`, {
+      token: state.chatMemberToken,
+    });
+    assert.equal(r.status, 403);
+    assert.equal(r.data.error.code, "muted");
+
+    // 旧语音租约已立即失效
+    r = await api(
+      "GET",
+      `/api/channels/${channelId}/voice/state?leaseId=${leaseId}`,
+      { token: state.chatMemberToken },
+    );
+    assert.equal(r.status, 403);
+    assert.equal(r.data.error.code, "muted");
+
+    // 群主不能被禁言，管理员不能禁言其他管理员
+    r = await api("POST", `/api/groups/${groupId}/members/${state.chatOwnerId}/mute`, {
+      token: state.chatOwnerToken,
+      body: { durationSeconds: 3600 },
+    });
+    assert.equal(r.status, 400);
+    r = await api("POST", `/api/groups/${groupId}/members/${state.chatMemberId}/role`, {
+      token: state.chatOwnerToken,
+      body: { role: "admin" },
+    });
+    assert.equal(r.status, 200);
+    r = await api("POST", `/api/groups/${groupId}/members/${state.chatOwnerId}/mute`, {
+      token: state.chatMemberToken,
+      body: { durationSeconds: 3600 },
+    });
+    assert.equal(r.status, 403);
+    assert.equal(r.data.error.code, "cannot_mute_owner");
+
+    // 解除禁言后可正常发消息与加入语音
+    r = await api("DELETE", memberPath, { token: state.chatOwnerToken });
+    assert.equal(r.status, 200);
+    assert.equal(r.data.mutedUntil, null);
+    r = await api("GET", `/api/groups/${groupId}`, { token: state.chatOwnerToken });
+    assert.equal(
+      r.data.members.find((m) => m.id === state.chatMemberId).mutedUntil,
+      null,
+    );
+    r = await api("POST", `/api/channels/${channelId}/messages`, {
+      token: state.chatMemberToken,
+      body: { content: "解除禁言后发言" },
+    });
+    assert.equal(r.status, 201);
+    r = await api("POST", `/api/channels/${channelId}/token`, {
+      token: state.chatMemberToken,
+    });
+    assert.equal(r.status, 200);
+  });
+
   await step("退出登录后令牌失效", async () => {
     let r = await api("POST", "/api/auth/logout", { token: state.bobToken });
     assert.equal(r.status, 200);

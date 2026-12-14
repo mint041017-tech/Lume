@@ -1,7 +1,7 @@
 # Lume 设计概览与实现交接
 
 > 完整决策见 `docs/project-memory.md`。本文面向接手实现的 Agent，只给出总体结构、模块边界与阅读顺序。
-> 当前状态：**实现阶段（2026-12-15）**。第 1 步工程骨架、第 2 步账号/群组闭环、在线状态（四种状态、隐身/勿扰、隐藏“语音中”）、第 2.5 步好友与私聊（含桌面独立私聊窗口）、第 4 步语音会话租约（服务端 + 客户端）与第 7 步文字聊天与文件已完成并验证；第 3 步「Agora 语音闭环」进行中：Token 签发、Windows 与 Android 原生 Agora SDK 适配、Android 前台服务与 Discord 风格前端界面已落地，两端均通过测试向量端到端验证到 Agora 返回 110，真实双向通话等待真实 Agora 凭据。
+> 当前状态：**实现阶段（2026-12-15）**。第 1 步工程骨架、第 2 步账号/群组闭环、在线状态（四种状态、隐身/勿扰、隐藏“语音中”）、群组禁言（§2.4）、第 2.5 步好友与私聊（含桌面独立私聊窗口）、第 4 步语音会话租约（服务端 + 客户端）与第 7 步文字聊天与文件已完成并验证；第 3 步「Agora 语音闭环」进行中：Token 签发、Windows 与 Android 原生 Agora SDK 适配、Android 前台服务与 Discord 风格前端界面已落地，两端均通过测试向量端到端验证到 Agora 返回 110，真实双向通话等待真实 Agora 凭据。
 >
 > **UI 与交互基线（2026-12-15 用户确认）**：界面布局和操作逻辑尽可能对齐 Discord：最左群组图标栏、频道侧栏、主内容区、右侧成员列表，语音频道下展示语音成员与加入入口，底部语音状态条提供静音/离开等控制。
 
@@ -62,7 +62,7 @@ Agora RTC
 
 - 前端：`src/App.vue`（会话恢复、群组工作台、语音事件与租约事件处理、Toast）；`src/components/AuthScreen.vue`、`GroupRail.vue`（最左群组图标栏）、`ChannelSidebar.vue`（频道列表、语音参与者、底部语音/用户面板）、`GroupPanel.vue`（主内容区、语音舞台、成员列表与邀请/建群/退出/转让/管理弹窗）、`CreateGroupDialog.vue`、`JoinGroupDialog.vue`、`Modal.vue`、`Icon.vue`；`src/discord.css`（Discord 风格视觉与移动端单列/成员抽屉布局）；`src/lib/api.ts`（全部 Tauri Command 封装、类型与错误归一化）、`src/lib/voice.ts`（语音命令封装）。旧 `GroupSidebar.vue`、`VoiceDock.vue` 已移除。
 - 客户端核心：`src-tauri/src/api.rs`（reqwest API 客户端，按平台选择 `LUME_API_BASE`，Android 默认 `http://10.0.2.2:8787`）；`src-tauri/src/commands.rs`（会话持久化到 app data 的 `session.json`、全部命令与语音事件/续签）；`src-tauri/src/agora/{mod.rs,native.rs,android.rs}`（统一事件协议、Windows 与 Android 后端）、`src-tauri/native/{include/lume_agora.h,src/lume_agora.cpp}`（Agora Windows SDK 适配）；`src-tauri/src/lib.rs`（状态注入与命令注册）。
-- 后端：`server/src/index.ts`（Worker 路由）、`server/migrations/0001_init.sql`（users/sessions/groups/group_members/channels/invite_links/group_events/bans 等表）、`server/migrations/0002_voice_sessions.sql`（voice_sessions 表）、`server/migrations/0003_chat.sql`（messages 扩展 reply_to_id/expired_at 与游标索引、attachments 表）、`server/test/api.test.mjs`（当前 23 步集成测试，含语音会话租约、聊天与附件、保留期限、好友/私聊与在线状态）。
+- 后端：`server/src/index.ts`（Worker 路由）、`server/migrations/0001_init.sql`（users/sessions/groups/group_members/channels/invite_links/group_events/bans 等表）、`server/migrations/0002_voice_sessions.sql`（voice_sessions 表）、`server/migrations/0003_chat.sql`（messages 扩展 reply_to_id/expired_at 与游标索引、attachments 表）、`server/migrations/0006_moderation.sql`（group_members.muted_until 与索引）、`server/test/api.test.mjs`（当前 24 步集成测试，含语音会话租约、聊天与附件、保留期限、好友/私聊、在线状态与群组禁言）。
 - 约定：API `/api` 前缀；错误体 `{ error: { code, message, ... } }`；群主不能直接退出，必须先转让；被移除成员进入黑名单；每用户最多加入 100 个群组，超限返回最不活跃群组列表；普通成员与管理员都可生成一次性入群链接。
 
 ### 第 2.5 步好友与私聊已落地部分（2026-12-15）
@@ -113,6 +113,14 @@ Agora RTC
 - 验证：`server/test/api.test.mjs` 扩展至 23 步通过；`pnpm build`、`cargo test`（6 项）、`cargo check` 通过；Windows 桌面端经 CDP 实测在线→空闲→隐身切换、语音可见性开关、好友列表显示对方“勿扰”、私聊窗口头部显示对方状态；Android x86_64 模拟器安装 debug APK 实测用户面板状态显示、状态菜单弹出与切换空闲正常。
 - 已知限制：勿扰的通知屏蔽、每台设备本地关闭勿扰同步尚未实现（当前无通知系统）；空闲目前为手动状态，无操作超时自动判定未实现；在线超时判定依赖 5 分钟窗口。
 
+### 群组禁言（§2.4，2026-12-15）
+
+- 服务端：`server/migrations/0006_moderation.sql` 为 `group_members` 增加 `muted_until`（毫秒时间戳，空为未禁言）与 `idx_group_members_muted`；`POST /api/groups/:id/members/:userId/mute`（body `{ durationSeconds }`，仅接受数字 3600/86400/604800）与 `DELETE` 同路径解除禁言，要求操作者为群主/管理员且按角色校验（管理员不可禁言群主，群主不可被禁言，管理员只能管理普通成员）；成员 DTO 返回 `mutedUntil`。禁言期间发送消息、申请语音 Token、带租约查询 `voice/state` 均返回 403 `muted`（含 `mutedUntil`）；带租约查询被禁言时同时删除该语音租约。
+- 客户端 Rust：`api.rs` 的 `Member.muted_until`、`mute_member` / `unmute_member`；`commands.rs` 与 `lib.rs` 注册 `member_mute` / `member_unmute`；语音租约监控把 `muted` 映射为 `voiceLeaseEnded`（“你已被禁言，语音连接已断开”）。
+- 前端：`GroupPanel.vue` 成员状态行展示“禁言中 · 剩余 …”，成员操作菜单提供“禁言 1 小时 / 24 小时 / 7 天”或“解除禁言”，本人被禁言时“加入语音”按钮禁用并显示“禁言中”；`ChatPanel.vue` 在输入区上方显示禁言横幅与剩余时间并禁用附件、输入框和发送；`App.vue` 在进入被禁言状态或禁言到期时弹出私下 Toast 并静默刷新群组详情；`discord.css` 增加对应样式，无悬停设备常显成员操作入口。
+- 验证：服务端 24 步集成测试、`pnpm build`、`cargo check`、`cargo test`（6 项）通过；Windows 桌面端 CDP 实测群主禁言/解除禁言与被禁言成员视图，Android x86_64 模拟器实测成员禁言标记、成员操作菜单、被禁言成员登录提示、语音按钮禁用与输入区禁言提示。
+- 已知未完成：群组解散预告与本地归档、举报与处理记录（警告/无需处理/处理备注）；角色权限/禁言完整规则见 `docs/project-memory.md` 第 2.4 节。
+
 ## 6. 实现前必须先读
 
 1. `docs/project-memory.md` 第 2 节（已确认产品决策）。
@@ -122,6 +130,6 @@ Agora RTC
 
 ## 7. 第一件事
 
-第 2 步**账号与群组闭环**、在线状态（四种状态、隐身/勿扰、隐藏“语音中”）、第 2.5 步**好友与私聊**（含桌面独立私聊窗口）、第 4 步语音会话租约的**服务端 + 客户端逻辑**与第 7 步**文字聊天与文件**已完成；第 3 步 Windows 与 Android 侧均已接入 Agora SDK 并完成失败路径端到端验证；Discord 风格界面改版已在桌面端与 Android 模拟器验证。下一步按第 5 节顺序继续第 3 步：需要真实的 Agora App ID 与 App Certificate 验证 Windows↔Android 同频道双向通话、延迟/音质与掉线重连，以及 Android 后台保活与真实语音会话中的租约替换/权限撤销推送；通过后进入第 5 步屏幕分享闭环。
+第 2 步**账号与群组闭环**、在线状态（四种状态、隐身/勿扰、隐藏“语音中”）、**群组禁言**（§2.4 固定时长禁言、权限校验与语音/消息拦截）、第 2.5 步**好友与私聊**（含桌面独立私聊窗口）、第 4 步语音会话租约的**服务端 + 客户端逻辑**与第 7 步**文字聊天与文件**已完成；第 3 步 Windows 与 Android 侧均已接入 Agora SDK 并完成失败路径端到端验证；Discord 风格界面改版已在桌面端与 Android 模拟器验证。下一步按第 5 节顺序继续第 3 步：需要真实的 Agora App ID 与 App Certificate 验证 Windows↔Android 同频道双向通话、延迟/音质与掉线重连，以及 Android 后台保活与真实语音会话中的租约替换/权限撤销推送；通过后进入第 5 步屏幕分享闭环。
 
 第 3 步需要真实的 Agora App ID 与 App Certificate（用于 Cloudflare 本地签发 Token）。当前工程与文档中未提供凭据，开始前需由用户提供或确认测试项目；不要用占位凭据假装完成语音验证。

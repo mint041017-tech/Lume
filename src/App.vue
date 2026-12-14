@@ -70,6 +70,8 @@ let toastSeq = 0;
 let friendsTimer: ReturnType<typeof setInterval> | null = null;
 let friendsRefreshing = false;
 let presenceTimer: ReturnType<typeof setInterval> | null = null;
+let selfMuteTimer: ReturnType<typeof setTimeout> | null = null;
+let knownMuteUntil: number | null = null;
 
 const dmUnread = computed(() =>
   dmThreads.value.reduce((total, thread) => total + thread.unreadCount, 0),
@@ -388,6 +390,42 @@ function clearSessionState() {
   settings.value = null;
   presence.value = null;
   stopPresenceHeartbeat();
+  resetSelfMuteTracking();
+}
+
+function resetSelfMuteTracking() {
+  if (selfMuteTimer) {
+    clearTimeout(selfMuteTimer);
+    selfMuteTimer = null;
+  }
+  knownMuteUntil = null;
+}
+
+function syncSelfMute() {
+  const selfMember = detail.value?.members.find((member) => member.id === user.value?.id);
+  const raw = selfMember?.mutedUntil ?? null;
+  const active = typeof raw === "number" && raw > Date.now() ? raw : null;
+  if (active === knownMuteUntil) return;
+  if (selfMuteTimer) {
+    clearTimeout(selfMuteTimer);
+    selfMuteTimer = null;
+  }
+  const previous = knownMuteUntil;
+  knownMuteUntil = active;
+  if (active !== null) {
+    pushToast("你已被禁言，暂时无法发送消息和加入语音", "bad");
+    selfMuteTimer = setTimeout(() => {
+      selfMuteTimer = null;
+      if (knownMuteUntil !== active) return;
+      knownMuteUntil = null;
+      pushToast("你的禁言已解除，可以正常发送消息和加入语音了", "ok");
+      if (activeSection.value === "groups" && selectedId.value) {
+        void loadDetail(selectedId.value, true);
+      }
+    }, Math.max(0, active - Date.now()) + 250);
+  } else if (previous !== null) {
+    pushToast("你的禁言已解除，可以正常发送消息和加入语音了", "ok");
+  }
 }
 
 function handleUnauthorized() {
@@ -397,13 +435,17 @@ function handleUnauthorized() {
 
 async function loadDetail(groupId: string, quiet = false) {
   if (!quiet) {
-    if (detail.value?.group.id !== groupId) selectedChannelId.value = null;
+    if (detail.value?.group.id !== groupId) {
+      selectedChannelId.value = null;
+      resetSelfMuteTracking();
+    }
     detailLoading.value = true;
     detail.value = null;
   }
   try {
     detail.value = await api.groupDetail(groupId);
     ensureSelectedChannel();
+    syncSelfMute();
   } catch (error) {
     const normalized = normalizeError(error);
     if (normalized.code === "unauthorized") {
@@ -676,6 +718,7 @@ async function handleLeft() {
   selectedChannelId.value = null;
   mobileView.value = "channels";
   detail.value = null;
+  resetSelfMuteTracking();
   await loadGroups();
 }
 
@@ -685,6 +728,7 @@ async function handleAuthenticated(nextUser: User) {
   selectedChannelId.value = null;
   mobileView.value = "channels";
   detail.value = null;
+  resetSelfMuteTracking();
   activeSection.value = "groups";
   friends.value = null;
   dmThreads.value = [];

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, ref, watch } from "vue";
+import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import {
   api,
   copyText,
@@ -70,9 +70,16 @@ const retentionBusy = ref(false);
 
 const memberMenuId = ref<string | null>(null);
 const mobileMembersOpen = ref(false);
+const now = ref(Date.now());
+const MUTE_OPTIONS = [
+  { duration: 3600, label: "1 小时" },
+  { duration: 86400, label: "24 小时" },
+  { duration: 604800, label: "7 天" },
+] as const;
 
 let confirmTimer: ReturnType<typeof setTimeout> | null = null;
 let copiedTimer: ReturnType<typeof setTimeout> | null = null;
+let clockTimer: ReturnType<typeof setInterval> | null = null;
 
 function resetLocal() {
   actionError.value = null;
@@ -106,6 +113,13 @@ watch(
 onBeforeUnmount(() => {
   if (confirmTimer) clearTimeout(confirmTimer);
   if (copiedTimer) clearTimeout(copiedTimer);
+  if (clockTimer) clearInterval(clockTimer);
+});
+
+onMounted(() => {
+  clockTimer = setInterval(() => {
+    now.value = Date.now();
+  }, 15000);
 });
 
 const group = computed(() => props.detail?.group ?? null);
@@ -148,6 +162,10 @@ const memberSections = computed(() => [
   { key: "admin", title: "管理员", list: adminMembers.value },
   { key: "member", title: "成员", list: plainMembers.value },
 ]);
+const selfMuted = computed(() => {
+  const self = props.detail?.members.find((member) => member.id === props.user.id);
+  return typeof self?.mutedUntil === "number" && self.mutedUntil > now.value;
+});
 
 interface EventView {
   id: string;
@@ -226,6 +244,26 @@ function canOpenMenu(member: Member): boolean {
     canChangeRole(member) ||
     canTransfer(member)
   );
+}
+
+function isMuted(member: Member): boolean {
+  return typeof member.mutedUntil === "number" && member.mutedUntil > now.value;
+}
+
+function muteRemaining(until: number | null | undefined): string {
+  if (typeof until !== "number") return "";
+  const ms = until - now.value;
+  if (ms <= 0) return "";
+  const totalMinutes = Math.max(1, Math.round(ms / 60000));
+  if (totalMinutes < 60) return `${totalMinutes} 分钟`;
+  const totalHours = Math.floor(totalMinutes / 60);
+  const minutes = totalMinutes % 60;
+  if (totalHours < 24) {
+    return minutes > 0 ? `${totalHours} 小时 ${minutes} 分钟` : `${totalHours} 小时`;
+  }
+  const days = Math.floor(totalHours / 24);
+  const hours = totalHours % 24;
+  return hours > 0 ? `${days} 天 ${hours} 小时` : `${days} 天`;
 }
 
 function toggleMemberMenu(member: Member) {
@@ -378,6 +416,39 @@ async function transferOwnership(member: Member) {
     emit("refresh");
   } catch (error) {
     fail(error, "转让群主失败");
+  } finally {
+    busy.value = false;
+  }
+}
+
+async function muteMember(member: Member, durationSeconds: number) {
+  if (!group.value || busy.value) return;
+  const option = MUTE_OPTIONS.find((item) => item.duration === durationSeconds);
+  busy.value = true;
+  clearActionError();
+  try {
+    await api.muteMember(group.value.id, member.id, durationSeconds);
+    memberMenuId.value = null;
+    emit("toast", `已将 ${member.displayName} 禁言 ${option?.label ?? ""}`.trim(), "ok");
+    emit("refresh");
+  } catch (error) {
+    fail(error, "禁言成员失败");
+  } finally {
+    busy.value = false;
+  }
+}
+
+async function unmuteMember(member: Member) {
+  if (!group.value || busy.value) return;
+  busy.value = true;
+  clearActionError();
+  try {
+    await api.unmuteMember(group.value.id, member.id);
+    memberMenuId.value = null;
+    emit("toast", `已解除 ${member.displayName} 的禁言`, "ok");
+    emit("refresh");
+  } catch (error) {
+    fail(error, "解除禁言失败");
   } finally {
     busy.value = false;
   }
@@ -625,11 +696,12 @@ defineExpose({ openInvite, openCreateChannel, requestLeave });
               <button
                 class="dc-btn-primary"
                 type="button"
-                :disabled="voiceJoiningChannelId !== null"
+                :disabled="voiceJoiningChannelId !== null || selfMuted"
+                :title="selfMuted ? '你已被禁言，暂时无法加入语音' : undefined"
                 @click="emit('joinVoice', group.id, selectedChannel.id, selectedChannel.name)"
               >
                 <span v-if="isVoiceJoining" class="spinner sm" aria-hidden="true"></span>
-                {{ isVoiceJoining ? "正在连接…" : "加入语音" }}
+                {{ isVoiceJoining ? "正在连接…" : selfMuted ? "禁言中" : "加入语音" }}
               </button>
             </section>
 
@@ -705,6 +777,11 @@ defineExpose({ openInvite, openCreateChannel, requestLeave });
                         {{ presenceLabel(member.status) }} · @{{ member.username }}
                         <em v-if="member.inVoice" class="dc-fs-voice-tag">语音中</em>
                       </span>
+                      <em
+                        v-if="isMuted(member)"
+                        class="dc-mute-tag"
+                        :title="`禁言中 · 剩余 ${muteRemaining(member.mutedUntil)}`"
+                      >禁言中 · {{ muteRemaining(member.mutedUntil) }}</em>
                     </span>
                     <span v-if="canOpenMenu(member)" class="dc-member-more" aria-hidden="true">
                       <Icon name="more" :size="16" />
@@ -748,6 +825,36 @@ defineExpose({ openInvite, openCreateChannel, requestLeave });
                         confirmTransferId === member.id ? "再次点击确认转让" : "转让群主"
                       }}</span>
                     </button>
+                    <template v-if="canManageMember(member)">
+                      <div class="dc-menu-sep"></div>
+                      <p v-if="isMuted(member)" class="dc-menu-label">
+                        禁言中 · 剩余 {{ muteRemaining(member.mutedUntil) }}
+                      </p>
+                      <p v-else class="dc-menu-label">禁言</p>
+                      <button
+                        v-if="isMuted(member)"
+                        class="dc-menu-item"
+                        type="button"
+                        role="menuitem"
+                        :disabled="busy"
+                        @click="unmuteMember(member)"
+                      >
+                        <span>解除禁言</span>
+                      </button>
+                      <template v-else>
+                        <button
+                          v-for="option in MUTE_OPTIONS"
+                          :key="option.duration"
+                          class="dc-menu-item"
+                          type="button"
+                          role="menuitem"
+                          :disabled="busy"
+                          @click="muteMember(member, option.duration)"
+                        >
+                          <span>禁言 {{ option.label }}</span>
+                        </button>
+                      </template>
+                    </template>
                     <button
                       v-if="canManageMember(member)"
                       class="dc-menu-item danger"

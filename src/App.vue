@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { listen } from "@tauri-apps/api/event";
+import { getCurrentWindow } from "@tauri-apps/api/window";
 import {
   api,
   normalizeError,
@@ -201,6 +202,57 @@ function pushToast(message: string, tone: "ok" | "bad" = "ok") {
   if (toasts.value.length > 5) toasts.value = toasts.value.slice(-5);
 }
 
+let systemNotifyReady = false;
+let systemNotifySetup: Promise<void> | null = null;
+const isAndroidWebView = /Android/i.test(navigator.userAgent);
+
+function setupSystemNotifications(): Promise<void> {
+  if (systemNotifySetup) return systemNotifySetup;
+  systemNotifySetup = (async () => {
+    if (!("__TAURI_INTERNALS__" in window)) return;
+    // Android 的后台通知需要原生轮询/前台服务，WebView 退后台后定时器会暂停；
+    // 在补齐原生链路前先不请求通知权限，避免无意义的权限弹窗。
+    if (isAndroidWebView) return;
+    try {
+      const notification = await import("@tauri-apps/plugin-notification");
+      let granted = await notification.isPermissionGranted();
+      if (!granted) {
+        granted = (await notification.requestPermission()) === "granted";
+      }
+      if (!granted) return;
+      systemNotifyReady = true;
+      void notification
+        .onAction(() => {
+          const win = getCurrentWindow();
+          void win
+            .unminimize()
+            .then(() => win.show())
+            .then(() => win.setFocus())
+            .catch(() => {});
+        })
+        .catch(() => {});
+    } catch {
+      // 系统通知不可用时仅保留应用内 Toast
+      systemNotifyReady = false;
+    }
+  })();
+  return systemNotifySetup;
+}
+
+async function sendSystemNotification(title: string, body: string) {
+  if (!systemNotifyReady) return;
+  if (!document.hidden && document.hasFocus()) return;
+  try {
+    const notification = await import("@tauri-apps/plugin-notification");
+    notification.sendNotification({
+      title,
+      body,
+    });
+  } catch {
+    // 发送系统通知失败不影响应用内提醒
+  }
+}
+
 function pushNotice(title: string, body: string, onClick: () => void) {
   if (!user.value || (presence.value?.status === "dnd" && !ignoreDndSync.value)) return;
   const id = ++toastSeq;
@@ -221,6 +273,7 @@ function pushNotice(title: string, body: string, onClick: () => void) {
     const drop = new Set(notices.slice(0, notices.length - 4).map((item) => item.id));
     toasts.value = toasts.value.filter((item) => !drop.has(item.id));
   }
+  void sendSystemNotification(title, body);
 }
 
 function previewText(content: string, fallback = ""): string {
@@ -756,6 +809,7 @@ function stopNotificationSession() {
 
 function startNotificationSession() {
   if (!user.value) return;
+  void setupSystemNotifications();
   if (notificationTimer) {
     clearInterval(notificationTimer);
     notificationTimer = null;

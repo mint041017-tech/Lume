@@ -154,8 +154,10 @@ Agora RTC
 - 服务端：`GET /api/channels/activity`（`handleChannelActivity`）返回 `messages`（跨群最近消息，带群名/频道名/作者名/附件标记）、`channels`（当前所选群组的频道最新时间与作者，用于未读红点）与 `cursor`；排除本人消息、仅返回成员所在群组、支持 `since`/`limit` 参数校验与游标推进。`server/test/api.test.mjs` 扩展至 29 步。
 - Rust：`api.rs` 新增 `ChannelActivityMessage/ChannelActivityChannel/ChannelActivityResponse` 与 `channel_activity(since, limit)`；`commands.rs`/`lib.rs` 注册 `channel_activity` 命令。
 - 前端：`src/lib/api.ts` 增加类型与 `channelActivity`；`App.vue` 登录后启动通知会话，每 4 秒轮询（聚焦时立即轮询），维护 `channelLatest`、`channelSeen`（localStorage `lume:channel-seen:<uid>`）、通知游标（`lume:notify-cursor:<uid>`）、DM 最后消息指纹与好友申请集合；`pushNotice` 显示可点击 Toast（标题+摘要，最多 4 条提醒，6.5 秒消失），频道提醒点击跳转对应群组/频道，私聊提醒调用独立私聊窗口入口，好友申请提醒切到待处理页；`ChannelSidebar.vue` 接收 `unreadChannelIds` 并在频道行显示红点；窗口在前台且正在查看的频道/私聊不提醒并标记已看；勿扰状态屏蔽所有提醒但保留未读。
+- Windows 系统级通知：接入 `@tauri-apps/plugin-notification`（2.8.1）与 `tauri-plugin-notification`（2.8.1），`src-tauri/src/lib.rs` 注册插件、`src-tauri/capabilities/default.json` 授予 `notification:default`；`App.vue` 的 `setupSystemNotifications()` 在登录后初始化通知权限（仅 Tauri 桌面环境，Android 暂不请求权限），`sendSystemNotification()` 在 `document.hidden || !document.hasFocus()` 时随 `pushNotice` 发送标题/摘要一致的系统通知，`onAction` 恢复并聚焦主窗口；勿扰（含本机忽略勿扰）、前台查看同一频道/私聊不提醒等规则与 Toast 保持一致。Windows 上需通过已安装的 NSIS 应用身份发送，系统通知注册表项 `HKCU\Software\Microsoft\Windows\CurrentVersion\Notifications\Settings\com.lume.client\LastNotificationAddedTime` 可验证送达。
 - 验证：`server/test/api.test.mjs` 29 步通过、`pnpm build`、`cargo test`（6 项）通过；Windows 桌面端 CDP 实测频道提醒与红点、同群/跨群 Toast 点击跳转并清除红点、正在查看频道不提醒、勿扰屏蔽提醒但保留红点、私聊提醒与好友申请提醒；Android x86_64 模拟器安装 debug APK 实测跨群 Toast 与频道红点正常、Toast 位于底部安全区上方。
-- 边界：当前为应用内 Toast；桌面系统级通知、最小化/未聚焦通知、悬浮层通知入口、Android 系统通知栏通知留待后续。勿扰通知屏蔽已落地并验证；勿扰通知屏蔽与本机忽略勿扰同步已落地并验证；空闲自动判定仍未实现。
+- 验证（系统通知）：`pnpm build`、`cargo check`、`cargo test`（6 项）通过；Windows 安装版（NSIS `Lume_0.1.0_x64-setup.exe`，18.64 MiB）启动并最小化后由另一账号发消息，`LastNotificationAddedTime` 更新时间，确认系统通知送达；应用进程退出或无真实凭据环境不涉及。
+- 边界：应用内 Toast 与 Windows 桌面系统级通知均已支持；悬浮层通知入口、Android 后台系统通知（`WryActivity.onPause()` 暂停 WebView 定时器，需要原生轮询/前台服务；当前 Android 不请求通知权限）与空闲自动判定留待后续。勿扰通知屏蔽与本机忽略勿扰同步均已落地并验证。
 
 ### 好友语音房邀请（§2.5，2026-12-15）
 
@@ -169,7 +171,7 @@ Agora RTC
 - 前端：`ProfileDialog.vue` 自己的资料设置内新增「本机设置与数据」区（`GroupPanel`/`ChannelSidebar`/`FriendsSidebar` 所在视图的底部齿轮均可打开）；「清除本机设置…」展开确认面板，固定清除本地偏好与缓存（`localStorage` 中所有 `lume:` 前缀键，包括勿扰本机同步与未读/通知游标，以及后续回放确认记录；`avatarCache.ts` 的 `clearMediaCache()` 清空头像/图标内存图片缓存），「同时退出登录」默认不勾选，勾选后需二次确认。`App.vue` 新增 `handleClearLocalSettings(logoutAfter)`：清理 `lume:*` 键与 `clearMediaCache()`、重置 `ignoreDndSync`；未退出登录时 Toast 后 `window.location.reload()`，勾选退出登录时调用现有 `logout()`。保留云端文字消息/附件，不删除用户主动保存的文件。
 - 验证：`pnpm build`、`cargo test`（6 项）、`node server/test/api.test.mjs` 30 步通过；Windows 桌面端 CDP 实测清除后仍登录且勿扰本机开关被清除、文字消息保留；勾选退出登录后先出现二次确认、取消勾选复位确认态、再次确认后退出到登录页且本地 `lume:` 键为空，重新登录后历史消息仍在；Android x86_64 模拟器安装 debug APK 实测本机设置面板布局与清除后仍登录。
 - 群组系统事件展示补全（2026-12-15）：`ChatPanel.vue` 的 `systemText` 与 `GroupPanel.vue` 的 `eventViews` 补齐 `ownership_transfer` 与 `member_role` 中文文案；未知类型或 JSON 内容回退为「群组设置发生了变更」，修复聊天流与群组动态直接显示 `member_role` / `ownership_transfer` 原始字符串的问题；桌面端 CDP 验证通过。
-- 边界：当前本地偏好仅有勿扰本机同步与未读/通知游标，回放确认（§2.7）尚未实现；附件下载为临时 Blob（不落盘），系统级通知、悬浮层通知入口、录音/截图等仍待后续。
+- 边界：当前本地偏好仅有勿扰本机同步与未读/通知游标，回放确认（§2.7）尚未实现；附件下载为临时 Blob（不落盘），悬浮层通知入口、录音/截图等仍待后续。
 
 ## 6. 实现前必须先读
 
@@ -180,6 +182,6 @@ Agora RTC
 
 ## 7. 第一件事
 
-**本机设置与数据**（§2.10 清除本机偏好与内存图片缓存、保留文字消息与附件、不删除用户主动保存文件，退出登录需二次确认）已完成并在 Windows 桌面端与 Android 模拟器验证；此前完成的**好友语音房邀请**（§2.5 邀请/接受/忽略接口、活动接口 `voiceInvites`、语音面板入口、邀请弹窗与顶部邀请卡片）、**群组消息提醒与未读红点**（§2.6）、**头像与群组图标**（§2.6）、**账号注销**（§2.2）、**群组解散预告与本机完整归档**（§2.4）保持通过。下一步按第 5 节顺序继续：第 2.4 剩余实时主持能力（语音内移出、服务器静音、共享权限、录制规则等，需结合真实 Agora 凭据）；第 3 步仍受真实 Agora App ID 与 App Certificate 阻塞，凭据到位后验证 Windows↔Android 同频道双向通话、延迟/音质与掉线重连，以及 Android 后台保活与真实语音会话中的租约替换/权限撤销推送；不依赖 Agora 的候选改进：非好友直接发起私聊入口；入群上限与“最不活跃群组”提示（§2.3）已在 `GroupLimitList.vue` 补齐并完成桌面端验证，按设备本地关闭勿扰同步也已在 `PresenceMenu.vue` 补齐；随后推进第 5 步屏幕分享闭环、§2.7 录音/设备/回放确认、§2.8/§2.9 悬浮层与 Android 通知。
+**Windows 系统级通知**（§2.6 最小化/未聚焦时通过 Tauri 通知插件发送系统通知、点击恢复主窗口、沿用勿扰与正在查看不提醒规则）已完成并在 Windows 安装版验证；**本机设置与数据**（§2.10 清除本机偏好与内存图片缓存、保留文字消息与附件、不删除用户主动保存文件，退出登录需二次确认）已在 Windows 桌面端与 Android 模拟器验证；此前完成的**好友语音房邀请**（§2.5 邀请/接受/忽略接口、活动接口 `voiceInvites`、语音面板入口、邀请弹窗与顶部邀请卡片）、**群组消息提醒与未读红点**（§2.6）、**头像与群组图标**（§2.6）、**账号注销**（§2.2）、**群组解散预告与本机完整归档**（§2.4）保持通过。下一步按第 5 节顺序继续：第 2.4 剩余实时主持能力（语音内移出、服务器静音、共享权限、录制规则等，需结合真实 Agora 凭据）；第 3 步仍受真实 Agora App ID 与 App Certificate 阻塞，凭据到位后验证 Windows↔Android 同频道双向通话、延迟/音质与掉线重连，以及 Android 后台保活与真实语音会话中的租约替换/权限撤销推送；不依赖 Agora 的候选改进：入群上限与“最不活跃群组”提示（§2.3）已在 `GroupLimitList.vue` 补齐并完成桌面端验证，按设备本地关闭勿扰同步也已在 `PresenceMenu.vue` 补齐；随后推进第 5 步屏幕分享闭环、§2.7 录音/设备/回放确认、§2.8/§2.9 悬浮层与 Android 后台通知（需原生轮询/前台服务）。
 
 第 3 步需要真实的 Agora App ID 与 App Certificate（用于 Cloudflare 本地签发 Token）。当前工程与文档中未提供凭据，开始前需由用户提供或确认测试项目；不要用占位凭据假装完成语音验证。

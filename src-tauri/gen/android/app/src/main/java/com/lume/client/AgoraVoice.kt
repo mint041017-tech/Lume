@@ -158,6 +158,21 @@ class AgoraVoice private constructor(context: Context, appId: String) {
         return current.setEnableSpeakerphone(enabled)
     }
 
+    /**
+     * Refresh the foreground-service notification with the display names and
+     * mute state of the active voice session. Called by Rust after join and
+     * after every local mute change.
+     */
+    fun updateForeground(groupName: String, channelName: String, muted: Boolean): Int {
+        return try {
+            LumeVoiceService.update(appContext, groupName, channelName, muted)
+            0
+        } catch (t: Throwable) {
+            lastError = t.message ?: t.javaClass.simpleName
+            -2
+        }
+    }
+
     /** Drain queued events as a JSON array string for the Rust bridge. */
     @JvmName("pollEvents")
     fun pollEvents(): String {

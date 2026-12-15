@@ -277,6 +277,17 @@ impl AgoraEngine {
         }
     }
 
+    /// Desktop builds have no Android foreground service or notification
+    /// surface; the voice session's display metadata is Android-only.
+    pub fn update_foreground(
+        &self,
+        _group: &str,
+        _channel: &str,
+        _muted: bool,
+    ) -> Result<(), AgoraError> {
+        Ok(())
+    }
+
     pub fn try_recv(&self) -> Result<AgoraEvent, TryRecvError> {
         self.events_rx.try_recv()
     }

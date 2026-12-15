@@ -189,6 +189,50 @@ impl AgoraEngine {
         self.call_bool("setMuted", muted)
     }
 
+    /// Refresh the Android foreground-service notification with the channel's
+    /// display names and the current local mute state.
+    pub fn update_foreground(
+        &self,
+        group: &str,
+        channel: &str,
+        muted: bool,
+    ) -> Result<(), AgoraError> {
+        let mut env = self.attach()?;
+        env.with_local_frame(16, |env| -> Result<(), AgoraError> {
+            let jgroup = env
+                .new_string(group)
+                .map_err(|error| jni_error(env, error))?;
+            let jchannel = env
+                .new_string(channel)
+                .map_err(|error| jni_error(env, error))?;
+            let group_obj: &JObject = jgroup.as_ref();
+            let channel_obj: &JObject = jchannel.as_ref();
+            let result = env
+                .call_method(
+                    self.voice.as_obj(),
+                    "updateForeground",
+                    "(Ljava/lang/String;Ljava/lang/String;Z)I",
+                    &[
+                        JValue::Object(group_obj),
+                        JValue::Object(channel_obj),
+                        JValue::Bool(u8::from(muted)),
+                    ],
+                )
+                .map_err(|error| jni_error(env, error))?;
+            let code = result.i()?;
+            if code == 0 {
+                Ok(())
+            } else {
+                let message = Self::last_error_with(env)
+                    .filter(|value| !value.is_empty())
+                    .unwrap_or_else(|| {
+                        format!("AgoraVoice.updateForeground returned code {code}")
+                    });
+                Err(AgoraError::Native { code, message })
+            }
+        })
+    }
+
     pub fn set_speaker_enabled(&self, enabled: bool) -> Result<(), AgoraError> {
         self.call_bool("setSpeakerEnabled", enabled)
     }

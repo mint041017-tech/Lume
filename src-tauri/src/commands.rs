@@ -63,6 +63,7 @@ pub(crate) struct VoiceSession {
     engine: AgoraEngine,
     channel_id: String,
     group_id: String,
+    group_name: String,
     channel_name: String,
     account: String,
     uid: Option<u32>,
@@ -1292,6 +1293,7 @@ pub async fn voice_join(
     channel_id: String,
     group_id: String,
     channel_name: String,
+    group_name: Option<String>,
 ) -> Result<VoiceJoinInfo, ApiError> {
     let auth_token = state.token()?;
     let rtc = match state.api.create_rtc_token(&auth_token, &channel_id).await {
@@ -1307,20 +1309,26 @@ pub async fn voice_join(
 
     // Only one Agora engine can be live in this process.
     state.stop_voice();
+    let channel_name = if channel_name.trim().is_empty() {
+        rtc.channel_name.clone()
+    } else {
+        channel_name
+    };
+    let group_name = group_name.unwrap_or_default().trim().to_owned();
     let engine = AgoraEngine::create(&rtc.app_id).map_err(voice_error)?;
     engine
         .join(&rtc.token, &rtc.channel_name, &rtc.user_account)
         .map_err(voice_error)?;
+    // Android shows the active call in a foreground-service notification;
+    // desktop builds ignore this call.
+    let _ = engine.update_foreground(&group_name, &channel_name, false);
 
     let session = VoiceSession {
         engine,
         channel_id: rtc.channel_name.clone(),
         group_id,
-        channel_name: if channel_name.trim().is_empty() {
-            rtc.channel_name.clone()
-        } else {
-            channel_name
-        },
+        group_name,
+        channel_name,
         account: rtc.user_account.clone(),
         uid: None,
         muted: false,
@@ -1364,6 +1372,9 @@ pub fn voice_set_muted(state: State<'_, AppState>, muted: bool) -> Result<(), Ap
         .ok_or_else(|| ApiError::new("voice_not_joined", "当前未加入语音"))?;
     session.engine.set_muted(muted).map_err(voice_error)?;
     session.muted = muted;
+    let _ = session
+        .engine
+        .update_foreground(&session.group_name, &session.channel_name, muted);
     Ok(())
 }
 
@@ -1374,6 +1385,41 @@ pub fn voice_current(state: State<'_, AppState>) -> Result<Option<VoiceJoinInfo>
         .lock()
         .map_err(|_| ApiError::new("voice_unavailable", "语音状态异常"))?;
     Ok(guard.as_ref().map(voice_info))
+}
+
+/// Persist the Android background-notification settings next to `session.json`
+/// so the native foreground service can poll the same API while WebView timers
+/// are paused. Desktop builds return Ok and write nothing.
+#[tauri::command]
+pub fn background_notify_sync(
+    state: State<'_, AppState>,
+    ignore_dnd: bool,
+    cursor: Option<i64>,
+) -> Result<(), ApiError> {
+    let Some(session_path) = &state.session_path else {
+        return Ok(());
+    };
+    let Some(dir) = session_path.parent() else {
+        return Ok(());
+    };
+    let payload = serde_json::json!({
+        "baseUrl": state.api.base_url(),
+        "ignoreDnd": ignore_dnd,
+        "cursor": cursor,
+    });
+    let text = serde_json::to_string(&payload)
+        .map_err(|error| ApiError::new("notify_config", format!("序列化后台通知配置失败：{error}")))?;
+    fs::create_dir_all(dir)
+        .map_err(|error| ApiError::new("notify_config", format!("创建后台通知配置目录失败：{error}")))?;
+    // Write to a sibling temp file first so the native service never reads a
+    // half-written JSON document.
+    let target = dir.join("lume-notify.json");
+    let temp = dir.join("lume-notify.json.tmp");
+    fs::write(&temp, &text)
+        .map_err(|error| ApiError::new("notify_config", format!("写入后台通知配置失败：{error}")))?;
+    fs::rename(&temp, &target)
+        .map_err(|error| ApiError::new("notify_config", format!("更新后台通知配置失败：{error}")))?;
+    Ok(())
 }
 
 fn voice_event_kind(kind: AgoraEventKind) -> &'static str {

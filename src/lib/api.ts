@@ -560,6 +560,10 @@ export const api = {
   listDmThreads: () => invoke<DmThread[]>("dm_threads"),
   channelActivity: (since?: number) =>
     invoke<ChannelActivityResponse>("channel_activity", { since: since ?? null }),
+  // 仅 Android 使用：把后台通知轮询所需的最小配置写到 session.json 同目录，
+  // 供原生前台服务在 WebView 计时器暂停时继续轮询（桌面端为 no-op）。
+  backgroundNotifySync: (ignoreDnd: boolean, cursor: number | null) =>
+    invoke<void>("background_notify_sync", { ignoreDnd, cursor }),
   inviteFriendToVoice: (friendId: string, channelId: string) =>
     invoke<VoiceInvite>("invite_friend_to_voice", { friendId, channelId }),
   acceptVoiceInvite: (inviteId: string) =>

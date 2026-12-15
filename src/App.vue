@@ -210,13 +210,31 @@ function pushToast(message: string, tone: "ok" | "bad" = "ok") {
 let systemNotifyReady = false;
 let systemNotifySetup: Promise<void> | null = null;
 const isAndroidWebView = /Android/i.test(navigator.userAgent);
+// Android 退到后台后由原生 LumeNotificationService 接管轮询与系统通知。WebView 的定时器在后台
+// 会暂停，回到前台时不能再用旧游标补发 Toast，否则会和系统通知重复；改为先以当前时刻建立基线。
+let androidNeedsBaseline = isAndroidWebView;
+let notificationEpoch = 0;
+
+function resetBackgroundBaselines() {
+  dmBaselineReady = false;
+  knownDmLast = new Map();
+  friendsBaselineReady = false;
+  knownIncomingIds = new Set();
+}
+
+function prepareAndroidResume() {
+  if (!isAndroidWebView) return;
+  if (!androidNeedsBaseline) notificationEpoch += 1;
+  androidNeedsBaseline = true;
+  resetBackgroundBaselines();
+}
 
 function setupSystemNotifications(): Promise<void> {
   if (systemNotifySetup) return systemNotifySetup;
   systemNotifySetup = (async () => {
     if (!("__TAURI_INTERNALS__" in window)) return;
-    // Android 的后台通知需要原生轮询/前台服务，WebView 退后台后定时器会暂停；
-    // 在补齐原生链路前先不请求通知权限，避免无意义的权限弹窗。
+    // Android 的通知由原生 LumeNotificationService 在前台服务里轮询并直接发系统通知，
+    // WebView 侧不请求通知权限、也不走 Tauri 通知插件。
     if (isAndroidWebView) return;
     try {
       const notification = await import("@tauri-apps/plugin-notification");
@@ -318,6 +336,9 @@ function storageWrite(key: string, value: unknown) {
 }
 
 function isWindowActive(): boolean {
+  // Android WebView 在刚恢复前台、用户尚未触摸屏幕时 document.hasFocus() 可能为 false，
+  // 以页面可见性为准，避免“正看着频道却弹出提醒/不标记已读”。
+  if (isAndroidWebView) return document.visibilityState === "visible";
   return document.visibilityState === "visible" && document.hasFocus();
 }
 
@@ -326,6 +347,7 @@ function isViewingChannel(groupId: string, channelId: string): boolean {
     activeSection.value === "groups" &&
     detail.value?.group.id === groupId &&
     selectedChannelId.value === channelId &&
+    (!isMobileClient || mobileView.value === "chat") &&
     isWindowActive()
   );
 }
@@ -363,6 +385,11 @@ function handleWindowFocus() {
 }
 
 function handleVisibilityChange() {
+  if (isAndroidWebView && document.visibilityState === "hidden") {
+    // 退到后台：通知交给原生前台服务，回前台后按基线重新开始，避免重复提醒。
+    prepareAndroidResume();
+    return;
+  }
   if (document.visibilityState === "visible") handleWindowFocus();
 }
 
@@ -523,7 +550,10 @@ async function joinVoice(groupId: string, channelId: string, channelName: string
   voiceJoiningChannelId.value = channelId;
   pendingVoiceEvents = [];
   try {
-    const info = await voiceApi.join(channelId, groupId, channelName);
+    const groupName =
+      groups.value.find((group) => group.id === groupId)?.name ??
+      (detail.value?.group.id === groupId ? detail.value.group.name : "");
+    const info = await voiceApi.join(channelId, groupId, channelName, groupName);
     const queued = [...pendingVoiceEvents];
     clearVoiceUi();
     voice.value = info;
@@ -816,6 +846,7 @@ function stopNotificationSession() {
 
 function startNotificationSession() {
   if (!user.value) return;
+  if (isAndroidWebView) prepareAndroidResume();
   void setupSystemNotifications();
   if (notificationTimer) {
     clearInterval(notificationTimer);
@@ -845,6 +876,7 @@ function startNotificationSession() {
   knownIncomingIds = new Set();
   void pollChannelActivity();
   notificationTimer = setInterval(() => void pollChannelActivity(), 4000);
+  syncBackgroundNotify();
 }
 
 function applyActivity(
@@ -897,24 +929,42 @@ function applyActivity(
     if (nextCursor !== notificationCursor) {
       notificationCursor = nextCursor;
       storageWrite(`lume:notify-cursor:${uid}`, nextCursor);
+      syncBackgroundNotify();
     }
   }
 }
 
 async function pollChannelActivity() {
   if (!user.value || notificationPolling) return;
+  if (isAndroidWebView && document.visibilityState === "hidden") return;
   const uid = user.value.id;
   notificationPolling = true;
+  const epoch = notificationEpoch;
+  let stale = false;
   try {
-    const data = await api.channelActivity(notificationCursor ?? undefined);
-    if (user.value?.id !== uid) return;
-    applyActivity(data, uid);
+    const baseline = isAndroidWebView && androidNeedsBaseline;
+    const data = await api.channelActivity(
+      baseline ? undefined : (notificationCursor ?? undefined),
+    );
+    if (user.value?.id === uid) {
+      if (epoch !== notificationEpoch) {
+        // 请求期间应用被切到后台（或重新进入前台）：丢弃旧游标响应，等基线轮询。
+        stale = true;
+      } else {
+        if (baseline) {
+          androidNeedsBaseline = false;
+          resetBackgroundBaselines();
+        }
+        applyActivity(data, uid);
+      }
+    }
   } catch (error) {
     const normalized = normalizeError(error);
     if (normalized.code === "unauthorized") handleUnauthorized();
   } finally {
     notificationPolling = false;
   }
+  if (stale && user.value) void pollChannelActivity();
 }
 
 async function dismissDmNotice(noticeId: string) {
@@ -1043,6 +1093,7 @@ function changeIgnoreDnd(enabled: boolean) {
     // Local storage unavailable: the choice still applies to this window session.
   }
   const presetName = presenceLabel(presence.value?.status);
+  syncBackgroundNotify();
   pushToast(
     enabled
       ? "已在此设备关闭勿扰同步，勿扰状态下仍会提醒"
@@ -1330,8 +1381,75 @@ function handleHardwareBack(): boolean {
   return false;
 }
 
+// Android 原生通知点击、语音通知按钮通过 WebView 调用这些函数。
+// 返回 true 表示原生侧可以停止重试；false 表示页面还没准备好接收。
+interface NativeOpenTarget {
+  type?: string;
+  groupId?: string;
+  channelId?: string;
+  peerId?: string;
+}
+
+function syncBackgroundNotify() {
+  if (!isAndroidWebView || !user.value) return;
+  // 后台期间由原生服务读取配置并推进游标，WebView 不覆盖文件。
+  if (document.visibilityState === "hidden") return;
+  void api.backgroundNotifySync(ignoreDndSync.value, notificationCursor).catch(() => {});
+}
+
+function handleNativeOpen(raw: unknown): boolean {
+  if (!user.value) return false;
+  // 点击通知回到应用：先建立提醒基线，避免打开私聊/频道时把后台已通知的消息再弹一遍。
+  if (isAndroidWebView) prepareAndroidResume();
+  let target: NativeOpenTarget | null = null;
+  if (typeof raw === "string") {
+    try {
+      target = JSON.parse(raw) as NativeOpenTarget;
+    } catch {
+      return false;
+    }
+  } else if (raw && typeof raw === "object") {
+    target = raw as NativeOpenTarget;
+  }
+  if (!target) return false;
+  switch (target.type) {
+    case "channel":
+      if (!target.groupId || !target.channelId) return false;
+      void openChannelFromNotification(target.groupId, target.channelId);
+      return true;
+    case "dm":
+      if (!target.peerId) return false;
+      void openDm(target.peerId);
+      return true;
+    case "friends_pending":
+      selectFriendsTab("pending");
+      return true;
+    case "voice_invite":
+    case "dm_notice":
+      // 语音邀请与安全提醒在页面内以卡片/横幅呈现，点通知只需回到应用。
+      return true;
+    default:
+      return false;
+  }
+}
+
+function handleNativeVoiceAction(action: string): boolean {
+  if (action === "toggle_mute") {
+    if (voice.value) void toggleVoiceMute();
+    return true;
+  }
+  if (action === "leave") {
+    if (voice.value) void leaveVoice();
+    return true;
+  }
+  return false;
+}
+
 onBeforeUnmount(() => {
   delete (window as typeof window & { __lumeHandleBack?: () => boolean }).__lumeHandleBack;
+  delete (window as typeof window & { __lumeNativeOpen?: unknown }).__lumeNativeOpen;
+  delete (window as typeof window & { __lumeNativeVoiceAction?: unknown })
+    .__lumeNativeVoiceAction;
   if (unlistenVoice) {
     unlistenVoice();
     unlistenVoice = null;
@@ -1350,6 +1468,10 @@ onBeforeUnmount(() => {
 onMounted(async () => {
   (window as typeof window & { __lumeHandleBack?: () => boolean }).__lumeHandleBack =
     handleHardwareBack;
+  Object.assign(window, {
+    __lumeNativeOpen: handleNativeOpen,
+    __lumeNativeVoiceAction: handleNativeVoiceAction,
+  });
   window.addEventListener("focus", handleWindowFocus);
   document.addEventListener("visibilitychange", handleVisibilityChange);
   try {

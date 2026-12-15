@@ -121,6 +121,7 @@ pub fn run() {
             commands::voice_leave,
             commands::voice_set_muted,
             commands::voice_current,
+            commands::background_notify_sync,
             commands::chat_messages,
             commands::chat_send_message,
             commands::chat_download_attachment,

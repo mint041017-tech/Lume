@@ -36,8 +36,13 @@ export interface VoiceEventPayload {
 }
 
 export const voice = {
-  join: (channelId: string, groupId: string, channelName: string) =>
-    invoke<VoiceJoinInfo>("voice_join", { channelId, groupId, channelName }),
+  join: (channelId: string, groupId: string, channelName: string, groupName?: string) =>
+    invoke<VoiceJoinInfo>("voice_join", {
+      channelId,
+      groupId,
+      channelName,
+      groupName: groupName ?? null,
+    }),
   leave: () => invoke<void>("voice_leave"),
   setMuted: (muted: boolean) => invoke<void>("voice_set_muted", { muted }),
   current: () => invoke<VoiceJoinInfo | null>("voice_current"),

@@ -17,6 +17,7 @@ use crate::agora::{AgoraEngine, AgoraError, AgoraEvent, AgoraEventKind};
 use crate::api::{
     ApiClient, ApiError, AppConfig, AttachmentInput, AuthResponse, AuthSettings, Channel,
     ChannelActivityResponse, ChatMessage, DownloadedAttachment, DownloadedMedia, DmMessage, DmMessagePage, DmReadResult, DmThread,
+    VoiceInvite, VoiceInviteAccepted,
     DissolveResult, FriendGroup, FriendRequestEntry, FriendUpdateResult, FriendsResponse, Group,
     GroupDetail, GroupModeration, Invite, JoinResult, ListMessagesQuery, MeResponse, MessagePage,
     PresenceSettings, ReportCreated, RtcToken, SearchGroup, SearchUser, User, UserProfile,
@@ -639,6 +640,40 @@ pub async fn channel_activity(
 ) -> Result<ChannelActivityResponse, ApiError> {
     state
         .with_token(|api, token| async move { api.channel_activity(&token, since).await })
+        .await
+}
+
+#[tauri::command]
+pub async fn invite_friend_to_voice(
+    state: State<'_, AppState>,
+    friend_id: String,
+    channel_id: String,
+) -> Result<VoiceInvite, ApiError> {
+    state
+        .with_token(|api, token| async move {
+            api.invite_friend_to_voice(&token, &friend_id, &channel_id)
+                .await
+        })
+        .await
+}
+
+#[tauri::command]
+pub async fn accept_voice_invite(
+    state: State<'_, AppState>,
+    invite_id: String,
+) -> Result<VoiceInviteAccepted, ApiError> {
+    state
+        .with_token(|api, token| async move { api.accept_voice_invite(&token, &invite_id).await })
+        .await
+}
+
+#[tauri::command]
+pub async fn decline_voice_invite(
+    state: State<'_, AppState>,
+    invite_id: String,
+) -> Result<(), ApiError> {
+    state
+        .with_token(|api, token| async move { api.decline_voice_invite(&token, &invite_id).await })
         .await
 }
 

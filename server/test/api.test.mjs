@@ -2099,6 +2099,167 @@ async function main() {
     assert.equal(r.status, 401);
   });
 
+  await step("好友语音房邀请", async () => {
+      let r = await api("POST", "/api/auth/register", {
+        body: {
+          username: `inviter_${runId}`.slice(0, 20),
+          password: "InvitePass123!",
+          displayName: "Inviter",
+        },
+      });
+      assert.equal(r.status, 201, JSON.stringify(r.data));
+      const inviterToken = r.data.token;
+      const inviterId = r.data.user.id;
+      r = await api("POST", "/api/auth/register", {
+        body: {
+          username: `invitee_${runId}`.slice(0, 20),
+          password: "{{SECRET_hz6r45sg}}",
+          displayName: "Invitee",
+        },
+      });
+      assert.equal(r.status, 201, JSON.stringify(r.data));
+      const inviteeToken = r.data.token;
+      const inviteeId = r.data.user.id;
+      r = await api("POST", "/api/friends/requests", {
+        token: inviterToken,
+        body: { userId: inviteeId },
+      });
+      assert.equal(r.status, 201, JSON.stringify(r.data));
+      r = await api("POST", `/api/friends/requests/${r.data.request.id}/accept`, {
+        token: inviteeToken,
+      });
+      assert.equal(r.status, 200, JSON.stringify(r.data));
+
+      r = await api("POST", "/api/groups", {
+        token: inviterToken,
+        body: { name: `语音邀请群_${runId}` },
+      });
+      assert.equal(r.status, 201, JSON.stringify(r.data));
+      const inviteGroupId = r.data.group.id;
+      const inviteGroupName = `语音邀请群_${runId}`;
+      r = await api("GET", `/api/groups/${inviteGroupId}`, { token: inviterToken });
+      assert.equal(r.status, 200);
+      const inviteChannelId = r.data.channels[0].id;
+      r = await api("POST", `/api/groups/${inviteGroupId}/invites`, {
+        token: inviterToken,
+      });
+      assert.equal(r.status, 201);
+      r = await api("POST", `/api/invites/${r.data.invite.code}/redeem`, {
+        token: inviteeToken,
+      });
+      assert.equal(r.status, 200, JSON.stringify(r.data));
+
+      r = await api("POST", `/api/channels/${inviteChannelId}/token`, {
+        token: inviterToken,
+      });
+      assert.equal(r.status, 200, JSON.stringify(r.data));
+      const inviterLease = r.data.rtc.leaseId;
+      r = await api("GET", "/api/friends", { token: inviteeToken });
+      assert.equal(r.status, 200, JSON.stringify(r.data));
+      const inviterEntry = r.data.friends.find((item) => item.user.id === inviterId);
+      assert.ok(inviterEntry);
+      assert.equal(inviterEntry.inVoice, true, "好友在语音中应正确显示");
+
+      r = await api("POST", `/api/friends/${inviteeId}/voice-invite`, {
+        token: inviterToken,
+        body: { channelId: inviteChannelId },
+      });
+      assert.equal(r.status, 201, JSON.stringify(r.data));
+      const invite = r.data.invite;
+      assert.equal(invite.groupId, inviteGroupId);
+      assert.equal(invite.groupName, inviteGroupName);
+      assert.equal(invite.channelId, inviteChannelId);
+      assert.equal(invite.channelName, "大厅");
+      assert.equal(invite.fromUserId, inviterId);
+      assert.equal(invite.fromUserName, "Inviter");
+      assert.equal(invite.toUserId, inviteeId);
+
+      r = await api("GET", "/api/channels/activity?since=1", { token: inviteeToken });
+      assert.equal(r.status, 200, JSON.stringify(r.data));
+      const received = r.data.voiceInvites.find((item) => item.id === invite.id);
+      assert.ok(received, "被邀请人应收到语音邀请");
+      assert.equal(received.groupId, inviteGroupId);
+      assert.equal(received.channelName, "大厅");
+      assert.equal(received.fromUserName, "Inviter");
+
+      r = await api("GET", "/api/channels/activity", { token: state.bobToken });
+      assert.equal(r.status, 200);
+      assert.equal(
+        r.data.voiceInvites.some((item) => item.id === invite.id),
+        false,
+        "非被邀请人不能收到语音邀请",
+      );
+
+      r = await api("POST", `/api/voice-invites/${invite.id}/accept`, {
+        token: state.bobToken,
+      });
+      assert.equal(r.status, 404);
+      r = await api("POST", `/api/voice-invites/${invite.id}/accept`, {
+        token: inviteeToken,
+      });
+      assert.equal(r.status, 200, JSON.stringify(r.data));
+      assert.equal(r.data.groupId, inviteGroupId);
+      assert.equal(r.data.channelId, inviteChannelId);
+      assert.equal(r.data.channelName, "大厅");
+
+      r = await api("POST", `/api/voice-invites/${invite.id}/accept`, {
+        token: inviteeToken,
+      });
+      assert.equal(r.status, 409);
+      assert.equal(r.data.error.code, "invite_handled");
+      r = await api("GET", "/api/channels/activity", { token: inviteeToken });
+      assert.equal(r.status, 200);
+      assert.equal(
+        r.data.voiceInvites.some((item) => item.id === invite.id),
+        false,
+        "已接受的邀请不应重复出现",
+      );
+
+      r = await api("POST", `/api/friends/${inviteeId}/voice-invite`, {
+        token: inviterToken,
+        body: { channelId: inviteChannelId },
+      });
+      assert.equal(r.status, 201, JSON.stringify(r.data));
+      const secondInviteId = r.data.invite.id;
+      r = await api("DELETE", `/api/voice-invites/${secondInviteId}`, {
+        token: state.bobToken,
+      });
+      assert.equal(r.status, 200);
+      r = await api("GET", "/api/channels/activity", { token: inviteeToken });
+      assert.equal(r.status, 200);
+      assert.ok(
+        r.data.voiceInvites.some((item) => item.id === secondInviteId),
+        "其他人不能忽略不属于自己的邀请",
+      );
+      r = await api("DELETE", `/api/voice-invites/${secondInviteId}`, {
+        token: inviteeToken,
+      });
+      assert.equal(r.status, 200);
+      r = await api("GET", "/api/channels/activity", { token: inviteeToken });
+      assert.equal(r.status, 200);
+      assert.equal(
+        r.data.voiceInvites.some((item) => item.id === secondInviteId),
+        false,
+        "忽略后的邀请不应再出现",
+      );
+
+      r = await api("POST", `/api/channels/${inviteChannelId}/voice/leave`, {
+        token: inviterToken,
+        body: { leaseId: inviterLease },
+      });
+      assert.equal(r.status, 200, JSON.stringify(r.data));
+      r = await api("POST", `/api/friends/${inviteeId}/voice-invite`, {
+        token: inviterToken,
+        body: { channelId: inviteChannelId },
+      });
+      assert.equal(r.status, 409, JSON.stringify(r.data));
+      assert.equal(r.data.error.code, "inviter_not_in_voice");
+      r = await api("POST", `/api/friends/${inviteeId}/voice-invite`, {
+        body: { channelId: inviteChannelId },
+      });
+      assert.equal(r.status, 401);
+  });
+
   await step("退出登录后令牌失效", async () => {
     let r = await api("POST", "/api/auth/logout", { token: state.bobToken });
     assert.equal(r.status, 200);

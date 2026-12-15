@@ -62,7 +62,7 @@ Agora RTC
 
 - 前端：`src/App.vue`（会话恢复、群组工作台、语音事件与租约事件处理、Toast）；`src/components/AuthScreen.vue`、`GroupRail.vue`（最左群组图标栏）、`ChannelSidebar.vue`（频道列表、语音参与者、底部语音/用户面板）、`GroupPanel.vue`（主内容区、语音舞台、成员列表与邀请/建群/退出/转让/管理弹窗）、`CreateGroupDialog.vue`、`JoinGroupDialog.vue`、`Modal.vue`、`Icon.vue`；`src/discord.css`（Discord 风格视觉与移动端单列/成员抽屉布局）；`src/lib/api.ts`（全部 Tauri Command 封装、类型与错误归一化）、`src/lib/voice.ts`（语音命令封装）。旧 `GroupSidebar.vue`、`VoiceDock.vue` 已移除。
 - 客户端核心：`src-tauri/src/api.rs`（reqwest API 客户端，按平台选择 `LUME_API_BASE`，Android 默认 `http://10.0.2.2:8787`）；`src-tauri/src/commands.rs`（会话持久化到 app data 的 `session.json`、全部命令与语音事件/续签）；`src-tauri/src/agora/{mod.rs,native.rs,android.rs}`（统一事件协议、Windows 与 Android 后端）、`src-tauri/native/{include/lume_agora.h,src/lume_agora.cpp}`（Agora Windows SDK 适配）；`src-tauri/src/lib.rs`（状态注入与命令注册）。
-- 后端：`server/src/index.ts`（Worker 路由）、`server/migrations/0001_init.sql`（users/sessions/groups/group_members/channels/invite_links/group_events/bans 等表）、`server/migrations/0002_voice_sessions.sql`（voice_sessions 表）、`server/migrations/0003_chat.sql`（messages 扩展 reply_to_id/expired_at 与游标索引、attachments 表）、`server/migrations/0006_moderation.sql`（group_members.muted_until 与索引）、`server/migrations/0007_reports.sql`（group_reports 与 group_moderation_log 表）、`server/migrations/0008_dissolution.sql`（groups.dissolve_at/dissolve_requested_at/dissolve_revoked 与 voice_history 表）、`server/migrations/0009_media.sql`（users.avatar_key/avatar_updated_at 与 groups.icon_key/icon_updated_at）、`server/test/api.test.mjs`（当前 29 步集成测试，含语音会话租约、聊天与附件、保留期限、好友/私聊、在线状态、群组禁言、举报处理记录、解散归档、账号注销、头像/群组图标与跨群组消息通知）。
+- 后端：`server/src/index.ts`（Worker 路由）、`server/migrations/0001_init.sql`（users/sessions/groups/group_members/channels/invite_links/group_events/bans 等表）、`server/migrations/0002_voice_sessions.sql`（voice_sessions 表）、`server/migrations/0003_chat.sql`（messages 扩展 reply_to_id/expired_at 与游标索引、attachments 表）、`server/migrations/0006_moderation.sql`（group_members.muted_until 与索引）、`server/migrations/0007_reports.sql`（group_reports 与 group_moderation_log 表）、`server/migrations/0008_dissolution.sql`（groups.dissolve_at/dissolve_requested_at/dissolve_revoked 与 voice_history 表）、`server/migrations/0009_media.sql`（users.avatar_key/avatar_updated_at 与 groups.icon_key/icon_updated_at）、`server/migrations/0010_voice_invites.sql`（voice_invites 表）、`server/test/api.test.mjs`（当前 30 步集成测试，含语音会话租约、聊天与附件、保留期限、好友/私聊、在线状态、群组禁言、举报处理记录、解散归档、账号注销、头像/群组图标、跨群组消息通知与好友语音房邀请）。
 - 约定：API `/api` 前缀；错误体 `{ error: { code, message, ... } }`；群主不能直接退出，必须先转让；被移除成员进入黑名单；每用户最多加入 100 个群组，超限返回最不活跃群组列表；新建/加入群组弹窗中的 `GroupLimitList.vue` 会列出最不活跃的 5 个群组并提供直接「退出群组」按钮，群主需先转让或解散，退出后可重新操作；普通成员与管理员都可生成一次性入群链接。
 
 ### 第 2.5 步好友与私聊已落地部分（2026-12-15）
@@ -71,7 +71,7 @@ Agora RTC
 - 客户端核心：`src-tauri/src/api.rs` 增加好友/私聊/用户搜索/公开资料/设置相关方法与类型；`src-tauri/src/commands.rs` 增加对应命令并注册到 `src-tauri/src/lib.rs`；桌面独立私聊窗口命令 `dm_window_open`（async，单例 `dm` 窗口，已存在时发送 `dm-peer-changed` 复用切换会话）、`dm_window_peer`、`dm_window_pin`、`dm_window_close`；`src-tauri/capabilities/default.json` 的 `windows` 增加 `dm` 以允许其 `event.listen`。窗口相关命令保持 `async fn`，避免同步命令在主线程创建 WebView 时死锁。
 - 前端：`src/lib/api.ts` 增加好友/私聊/窗口命令封装；`App.vue` 接入好友/私聊视图与事件（好友列表、待处理、添加好友、群组成员“发消息”、移动端内联私聊）；`FriendsSidebar.vue`、`FriendsHome.vue`、`DmChat.vue`、`ProfileDialog.vue`、`CreateGroupDialog.vue`、`Icon.vue`、`discord.css` 新增对应界面；`DmWindow.vue` 为独立私聊窗口根组件，`main.ts` 按 `getCurrentWindow().label` 区分挂载 `App` 或 `DmWindow`，窗口标题“Lume · 私聊”，`DmChat.vue` 的 `windowMode` 提供置顶/关闭按钮并移除对方语音状态标签。桌面端好友列表与群组成员菜单的“发消息”打开独立窗口；移动端与窄屏仍使用主界面内联私聊。
 - 验证：`pnpm build`、`cargo test`、服务端 22 步测试通过；Windows 桌面端经 CDP 实测单窗口复用切换会话（好友列表与群组成员入口）、置顶状态、关闭后重开、不显示对方语音状态；Android 端重新构建 debug APK 安装验证。
-- 已知限制：好友语音房邀请尚未实现；悬浮层消息通知入口（含点击打开独立私聊窗口）属于后续步骤；非好友直接发起私聊的 UI 入口目前限于群组成员菜单，陌生人私聊通过好友请求/消息入口进入。
+- 已知限制：悬浮层消息通知入口（含点击打开独立私聊窗口）属于后续步骤；非好友直接发起私聊的 UI 入口目前限于群组成员菜单，陌生人私聊通过好友请求/消息入口进入；好友语音房邀请已于 2026-12-15 实现（见下）。
 
 ### 第 3 步已落地部分（2026-12-15，进行中）
 
@@ -157,6 +157,13 @@ Agora RTC
 - 验证：`server/test/api.test.mjs` 29 步通过、`pnpm build`、`cargo test`（6 项）通过；Windows 桌面端 CDP 实测频道提醒与红点、同群/跨群 Toast 点击跳转并清除红点、正在查看频道不提醒、勿扰屏蔽提醒但保留红点、私聊提醒与好友申请提醒；Android x86_64 模拟器安装 debug APK 实测跨群 Toast 与频道红点正常、Toast 位于底部安全区上方。
 - 边界：当前为应用内 Toast；桌面系统级通知、最小化/未聚焦通知、悬浮层通知入口、Android 系统通知栏通知留待后续。勿扰通知屏蔽已落地并验证；勿扰通知屏蔽与本机忽略勿扰同步已落地并验证；空闲自动判定仍未实现。
 
+### 好友语音房邀请（§2.5，2026-12-15）
+
+- 服务端：新增 `server/migrations/0010_voice_invites.sql`（`voice_invites` 表：id/group_id/channel_id/from_user_id/to_user_id/accepted_at/created_at/expires_at 及索引）与 `handleCreateVoiceInvite` / `handleAcceptVoiceInvite` / `handleDeclineVoiceInvite`；路由 `POST /api/friends/:friendId/voice-invite`（仅好友且邀请者正在该语音频道、10 分钟有效、同好友+频道复用待处理邀请）、`POST /api/voice-invites/:id/accept`（仅被邀请人，校验好友/群成员/禁言/邀请者仍在语音；404 `invite_not_found`、409 `invite_handled`/`inviter_not_in_voice`、410 `invite_expired`、403 `not_friends`）、`DELETE /api/voice-invites/:id`（忽略/删除自己的待处理邀请）；`GET /api/channels/activity` 返回 `voiceInvites`（仅好友关系存在、邀请者仍在语音、被邀请人仍在群且群未解散、未过期未处理且未接受）。修复 `voice_sessions.expires_at` 以秒存储但多个查询用毫秒 `Date.now()` 比较的问题（统一 `Math.floor(now / 1000)`）；`server/test/api.test.mjs` 扩至 30 步通过。
+- 客户端：Rust `api.rs`/`commands.rs`/`lib.rs` 新增 `invite_friend_to_voice`、`accept_voice_invite`、`decline_voice_invite` 命令；`src/lib/api.ts` 增加 `VoiceInvite`/`VoiceInviteAccepted` 类型与封装；`ChannelSidebar.vue` 语音面板新增「邀请好友」按钮；新增 `src/components/VoiceInviteDialog.vue`（搜索好友、邀请成功置为「已邀请」）；`App.vue` 顶部 `voice-invite-stack` 展示邀请卡片（邀请人、群组/频道、加入/忽略），接受后调用 `joinVoice` 并在成功后跳转到对应群组频道；`discord.css` 增加弹窗、卡片与移动端样式。
+- 验证：`pnpm build`、`cargo check`、`cargo test`（6 项）、`node server/test/api.test.mjs` 30 步通过；Windows 桌面端 CDP 验证收到邀请卡片并忽略（服务端删除）、重新邀请后接受（卡片消失、按既有测试凭据失败 110 提示）、注入当前语音会话状态打开「邀请好友」弹窗并发送邀请（好友收到）；Android x86_64 模拟器安装 debug APK 验证邀请卡片显示、加入与忽略并更新服务端，接受后跳转到对应频道。
+- 边界：真实 Agora 凭据仍缺失，接受邀请后的真实语音加入仍会以测试凭据失败（110）提示；Android 端邀请弹窗未单独截图复测（复用 Modal 组件）。
+
 ## 6. 实现前必须先读
 
 1. `docs/project-memory.md` 第 2 节（已确认产品决策）。
@@ -166,6 +173,6 @@ Agora RTC
 
 ## 7. 第一件事
 
-**群组消息提醒与未读红点**（§2.6 服务端活动接口、客户端轮询、频道未读红点、跨群/私聊/好友申请可点击应用内提醒与勿扰屏蔽）已完成并在桌面端与 Android 模拟器验证；此前完成的**头像与群组图标**（§2.6）、**账号注销**（§2.2）、**群组解散预告与本机完整归档**（§2.4）保持通过。下一步按第 5 节顺序继续：第 2.4 剩余实时主持能力（语音内移出、服务器静音、共享权限、录制规则等，需结合真实 Agora 凭据）；第 3 步仍受真实 Agora App ID 与 App Certificate 阻塞，凭据到位后验证 Windows↔Android 同频道双向通话、延迟/音质与掉线重连，以及 Android 后台保活与真实语音会话中的租约替换/权限撤销推送；不依赖 Agora 的候选改进：好友语音房邀请入口、非好友直接发起私聊入口；入群上限与“最不活跃群组”提示（§2.3）已在 `GroupLimitList.vue` 补齐并完成桌面端验证，按设备本地关闭勿扰同步也已在 `PresenceMenu.vue` 补齐；随后推进第 5 步屏幕分享闭环、§2.7 录音/设备/回放确认、§2.8/§2.9 悬浮层与 Android 通知。
+**好友语音房邀请**（§2.5 邀请/接受/忽略接口、活动接口 `voiceInvites`、语音面板入口、邀请弹窗与顶部邀请卡片）已完成并在 Windows 桌面端与 Android 模拟器验证；此前完成的**群组消息提醒与未读红点**（§2.6）、**头像与群组图标**（§2.6）、**账号注销**（§2.2）、**群组解散预告与本机完整归档**（§2.4）保持通过。下一步按第 5 节顺序继续：第 2.4 剩余实时主持能力（语音内移出、服务器静音、共享权限、录制规则等，需结合真实 Agora 凭据）；第 3 步仍受真实 Agora App ID 与 App Certificate 阻塞，凭据到位后验证 Windows↔Android 同频道双向通话、延迟/音质与掉线重连，以及 Android 后台保活与真实语音会话中的租约替换/权限撤销推送；不依赖 Agora 的候选改进：非好友直接发起私聊入口；入群上限与“最不活跃群组”提示（§2.3）已在 `GroupLimitList.vue` 补齐并完成桌面端验证，按设备本地关闭勿扰同步也已在 `PresenceMenu.vue` 补齐；随后推进第 5 步屏幕分享闭环、§2.7 录音/设备/回放确认、§2.8/§2.9 悬浮层与 Android 通知。
 
 第 3 步需要真实的 Agora App ID 与 App Certificate（用于 Cloudflare 本地签发 Token）。当前工程与文档中未提供凭据，开始前需由用户提供或确认测试项目；不要用占位凭据假装完成语音验证。

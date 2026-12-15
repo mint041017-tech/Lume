@@ -1299,7 +1299,7 @@
 
 .dc-voice-controls {
   display: grid;
-  grid-template-columns: 1fr 1fr;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 6px;
   margin-top: 8px;
 }
@@ -5205,4 +5205,158 @@ button.dc-chip:disabled {
   -webkit-line-clamp: 2;
   -webkit-box-orient: vertical;
   overflow: hidden;
+}
+
+/* 语音邀请弹窗与邀请通知 */
+.voice-invite-dialog {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-height: 0;
+}
+
+.voice-invite-search {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--dc-muted);
+}
+
+.voice-invite-search .dc-input {
+  flex: 1;
+  min-width: 0;
+}
+
+.voice-invite-empty {
+  padding: 20px 8px;
+  color: var(--dc-muted);
+  font-size: 13px;
+  text-align: center;
+}
+
+.voice-invite-list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  max-height: min(46vh, 380px);
+  overflow-y: auto;
+}
+
+.voice-invite-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px;
+  border-radius: 6px;
+}
+
+.voice-invite-row:hover {
+  background: var(--dc-hover);
+}
+
+.voice-invite-main {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.voice-invite-main strong {
+  color: #f2f3f5;
+  font-size: 14px;
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.voice-invite-main span {
+  color: var(--dc-muted);
+  font-size: 12px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.voice-invite-stack {
+  position: fixed;
+  top: calc(14px + env(safe-area-inset-top, 0px));
+  right: calc(14px + env(safe-area-inset-right, 0px));
+  z-index: 78;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  width: min(360px, calc(100vw - 28px));
+  pointer-events: none;
+}
+
+.voice-invite-card {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 12px;
+  border: 1px solid rgba(88, 101, 242, 0.45);
+  border-radius: 8px;
+  background: #23272f;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.36);
+  pointer-events: auto;
+}
+
+.voice-invite-card-icon {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 34px;
+  height: 34px;
+  border-radius: 50%;
+  background: rgba(35, 165, 90, 0.2);
+  color: #3fca72;
+}
+
+.voice-invite-card-text {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.voice-invite-card-text strong {
+  color: #f2f3f5;
+  font-size: 13px;
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.voice-invite-card-text span {
+  color: var(--dc-muted);
+  font-size: 12px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+@media (max-width: 640px) {
+  .voice-invite-stack {
+    top: calc(10px + env(safe-area-inset-top, 0px));
+    right: 10px;
+    left: 10px;
+    width: auto;
+  }
+
+  .dc-voice-controls {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+
+  .dc-voice-ctrl {
+    font-size: 11px;
+    padding: 7px 3px;
+  }
 }

@@ -37,6 +37,7 @@ const emit = defineEmits<{
   joinVoice: [channel: Channel];
   leaveVoice: [];
   toggleMute: [];
+  inviteFriends: [];
   openInvite: [];
   openCreateChannel: [];
   leaveGroup: [];
@@ -259,6 +260,15 @@ function pick(action: "invite" | "create" | "leave") {
           >
             <Icon :name="voiceMuted ? 'mic-off' : 'mic'" :size="17" />
             <span>{{ voiceMuted ? "取消静音" : "静音" }}</span>
+          </button>
+          <button
+            class="dc-voice-ctrl"
+            type="button"
+            title="邀请好友加入语音"
+            @click="emit('inviteFriends')"
+          >
+            <Icon name="user-plus" :size="17" />
+            <span>邀请好友</span>
           </button>
           <button
             class="dc-voice-ctrl danger"

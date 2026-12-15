@@ -18,6 +18,7 @@ import {
   type PresenceSettings,
   type PresenceStatus,
   type User,
+  type VoiceInvite,
 } from "./lib/api";
 import {
   voice as voiceApi,
@@ -36,6 +37,8 @@ import DmChat from "./components/DmChat.vue";
 import ProfileDialog from "./components/ProfileDialog.vue";
 import CreateGroupDialog from "./components/CreateGroupDialog.vue";
 import JoinGroupDialog from "./components/JoinGroupDialog.vue";
+import VoiceInviteDialog from "./components/VoiceInviteDialog.vue";
+import Icon from "./components/Icon.vue";
 import logoLight from "./assets/lume-logo-light.png";
 
 interface Toast {
@@ -137,6 +140,14 @@ const voiceJoiningChannelId = ref<string | null>(null);
 let pendingVoiceEvents: VoiceEventPayload[] = [];
 let unlistenVoice: (() => void) | null = null;
 let voiceNoticeTimer: ReturnType<typeof setTimeout> | null = null;
+const voiceInvites = ref<VoiceInvite[]>([]);
+const voiceInviteDialogOpen = ref(false);
+const invitedVoiceFriendIds = ref<string[]>([]);
+const invitingFriendId = ref<string | null>(null);
+const acceptingInviteId = ref<string | null>(null);
+const voiceGroupName = computed(
+  () => groups.value.find((group) => group.id === voice.value?.groupId)?.name ?? "",
+);
 
 const voiceParticipants = computed<VoiceParticipantView[]>(() => {
   const session = voice.value;
@@ -510,6 +521,72 @@ async function leaveVoice() {
   pushToast(`已离开语音 #${name}`, "ok");
 }
 
+async function openVoiceInviteDialog() {
+  if (!voice.value) {
+    pushToast("先加入一个语音频道，再邀请好友", "bad");
+    return;
+  }
+  invitedVoiceFriendIds.value = [];
+  voiceInviteDialogOpen.value = true;
+  await refreshFriends(true);
+}
+
+async function inviteFriendToVoice(friendId: string) {
+  if (!voice.value || invitingFriendId.value) return;
+  invitingFriendId.value = friendId;
+  try {
+    await api.inviteFriendToVoice(friendId, voice.value.channelId);
+    if (!invitedVoiceFriendIds.value.includes(friendId)) {
+      invitedVoiceFriendIds.value = [...invitedVoiceFriendIds.value, friendId];
+    }
+    const friend = friends.value?.friends.find((item) => item.user.id === friendId);
+    const name = friend ? friend.remark || friend.user.displayName || friend.user.username : "好友";
+    pushToast(`已邀请 ${name} 加入语音`, "ok");
+  } catch (error) {
+    const normalized = normalizeError(error);
+    if (normalized.code === "unauthorized") handleUnauthorized();
+    else pushToast(normalized.message, "bad");
+  } finally {
+    invitingFriendId.value = null;
+  }
+}
+
+async function acceptVoiceInvite(invite: VoiceInvite) {
+  if (acceptingInviteId.value) return;
+  acceptingInviteId.value = invite.id;
+  try {
+    const accepted = await api.acceptVoiceInvite(invite.id);
+    voiceInvites.value = voiceInvites.value.filter((item) => item.id !== invite.id);
+    await joinVoice(accepted.groupId, accepted.channelId, accepted.channelName);
+    if (
+      voice.value?.groupId === accepted.groupId &&
+      voice.value?.channelId === accepted.channelId
+    ) {
+      await openChannelFromNotification(accepted.groupId, accepted.channelId);
+    }
+  } catch (error) {
+    const normalized = normalizeError(error);
+    if (normalized.code === "unauthorized") handleUnauthorized();
+    else {
+      voiceInvites.value = voiceInvites.value.filter((item) => item.id !== invite.id);
+      pushToast(normalized.message, "bad");
+    }
+  } finally {
+    acceptingInviteId.value = null;
+  }
+}
+
+async function declineVoiceInvite(invite: VoiceInvite) {
+  voiceInvites.value = voiceInvites.value.filter((item) => item.id !== invite.id);
+  try {
+    await api.declineVoiceInvite(invite.id);
+  } catch (error) {
+    const normalized = normalizeError(error);
+    if (normalized.code === "unauthorized") handleUnauthorized();
+    else pushToast(normalized.message, "bad");
+  }
+}
+
 function ensureSelectedChannel() {
   const channels = detail.value?.channels ?? [];
   if (channels.length === 0) {
@@ -541,6 +618,11 @@ function clearSessionState() {
   profileDialog.value = null;
   settings.value = null;
   presence.value = null;
+  voiceInvites.value = [];
+  voiceInviteDialogOpen.value = false;
+  invitedVoiceFriendIds.value = [];
+  invitingFriendId.value = null;
+  acceptingInviteId.value = null;
   stopPresenceHeartbeat();
   resetSelfMuteTracking();
   stopNotificationSession();
@@ -708,6 +790,7 @@ function applyActivity(
   uid: string,
 ) {
   if (user.value?.id !== uid) return;
+  if (Array.isArray(data.voiceInvites)) voiceInvites.value = data.voiceInvites;
   if (data.channels) {
     const latest: Record<string, { at: number; authorId: string }> = {};
     for (const channel of data.channels) {
@@ -1229,6 +1312,7 @@ onMounted(async () => {
       @join-voice="selectVoiceFromSidebar"
       @leave-voice="leaveVoice"
       @toggle-mute="toggleVoiceMute"
+      @invite-friends="openVoiceInviteDialog"
       @open-invite="groupPanelRef?.openInvite()"
       @open-create-channel="groupPanelRef?.openCreateChannel()"
       @leave-group="groupPanelRef?.requestLeave()"
@@ -1332,6 +1416,39 @@ onMounted(async () => {
       @unauthorized="handleUnauthorized"
       @account-deleted="handleAccountDeleted"
     />
+    <VoiceInviteDialog
+      v-if="voiceInviteDialogOpen && voice"
+      :friends="friends?.friends ?? []"
+      :group-name="voiceGroupName"
+      :channel-name="voice.channelName"
+      :invited-ids="invitedVoiceFriendIds"
+      :busy-id="invitingFriendId"
+      @invite="inviteFriendToVoice"
+      @close="voiceInviteDialogOpen = false"
+    />
+  </div>
+
+  <div v-if="voiceInvites.length > 0" class="voice-invite-stack" aria-live="polite">
+    <div v-for="invite in voiceInvites" :key="invite.id" class="voice-invite-card">
+      <span class="voice-invite-card-icon" aria-hidden="true">
+        <Icon name="phone" :size="18" />
+      </span>
+      <div class="voice-invite-card-text">
+        <strong>{{ invite.fromUserName }} 邀请你加入语音</strong>
+        <span>{{ invite.groupName }} · #{{ invite.channelName }}</span>
+      </div>
+      <button
+        class="btn small primary"
+        type="button"
+        :disabled="acceptingInviteId === invite.id"
+        @click="acceptVoiceInvite(invite)"
+      >
+        {{ acceptingInviteId === invite.id ? "加入中…" : "加入" }}
+      </button>
+      <button class="btn small ghost" type="button" @click="declineVoiceInvite(invite)">
+        忽略
+      </button>
+    </div>
   </div>
 
   <div class="toast-stack" aria-live="polite" aria-atomic="false">

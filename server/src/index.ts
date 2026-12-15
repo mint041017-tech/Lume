@@ -1682,6 +1682,7 @@ async function handleGetGroup(request: Request, env: Env, groupId: string): Prom
   const { role, group } = await requireMember(env, groupId, auth.user.id);
 
   const now = Date.now();
+  const voiceNowSeconds = Math.floor(now / 1000);
   const [channelsResult, membersResult, eventsResult, countResult] = await Promise.all([
     env.DB.prepare(
       "SELECT id, name, created_at FROM channels WHERE group_id = ? ORDER BY created_at ASC, rowid ASC",
@@ -1699,7 +1700,7 @@ async function handleGetGroup(request: Request, env: Env, groupId: string): Prom
         ORDER BY CASE gm.role WHEN 'owner' THEN 0 WHEN 'admin' THEN 1 ELSE 2 END,
                  u.display_name COLLATE NOCASE ASC`,
     )
-      .bind(now, groupId)
+    .bind(voiceNowSeconds, groupId)
       .all<{
         id: string;
         username: string;
@@ -3141,7 +3142,7 @@ async function publicProfile(
   const voice = await env.DB.prepare(
     "SELECT 1 AS x FROM voice_sessions WHERE user_id = ? AND expires_at > ? LIMIT 1",
   )
-    .bind(userId, now)
+    .bind(userId, Math.floor(now / 1000))
     .first<{ x: number }>();
   const presence = await readPresence(env, userId);
   const voiceVisible = presence === null || Boolean(presence.voice_visible);
@@ -3388,7 +3389,7 @@ async function handleListFriends(request: Request, env: Env): Promise<Response> 
       WHERE f.user_low_id = ? OR f.user_high_id = ?
       ORDER BY u.display_name COLLATE NOCASE ASC`,
   )
-    .bind(now, me, me, me, me)
+    .bind(Math.floor(now / 1000), me, me, me, me)
     .all<{
       id: string;
       since: number;
@@ -4124,6 +4125,171 @@ interface ChannelLatestRow {
   latest_at: number;
 }
 
+interface VoiceInviteRow {
+  id: string;
+  group_id: string;
+  channel_id: string;
+  from_user_id: string;
+  to_user_id: string;
+  accepted_at: number | null;
+  created_at: number;
+  expires_at: number;
+  group_name: string;
+  channel_name: string;
+  from_user_name: string;
+}
+
+const VOICE_INVITE_TTL_MS = 10 * 60 * 1000;
+
+async function handleCreateVoiceInvite(
+  request: Request,
+  env: Env,
+  friendId: string,
+): Promise<Response> {
+  const auth = await authenticate(request, env);
+  const me = auth.user.id;
+  if (friendId === me) {
+    throw new HttpError(400, "invalid_target", "不能邀请自己加入语音");
+  }
+  const body = await readJson(request);
+  const channelId = requireString(body, "channelId", "频道", { min: 1, max: 64 });
+  if (!(await areFriends(env, me, friendId))) {
+    throw new HttpError(403, "not_friends", "只能邀请好友加入语音频道");
+  }
+  const channel = await env.DB.prepare(
+    "SELECT id, group_id, name FROM channels WHERE id = ?",
+  )
+    .bind(channelId)
+    .first<{ id: string; group_id: string; name: string }>();
+  if (!channel) {
+    throw new HttpError(404, "channel_not_found", "频道不存在或你没有访问权限");
+  }
+  await requireMember(env, channel.group_id, me);
+  const targetMembership = await getMembership(env, channel.group_id, friendId);
+  if (!targetMembership) {
+    throw new HttpError(
+      409,
+      "friend_not_member",
+      "对方不在该群组中，无法加入该语音频道",
+    );
+  }
+  const now = Date.now();
+  const active = await env.DB.prepare(
+    `SELECT 1 AS x FROM voice_sessions
+      WHERE channel_id = ? AND user_id = ? AND expires_at > ?`,
+  )
+    .bind(channel.id, me, Math.floor(now / 1000))
+    .first<{ x: number }>();
+  if (!active) {
+    throw new HttpError(409, "inviter_not_in_voice", "你当前不在该语音频道，无法发出邀请");
+  }
+  const group = await env.DB.prepare("SELECT name FROM groups WHERE id = ?")
+    .bind(channel.group_id)
+    .first<{ name: string }>();
+  if (!group) {
+    throw new HttpError(404, "group_not_found", "群组不存在或你没有访问权限");
+  }
+  const id = crypto.randomUUID();
+  const expiresAt = now + VOICE_INVITE_TTL_MS;
+  await env.DB.batch([
+    env.DB.prepare(
+      `DELETE FROM voice_invites
+        WHERE from_user_id = ? AND to_user_id = ? AND channel_id = ? AND accepted_at IS NULL`,
+    ).bind(me, friendId, channel.id),
+    env.DB.prepare(
+      `INSERT INTO voice_invites
+         (id, group_id, channel_id, from_user_id, to_user_id, created_at, expires_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?)`,
+    ).bind(id, channel.group_id, channel.id, me, friendId, now, expiresAt),
+  ]);
+  const inviter = await publicProfile(env, me, false);
+  return json(
+    {
+      invite: {
+        id,
+        groupId: channel.group_id,
+        groupName: group.name,
+        channelId: channel.id,
+        channelName: channel.name,
+        fromUserId: me,
+        fromUserName: auth.user.displayName,
+        toUserId: friendId,
+        createdAt: now,
+        expiresAt,
+        fromUser: inviter,
+      },
+    },
+    201,
+  );
+}
+
+async function handleAcceptVoiceInvite(
+  request: Request,
+  env: Env,
+  inviteId: string,
+): Promise<Response> {
+  const auth = await authenticate(request, env);
+  const me = auth.user.id;
+  const now = Date.now();
+  const invite = await env.DB.prepare(
+    `SELECT vi.id, vi.group_id, vi.channel_id, vi.from_user_id, vi.to_user_id,
+            vi.accepted_at, vi.created_at, vi.expires_at,
+            g.name AS group_name, c.name AS channel_name
+       FROM voice_invites vi
+       JOIN groups g ON g.id = vi.group_id
+       JOIN channels c ON c.id = vi.channel_id
+      WHERE vi.id = ? AND vi.to_user_id = ?`,
+  )
+    .bind(inviteId, me)
+    .first<VoiceInviteRow>();
+  if (!invite) {
+    throw new HttpError(404, "invite_not_found", "语音邀请不存在或已失效");
+  }
+  if (invite.accepted_at !== null) {
+    throw new HttpError(409, "invite_handled", "语音邀请已处理");
+  }
+  if (invite.expires_at <= now) {
+    throw new HttpError(410, "invite_expired", "语音邀请已过期");
+  }
+  if (!(await areFriends(env, invite.from_user_id, me))) {
+    throw new HttpError(403, "not_friends", "对方已不是你的好友");
+  }
+  const membership = await requireMember(env, invite.group_id, me);
+  throwIfMuted(membership);
+  const active = await env.DB.prepare(
+    `SELECT 1 AS x FROM voice_sessions
+      WHERE channel_id = ? AND user_id = ? AND expires_at > ?`,
+  )
+    .bind(invite.channel_id, invite.from_user_id, Math.floor(now / 1000))
+    .first<{ x: number }>();
+  if (!active) {
+    throw new HttpError(409, "inviter_not_in_voice", "对方已不在该语音频道");
+  }
+  await env.DB.prepare(
+    "UPDATE voice_invites SET accepted_at = ? WHERE id = ? AND accepted_at IS NULL",
+  )
+    .bind(now, inviteId)
+    .run();
+  return json({
+    groupId: invite.group_id,
+    groupName: invite.group_name,
+    channelId: invite.channel_id,
+    channelName: invite.channel_name,
+  });
+}
+
+async function handleDeclineVoiceInvite(
+  request: Request,
+  env: Env,
+  inviteId: string,
+): Promise<Response> {
+  const auth = await authenticate(request, env);
+  await env.DB.prepare("DELETE FROM voice_invites WHERE id = ? AND to_user_id = ?")
+    .bind(inviteId, auth.user.id)
+    .run();
+  return json({ ok: true });
+}
+
 // 跨群组的新消息通知源：只返回当前用户所在群组的其他成员消息，客户端按本地游标轮询。
 async function handleChannelActivity(
   request: Request,
@@ -4152,9 +4318,41 @@ async function handleChannelActivity(
     latestAt: row.latest_at,
     latestAuthorId: row.latest_author_id,
   }));
+  const voiceInviteRows = await env.DB.prepare(
+    `SELECT vi.id, vi.group_id, vi.channel_id, vi.from_user_id, vi.to_user_id,
+            vi.accepted_at, vi.created_at, vi.expires_at,
+            g.name AS group_name, c.name AS channel_name, u.display_name AS from_user_name
+       FROM voice_invites vi
+       JOIN groups g ON g.id = vi.group_id
+       JOIN channels c ON c.id = vi.channel_id
+       JOIN users u ON u.id = vi.from_user_id
+       JOIN group_members gm ON gm.group_id = vi.group_id AND gm.user_id = vi.to_user_id
+       JOIN voice_sessions vs
+         ON vs.channel_id = vi.channel_id AND vs.user_id = vi.from_user_id AND vs.expires_at > ?
+       JOIN friendships f ON
+         (f.user_low_id = vi.from_user_id AND f.user_high_id = vi.to_user_id)
+         OR (f.user_high_id = vi.from_user_id AND f.user_low_id = vi.to_user_id)
+      WHERE vi.to_user_id = ? AND vi.accepted_at IS NULL AND vi.expires_at > ?
+        AND (g.dissolve_at IS NULL OR g.dissolve_at > ?)
+      ORDER BY vi.created_at DESC
+      LIMIT 20`,
+  )
+    .bind(Math.floor(now / 1000), me, now, now)
+    .all<VoiceInviteRow>();
+  const voiceInvites = (voiceInviteRows.results ?? []).map((row) => ({
+    id: row.id,
+    groupId: row.group_id,
+    groupName: row.group_name,
+    channelId: row.channel_id,
+    channelName: row.channel_name,
+    fromUserId: row.from_user_id,
+    fromUserName: row.from_user_name,
+    createdAt: row.created_at,
+    expiresAt: row.expires_at,
+  }));
   const rawSince = url.searchParams.get("since");
   if (rawSince === null) {
-    return json({ cursor: now, messages: [], channels });
+    return json({ cursor: now, messages: [], channels, voiceInvites });
   }
   const since = Number(rawSince);
   if (!Number.isFinite(since) || since < 0) {
@@ -4186,6 +4384,7 @@ async function handleChannelActivity(
   return json({
     cursor: truncated && last ? last.created_at : now,
     channels,
+    voiceInvites,
     messages: list.map((row) => ({
       id: row.id,
       groupId: row.group_id,
@@ -4288,6 +4487,13 @@ async function route(request: Request, env: Env): Promise<Response> {
     if (segments.length === 3 && method === "PATCH") {
       return handleUpdateFriend(request, env, segments[2]);
     }
+    if (
+      segments.length === 4 &&
+      segments[3] === "voice-invite" &&
+      method === "POST"
+    ) {
+      return handleCreateVoiceInvite(request, env, segments[2]);
+    }
     if (segments.length === 4 && segments[2] === "requests" && method === "DELETE") {
       return handleCancelFriendRequest(request, env, segments[3]);
     }
@@ -4343,6 +4549,19 @@ async function route(request: Request, env: Env): Promise<Response> {
 
   if (segments[1] === "channels" && segments.length === 3 && segments[2] === "activity") {
     if (method === "GET") return handleChannelActivity(request, env, url);
+  }
+
+  if (
+    segments[1] === "voice-invites" &&
+    segments.length === 4 &&
+    segments[3] === "accept" &&
+    method === "POST"
+  ) {
+    return handleAcceptVoiceInvite(request, env, segments[2]);
+  }
+
+  if (segments[1] === "voice-invites" && segments.length === 3 && method === "DELETE") {
+    return handleDeclineVoiceInvite(request, env, segments[2]);
   }
 
   if (
@@ -4485,6 +4704,9 @@ export default {
   },
   async scheduled(_controller, env, ctx) {
     await purgeDueGroups(env);
+    await env.DB.prepare("DELETE FROM voice_invites WHERE expires_at <= ?")
+      .bind(Date.now())
+      .run();
     const rows = await env.DB.prepare(
       "SELECT id, retention_days FROM groups WHERE retention_days IS NOT NULL",
     ).all<{ id: string; retention_days: number }>();

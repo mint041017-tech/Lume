@@ -807,6 +807,37 @@ pub struct ChannelActivityResponse {
     pub cursor: i64,
     #[serde(default)]
     pub messages: Vec<ChannelActivityMessage>,
+    #[serde(default)]
+    pub voice_invites: Vec<VoiceInvite>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VoiceInvite {
+    pub id: String,
+    pub group_id: String,
+    pub group_name: String,
+    pub channel_id: String,
+    pub channel_name: String,
+    pub from_user_id: String,
+    pub from_user_name: String,
+    pub created_at: i64,
+    pub expires_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VoiceInviteEnvelope {
+    pub invite: VoiceInvite,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VoiceInviteAccepted {
+    pub group_id: String,
+    pub group_name: String,
+    pub channel_id: String,
+    pub channel_name: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1960,6 +1991,50 @@ impl ApiClient {
             None => "/api/channels/activity".to_string(),
         };
         self.request(Method::GET, &path, Some(token), None).await
+    }
+
+    pub async fn invite_friend_to_voice(
+        &self,
+        token: &str,
+        friend_id: &str,
+        channel_id: &str,
+    ) -> Result<VoiceInvite, ApiError> {
+        let body = serde_json::json!({ "channelId": channel_id });
+        let envelope: VoiceInviteEnvelope = self
+            .request(
+                Method::POST,
+                &format!("/api/friends/{}/voice-invite", url_encode(friend_id)),
+                Some(token),
+                Some(&body),
+            )
+            .await?;
+        Ok(envelope.invite)
+    }
+
+    pub async fn accept_voice_invite(
+        &self,
+        token: &str,
+        invite_id: &str,
+    ) -> Result<VoiceInviteAccepted, ApiError> {
+        self.request(
+            Method::POST,
+            &format!("/api/voice-invites/{}/accept", url_encode(invite_id)),
+            Some(token),
+            None,
+        )
+        .await
+    }
+
+    pub async fn decline_voice_invite(&self, token: &str, invite_id: &str) -> Result<(), ApiError> {
+        let _: Value = self
+            .request(
+                Method::DELETE,
+                &format!("/api/voice-invites/{}", url_encode(invite_id)),
+                Some(token),
+                None,
+            )
+            .await?;
+        Ok(())
     }
 }
 

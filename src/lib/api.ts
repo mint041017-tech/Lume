@@ -152,6 +152,26 @@ export interface ChannelActivityMessage {
 export interface ChannelActivityResponse {
   cursor: number;
   messages: ChannelActivityMessage[];
+  voiceInvites: VoiceInvite[];
+}
+
+export interface VoiceInvite {
+  id: string;
+  groupId: string;
+  groupName: string;
+  channelId: string;
+  channelName: string;
+  fromUserId: string;
+  fromUserName: string;
+  createdAt: number;
+  expiresAt: number;
+}
+
+export interface VoiceInviteAccepted {
+  groupId: string;
+  groupName: string;
+  channelId: string;
+  channelName: string;
 }
 
 export interface DmMessage {
@@ -470,6 +490,12 @@ export const api = {
   listDmThreads: () => invoke<DmThread[]>("dm_threads"),
   channelActivity: (since?: number) =>
     invoke<ChannelActivityResponse>("channel_activity", { since: since ?? null }),
+  inviteFriendToVoice: (friendId: string, channelId: string) =>
+    invoke<VoiceInvite>("invite_friend_to_voice", { friendId, channelId }),
+  acceptVoiceInvite: (inviteId: string) =>
+    invoke<VoiceInviteAccepted>("accept_voice_invite", { inviteId }),
+  declineVoiceInvite: (inviteId: string) =>
+    invoke<void>("decline_voice_invite", { inviteId }),
   listDmMessages: (peerId: string, query: { before?: string; after?: string; limit?: number } = {}) =>
     invoke<DmMessagePage>("dm_messages", {
       peerId,

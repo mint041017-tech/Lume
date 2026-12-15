@@ -23,6 +23,7 @@ defineProps<{
   loading: boolean;
   user: User;
   presence: PresenceSettings | null;
+  ignoreDnd?: boolean;
 }>();
 
 const emit = defineEmits<{
@@ -32,6 +33,7 @@ const emit = defineEmits<{
   openProfile: [];
   statusChange: [status: PresenceStatus];
   voiceVisible: [visible: boolean];
+  ignoreDnd: [enabled: boolean];
 }>();
 
 function displayName(thread: DmThread): string {
@@ -122,8 +124,10 @@ function displayName(thread: DmThread): string {
           :username="user.username"
           :user-id="user.id"
           :avatar-updated-at="user.avatarUpdatedAt"
+          :ignore-dnd="ignoreDnd"
           @change="emit('statusChange', $event)"
           @voice-visible="emit('voiceVisible', $event)"
+          @ignore-dnd="emit('ignoreDnd', $event)"
         />
         <button
           class="dc-icon-btn"

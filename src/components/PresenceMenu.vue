@@ -15,6 +15,7 @@ const props = defineProps<{
   avatarClass?: string;
   userId?: string;
   avatarUpdatedAt?: number;
+  ignoreDnd?: boolean;
 }>();
 
 const avatarUser = computed(() => ({
@@ -27,6 +28,7 @@ const avatarUser = computed(() => ({
 const emit = defineEmits<{
   change: [status: PresenceStatus];
   voiceVisible: [visible: boolean];
+  ignoreDnd: [enabled: boolean];
 }>();
 
 const open = ref(false);
@@ -46,6 +48,10 @@ function choose(status: PresenceStatus) {
 
 function toggleVoiceVisible(event: Event) {
   emit("voiceVisible", (event.target as HTMLInputElement).checked);
+}
+
+function toggleIgnoreDnd(event: Event) {
+  emit("ignoreDnd", (event.target as HTMLInputElement).checked);
 }
 
 function handleDocumentClick(event: MouseEvent) {
@@ -117,6 +123,18 @@ onBeforeUnmount(() => {
         <span>
           <strong>向他人显示“语音中”</strong>
           <small>关闭后好友和群成员看不到你在语音中；仍只显示在语音，不显示群组和频道。</small>
+        </span>
+      </label>
+      <div class="dc-presence-divider"></div>
+      <label class="dc-presence-toggle">
+        <input
+          type="checkbox"
+          :checked="!!props.ignoreDnd"
+          @change="toggleIgnoreDnd"
+        />
+        <span>
+          <strong>在此设备关闭勿扰同步</strong>
+          <small>勿扰状态仍与其他设备同步；开启后本设备在勿扰状态下也照常弹出消息与申请提醒。</small>
         </span>
       </label>
     </div>

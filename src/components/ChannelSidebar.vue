@@ -29,6 +29,7 @@ const props = defineProps<{
   role: Role;
   presence: PresenceSettings | null;
   unreadChannelIds: string[];
+  ignoreDnd?: boolean;
 }>();
 
 const emit = defineEmits<{
@@ -42,6 +43,7 @@ const emit = defineEmits<{
   logout: [];
   statusChange: [status: PresenceStatus];
   voiceVisible: [visible: boolean];
+  ignoreDnd: [enabled: boolean];
 }>();
 
 const menuOpen = ref(false);
@@ -278,8 +280,10 @@ function pick(action: "invite" | "create" | "leave") {
           :user-id="user.id"
           :avatar-updated-at="user.avatarUpdatedAt"
           :avatar-class="role"
+          :ignore-dnd="ignoreDnd"
           @change="emit('statusChange', $event)"
           @voice-visible="emit('voiceVisible', $event)"
+          @ignore-dnd="emit('ignoreDnd', $event)"
         />
         <button
           class="dc-icon-btn"

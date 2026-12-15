@@ -111,7 +111,7 @@ Agora RTC
 - 客户端 Rust：`api.rs` 增加 `PresenceSettings`/`PresenceStatus` 与 `get_presence`、`update_presence`、`presence_heartbeat`；`commands.rs` 新增同名 Tauri 命令并注册在 `lib.rs`；`MeResponse`/`PublicUser`/`Member` 类型携带 presence 与 `inVoice`。
 - 前端：新增 `src/components/PresenceMenu.vue`（底部用户面板，弹出在线/空闲/勿扰/隐身与“向他人显示‘语音中’”开关）；`ChannelSidebar.vue`、`FriendsSidebar.vue` 底部用户面板接入；`App.vue` 维护 `presence` 状态、每 60 秒心跳、8 秒好友/当前群详情轮询，状态变更后刷新好友与群详情；`DmWindow.vue` 也维持心跳；`FriendsHome.vue`、`ProfileDialog.vue`、`DmChat.vue`、`GroupPanel.vue` 及侧栏私信行显示状态点与文本（`presenceDot`/`presenceLabel`）；`discord.css` 追加对应样式。
 - 验证：`server/test/api.test.mjs` 扩展至 23 步通过；`pnpm build`、`cargo test`（6 项）、`cargo check` 通过；Windows 桌面端经 CDP 实测在线→空闲→隐身切换、语音可见性开关、好友列表显示对方“勿扰”、私聊窗口头部显示对方状态；Android x86_64 模拟器安装 debug APK 实测用户面板状态显示、状态菜单弹出与切换空闲正常。
-- 已知限制：勿扰已用于屏蔽群组消息/私聊/好友申请的应用内提醒（见「群组消息提醒与未读红点」）；按设备本地关闭勿扰同步尚未实现；空闲目前为手动状态，无操作超时自动判定未实现；在线超时判定依赖 5 分钟窗口。
+- 已知限制：勿扰已用于屏蔽群组消息/私聊/好友申请的应用内提醒（见「群组消息提醒与未读红点」）；按设备本地关闭勿扰同步已于 2026-12-15 落地（`PresenceMenu.vue` 的「在此设备关闭勿扰同步」开关，`lume:ignore-dnd-sync`，开启后状态仍同步但本设备照常提醒）；空闲目前为手动状态，无操作超时自动判定未实现；在线超时判定依赖 5 分钟窗口。
 
 ### 群组禁言（§2.4，2026-12-15）
 
@@ -155,7 +155,7 @@ Agora RTC
 - Rust：`api.rs` 新增 `ChannelActivityMessage/ChannelActivityChannel/ChannelActivityResponse` 与 `channel_activity(since, limit)`；`commands.rs`/`lib.rs` 注册 `channel_activity` 命令。
 - 前端：`src/lib/api.ts` 增加类型与 `channelActivity`；`App.vue` 登录后启动通知会话，每 4 秒轮询（聚焦时立即轮询），维护 `channelLatest`、`channelSeen`（localStorage `lume:channel-seen:<uid>`）、通知游标（`lume:notify-cursor:<uid>`）、DM 最后消息指纹与好友申请集合；`pushNotice` 显示可点击 Toast（标题+摘要，最多 4 条提醒，6.5 秒消失），频道提醒点击跳转对应群组/频道，私聊提醒调用独立私聊窗口入口，好友申请提醒切到待处理页；`ChannelSidebar.vue` 接收 `unreadChannelIds` 并在频道行显示红点；窗口在前台且正在查看的频道/私聊不提醒并标记已看；勿扰状态屏蔽所有提醒但保留未读。
 - 验证：`server/test/api.test.mjs` 29 步通过、`pnpm build`、`cargo test`（6 项）通过；Windows 桌面端 CDP 实测频道提醒与红点、同群/跨群 Toast 点击跳转并清除红点、正在查看频道不提醒、勿扰屏蔽提醒但保留红点、私聊提醒与好友申请提醒；Android x86_64 模拟器安装 debug APK 实测跨群 Toast 与频道红点正常、Toast 位于底部安全区上方。
-- 边界：当前为应用内 Toast；桌面系统级通知、最小化/未聚焦通知、悬浮层通知入口、Android 系统通知栏通知留待后续。勿扰通知屏蔽已落地并验证；按设备本地关闭勿扰同步与空闲自动判定仍未实现。
+- 边界：当前为应用内 Toast；桌面系统级通知、最小化/未聚焦通知、悬浮层通知入口、Android 系统通知栏通知留待后续。勿扰通知屏蔽已落地并验证；勿扰通知屏蔽与本机忽略勿扰同步已落地并验证；空闲自动判定仍未实现。
 
 ## 6. 实现前必须先读
 
@@ -166,6 +166,6 @@ Agora RTC
 
 ## 7. 第一件事
 
-**群组消息提醒与未读红点**（§2.6 服务端活动接口、客户端轮询、频道未读红点、跨群/私聊/好友申请可点击应用内提醒与勿扰屏蔽）已完成并在桌面端与 Android 模拟器验证；此前完成的**头像与群组图标**（§2.6）、**账号注销**（§2.2）、**群组解散预告与本机完整归档**（§2.4）保持通过。下一步按第 5 节顺序继续：第 2.4 剩余实时主持能力（语音内移出、服务器静音、共享权限、录制规则等，需结合真实 Agora 凭据）；第 3 步仍受真实 Agora App ID 与 App Certificate 阻塞，凭据到位后验证 Windows↔Android 同频道双向通话、延迟/音质与掉线重连，以及 Android 后台保活与真实语音会话中的租约替换/权限撤销推送；不依赖 Agora 的候选改进：好友语音房邀请入口、非好友直接发起私聊入口、按设备本地关闭勿扰同步；入群上限与“最不活跃群组”提示（§2.3）已在 `GroupLimitList.vue` 补齐并完成桌面端验证；随后推进第 5 步屏幕分享闭环、§2.7 录音/设备/回放确认、§2.8/§2.9 悬浮层与 Android 通知。
+**群组消息提醒与未读红点**（§2.6 服务端活动接口、客户端轮询、频道未读红点、跨群/私聊/好友申请可点击应用内提醒与勿扰屏蔽）已完成并在桌面端与 Android 模拟器验证；此前完成的**头像与群组图标**（§2.6）、**账号注销**（§2.2）、**群组解散预告与本机完整归档**（§2.4）保持通过。下一步按第 5 节顺序继续：第 2.4 剩余实时主持能力（语音内移出、服务器静音、共享权限、录制规则等，需结合真实 Agora 凭据）；第 3 步仍受真实 Agora App ID 与 App Certificate 阻塞，凭据到位后验证 Windows↔Android 同频道双向通话、延迟/音质与掉线重连，以及 Android 后台保活与真实语音会话中的租约替换/权限撤销推送；不依赖 Agora 的候选改进：好友语音房邀请入口、非好友直接发起私聊入口；入群上限与“最不活跃群组”提示（§2.3）已在 `GroupLimitList.vue` 补齐并完成桌面端验证，按设备本地关闭勿扰同步也已在 `PresenceMenu.vue` 补齐；随后推进第 5 步屏幕分享闭环、§2.7 录音/设备/回放确认、§2.8/§2.9 悬浮层与 Android 通知。
 
 第 3 步需要真实的 Agora App ID 与 App Certificate（用于 Cloudflare 本地签发 Token）。当前工程与文档中未提供凭据，开始前需由用户提供或确认测试项目；不要用占位凭据假装完成语音验证。

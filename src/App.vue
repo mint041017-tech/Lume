@@ -96,6 +96,16 @@ let knownDmLast = new Map<string, string>();
 let friendsBaselineReady = false;
 let knownIncomingIds = new Set<string>();
 const notifiedActivityIds = new Set<string>();
+const IGNORE_DND_KEY = "lume:ignore-dnd-sync";
+const ignoreDndSync = ref(
+  (() => {
+    try {
+      return localStorage.getItem(IGNORE_DND_KEY) === "1";
+    } catch {
+      return false;
+    }
+  })(),
+);
 
 const dmUnread = computed(() =>
   dmThreads.value.reduce((total, thread) => total + thread.unreadCount, 0),
@@ -180,7 +190,7 @@ function pushToast(message: string, tone: "ok" | "bad" = "ok") {
 }
 
 function pushNotice(title: string, body: string, onClick: () => void) {
-  if (!user.value || presence.value?.status === "dnd") return;
+  if (!user.value || (presence.value?.status === "dnd" && !ignoreDndSync.value)) return;
   const id = ++toastSeq;
   toasts.value.push({
     id,
@@ -867,6 +877,23 @@ async function changeVoiceVisibility(visible: boolean) {
   }
 }
 
+function changeIgnoreDnd(enabled: boolean) {
+  ignoreDndSync.value = enabled;
+  try {
+    if (enabled) localStorage.setItem(IGNORE_DND_KEY, "1");
+    else localStorage.removeItem(IGNORE_DND_KEY);
+  } catch {
+    // Local storage unavailable: the choice still applies to this window session.
+  }
+  const presetName = presenceLabel(presence.value?.status);
+  pushToast(
+    enabled
+      ? "已在此设备关闭勿扰同步，勿扰状态下仍会提醒"
+      : `已恢复勿扰同步（当前状态：${presetName}）`,
+    "ok",
+  );
+}
+
 function startFriendsPolling() {
   stopFriendsPolling();
   friendsTimer = setInterval(() => {
@@ -1197,6 +1224,7 @@ onMounted(async () => {
       :role="detail?.group.role ?? 'member'"
       :presence="presence"
       :unread-channel-ids="unreadChannelIds"
+      :ignore-dnd="ignoreDndSync"
       @select-channel="selectChannel"
       @join-voice="selectVoiceFromSidebar"
       @leave-voice="leaveVoice"
@@ -1207,6 +1235,7 @@ onMounted(async () => {
       @logout="logout"
       @status-change="changePresenceStatus"
       @voice-visible="changeVoiceVisibility"
+      @ignore-dnd="changeIgnoreDnd"
     />
 
     <GroupPanel
@@ -1248,12 +1277,14 @@ onMounted(async () => {
         :loading="friendsLoading"
         :user="user"
         :presence="presence"
+        :ignore-dnd="ignoreDndSync"
         @select-tab="selectFriendsTab"
         @select-thread="openDm($event.peer.id)"
         @logout="logout"
         @open-profile="profileDialog = { targetId: null, isSelf: true }"
         @status-change="changePresenceStatus"
         @voice-visible="changeVoiceVisibility"
+        @ignore-dnd="changeIgnoreDnd"
       />
 
       <DmChat

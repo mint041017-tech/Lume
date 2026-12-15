@@ -28,6 +28,7 @@ const props = defineProps<{
   user: User;
   role: Role;
   presence: PresenceSettings | null;
+  unreadChannelIds: string[];
 }>();
 
 const emit = defineEmits<{
@@ -158,6 +159,12 @@ function pick(action: "invite" | "create" | "leave") {
               >
                 <Icon name="hash" :size="18" class="dc-ch-icon" />
                 <span class="dc-ch-name">{{ channel.name }}</span>
+                <span
+                  v-if="unreadChannelIds.includes(channel.id) && selectedChannelId !== channel.id"
+                  class="dc-ch-unread"
+                  title="有新消息"
+                  aria-label="有新消息"
+                ></span>
                 <span v-if="voiceChannelId === channel.id" class="dc-ch-live" aria-hidden="true">
                   <Icon :name="voiceStatus === 'connected' ? 'speaker' : 'phone'" :size="14" />
                 </span>

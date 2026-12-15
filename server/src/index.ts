@@ -4105,6 +4105,102 @@ async function handleMarkDmRead(
   return json({ ok: true, lastReadAt: now });
 }
 
+interface ChannelActivityRow {
+  id: string;
+  group_id: string;
+  channel_id: string;
+  author_id: string;
+  content: string;
+  created_at: number;
+  group_name: string;
+  channel_name: string;
+  author_name: string;
+  attachment_count: number;
+}
+
+interface ChannelLatestRow {
+  channel_id: string;
+  latest_author_id: string;
+  latest_at: number;
+}
+
+// 跨群组的新消息通知源：只返回当前用户所在群组的其他成员消息，客户端按本地游标轮询。
+async function handleChannelActivity(
+  request: Request,
+  env: Env,
+  url: URL,
+): Promise<Response> {
+  const auth = await authenticate(request, env);
+  const me = auth.user.id;
+  const now = Date.now();
+  const channelRows = await env.DB.prepare(
+    `SELECT c.id AS channel_id, m.author_id AS latest_author_id, m.created_at AS latest_at
+       FROM channels c
+       JOIN groups g ON g.id = c.group_id
+       JOIN group_members gm ON gm.group_id = c.group_id AND gm.user_id = ?
+       JOIN messages m ON m.id = (
+         SELECT m2.id FROM messages m2
+          WHERE m2.channel_id = c.id AND m2.kind = 'user' AND m2.expired_at IS NULL
+          ORDER BY m2.created_at DESC, m2.rowid DESC LIMIT 1
+       )
+      WHERE (g.dissolve_at IS NULL OR g.dissolve_at > ?)`,
+  )
+    .bind(me, now)
+    .all<ChannelLatestRow>();
+  const channels = (channelRows.results ?? []).map((row) => ({
+    channelId: row.channel_id,
+    latestAt: row.latest_at,
+    latestAuthorId: row.latest_author_id,
+  }));
+  const rawSince = url.searchParams.get("since");
+  if (rawSince === null) {
+    return json({ cursor: now, messages: [], channels });
+  }
+  const since = Number(rawSince);
+  if (!Number.isFinite(since) || since < 0) {
+    throw new HttpError(400, "invalid_since", "无效的消息通知游标");
+  }
+  const effectiveSince = Math.max(since, now - 10 * 60 * 1000);
+  const limit = 100;
+  const rows = await env.DB.prepare(
+    `SELECT m.id, m.group_id, m.channel_id, m.author_id, m.content, m.created_at,
+            g.name AS group_name, c.name AS channel_name, u.display_name AS author_name,
+            (SELECT COUNT(*) FROM attachments a WHERE a.message_id = m.id) AS attachment_count
+       FROM messages m
+       JOIN groups g ON g.id = m.group_id
+       JOIN channels c ON c.id = m.channel_id
+       JOIN group_members gm ON gm.group_id = m.group_id AND gm.user_id = ?
+       JOIN users u ON u.id = m.author_id
+      WHERE m.kind = 'user' AND m.author_id <> ?
+        AND m.created_at >= ? AND m.created_at <= ?
+        AND m.expired_at IS NULL
+        AND (g.dissolve_at IS NULL OR g.dissolve_at > ?)
+      ORDER BY m.created_at ASC, m.rowid ASC
+      LIMIT ?`,
+  )
+    .bind(me, me, effectiveSince, now, now, limit)
+    .all<ChannelActivityRow>();
+  const list = rows.results ?? [];
+  const truncated = list.length >= limit;
+  const last = list[list.length - 1];
+  return json({
+    cursor: truncated && last ? last.created_at : now,
+    channels,
+    messages: list.map((row) => ({
+      id: row.id,
+      groupId: row.group_id,
+      groupName: row.group_name,
+      channelId: row.channel_id,
+      channelName: row.channel_name,
+      authorId: row.author_id,
+      authorName: row.author_name,
+      content: row.content.length > 160 ? `${row.content.slice(0, 160)}…` : row.content,
+      hasAttachment: (row.attachment_count ?? 0) > 0,
+      createdAt: row.created_at,
+    })),
+  });
+}
+
 // ---------------------------------------------------------------------------
 // 路由入口
 // ---------------------------------------------------------------------------
@@ -4243,6 +4339,10 @@ async function route(request: Request, env: Env): Promise<Response> {
 
   if (segments[1] === "invites" && method === "POST" && segments.length === 4 && segments[3] === "redeem") {
     return handleRedeemInvite(request, env, segments[2]);
+  }
+
+  if (segments[1] === "channels" && segments.length === 3 && segments[2] === "activity") {
+    if (method === "GET") return handleChannelActivity(request, env, url);
   }
 
   if (

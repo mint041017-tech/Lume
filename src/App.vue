@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref } from "vue";
+import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { listen } from "@tauri-apps/api/event";
 import {
   api,
@@ -7,6 +7,8 @@ import {
   presenceLabel,
   type AuthSettings,
   type Channel,
+  type ChannelActivityMessage,
+  type ChannelActivityResponse,
   type DmThread,
   type FriendsResponse,
   type FriendsTab,
@@ -39,7 +41,16 @@ import logoLight from "./assets/lume-logo-light.png";
 interface Toast {
   id: number;
   message: string;
-  tone: "ok" | "bad";
+  tone: "ok" | "bad" | "notice";
+  title?: string;
+  body?: string;
+  onClick?: () => void;
+}
+
+interface ActivityChannelLatest {
+  channelId: string;
+  latestAt: number;
+  latestAuthorId: string;
 }
 
 const booting = ref(true);
@@ -64,6 +75,8 @@ const profileDialog = ref<{ targetId: string | null; isSelf: boolean } | null>(n
 const settings = ref<AuthSettings | null>(null);
 const presence = ref<PresenceSettings | null>(null);
 const toasts = ref<Toast[]>([]);
+const channelLatest = ref<Record<string, { at: number; authorId: string }>>({});
+const channelSeen = ref<Record<string, number>>({});
 const groupPanelRef = ref<InstanceType<typeof GroupPanel> | null>(null);
 const isMobileClient = /Android|iPhone|iPad|iPod/i.test(navigator.userAgent);
 let toastSeq = 0;
@@ -72,6 +85,17 @@ let friendsRefreshing = false;
 let presenceTimer: ReturnType<typeof setInterval> | null = null;
 let selfMuteTimer: ReturnType<typeof setTimeout> | null = null;
 let knownMuteUntil: number | null = null;
+let notificationTimer: ReturnType<typeof setInterval> | null = null;
+let notificationPolling = false;
+let notificationCursor: number | null = null;
+let notificationUserId = "";
+let channelSeenStorageKey = "";
+let initialSeenPending = false;
+let dmBaselineReady = false;
+let knownDmLast = new Map<string, string>();
+let friendsBaselineReady = false;
+let knownIncomingIds = new Set<string>();
+const notifiedActivityIds = new Set<string>();
 
 const dmUnread = computed(() =>
   dmThreads.value.reduce((total, thread) => total + thread.unreadCount, 0),
@@ -80,6 +104,14 @@ const pendingCount = computed(() => friends.value?.incoming.length ?? 0);
 const selectedThread = computed(
   () => dmThreads.value.find((thread) => thread.peer.id === selectedThreadId.value) ?? null,
 );
+const unreadChannelIds = computed(() => {
+  const me = user.value?.id;
+  if (!me) return [];
+  const seen = channelSeen.value;
+  return Object.entries(channelLatest.value)
+    .filter(([id, latest]) => latest.authorId !== me && latest.at > (seen[id] ?? 0))
+    .map(([id]) => id);
+});
 
 const voice = ref<VoiceJoinInfo | null>(null);
 const voiceStatus = ref<VoiceConnection>("connecting");
@@ -136,12 +168,122 @@ const voiceParticipants = computed<VoiceParticipantView[]>(() => {
   );
 });
 
+function dismissToast(id: number) {
+  toasts.value = toasts.value.filter((item) => item.id !== id);
+}
+
 function pushToast(message: string, tone: "ok" | "bad" = "ok") {
   const id = ++toastSeq;
   toasts.value.push({ id, message, tone });
-  setTimeout(() => {
-    toasts.value = toasts.value.filter((item) => item.id !== id);
-  }, 3200);
+  setTimeout(() => dismissToast(id), 3200);
+  if (toasts.value.length > 5) toasts.value = toasts.value.slice(-5);
+}
+
+function pushNotice(title: string, body: string, onClick: () => void) {
+  if (!user.value || presence.value?.status === "dnd") return;
+  const id = ++toastSeq;
+  toasts.value.push({
+    id,
+    message: `${title} ${body}`,
+    tone: "notice",
+    title,
+    body,
+    onClick: () => {
+      dismissToast(id);
+      onClick();
+    },
+  });
+  setTimeout(() => dismissToast(id), 6500);
+  const notices = toasts.value.filter((item) => item.tone === "notice");
+  if (notices.length > 4) {
+    const drop = new Set(notices.slice(0, notices.length - 4).map((item) => item.id));
+    toasts.value = toasts.value.filter((item) => !drop.has(item.id));
+  }
+}
+
+function previewText(content: string, fallback = ""): string {
+  const normalized = content.replace(/\s+/g, " ").trim();
+  if (!normalized) return fallback;
+  const chars = Array.from(normalized);
+  return chars.length > 80 ? `${chars.slice(0, 80).join("")}…` : normalized;
+}
+
+function activityPreview(message: ChannelActivityMessage): string {
+  return previewText(message.content, message.hasAttachment ? "[文件]" : "[新消息]");
+}
+
+function storageGet(key: string): string | null {
+  try {
+    return localStorage.getItem(key);
+  } catch {
+    return null;
+  }
+}
+
+function storageRead<T>(key: string, fallback: T): T {
+  try {
+    const raw = localStorage.getItem(key);
+    return raw ? (JSON.parse(raw) as T) : fallback;
+  } catch {
+    return fallback;
+  }
+}
+
+function storageWrite(key: string, value: unknown) {
+  try {
+    localStorage.setItem(key, JSON.stringify(value));
+  } catch {
+    // 本地存储不可用时仅丢失本地未读/游标，不影响聊天本身
+  }
+}
+
+function isWindowActive(): boolean {
+  return document.visibilityState === "visible" && document.hasFocus();
+}
+
+function isViewingChannel(groupId: string, channelId: string): boolean {
+  return (
+    activeSection.value === "groups" &&
+    detail.value?.group.id === groupId &&
+    selectedChannelId.value === channelId &&
+    isWindowActive()
+  );
+}
+
+function persistChannelSeen() {
+  if (channelSeenStorageKey) storageWrite(channelSeenStorageKey, channelSeen.value);
+}
+
+function markChannelSeen(channelId: string, at?: number) {
+  const latest = channelLatest.value[channelId]?.at ?? 0;
+  const current = channelSeen.value[channelId] ?? 0;
+  const target = Math.max(current, at ?? Date.now(), latest);
+  if (target <= current) return;
+  channelSeen.value = { ...channelSeen.value, [channelId]: target };
+  persistChannelSeen();
+}
+
+function markViewedChannelSeen() {
+  const channelId = selectedChannelId.value;
+  if (!channelId || activeSection.value !== "groups" || !isWindowActive()) return;
+  markChannelSeen(channelId);
+}
+
+function rememberActivityId(id: string) {
+  notifiedActivityIds.add(id);
+  if (notifiedActivityIds.size > 400) {
+    const oldest = notifiedActivityIds.values().next().value;
+    if (oldest) notifiedActivityIds.delete(oldest);
+  }
+}
+
+function handleWindowFocus() {
+  markViewedChannelSeen();
+  if (user.value) void pollChannelActivity();
+}
+
+function handleVisibilityChange() {
+  if (document.visibilityState === "visible") handleWindowFocus();
 }
 
 function showVoiceNotice(message: string, holdMs = 3000) {
@@ -391,6 +533,7 @@ function clearSessionState() {
   presence.value = null;
   stopPresenceHeartbeat();
   resetSelfMuteTracking();
+  stopNotificationSession();
 }
 
 function resetSelfMuteTracking() {
@@ -499,6 +642,205 @@ function startPresenceHeartbeat() {
   void api.presenceHeartbeat().catch(() => {});
 }
 
+function stopNotificationSession() {
+  if (notificationTimer) {
+    clearInterval(notificationTimer);
+    notificationTimer = null;
+  }
+  notificationPolling = false;
+  notificationCursor = null;
+  notificationUserId = "";
+  channelSeenStorageKey = "";
+  initialSeenPending = false;
+  channelLatest.value = {};
+  channelSeen.value = {};
+  notifiedActivityIds.clear();
+  dmBaselineReady = false;
+  knownDmLast = new Map();
+  friendsBaselineReady = false;
+  knownIncomingIds = new Set();
+}
+
+function startNotificationSession() {
+  if (!user.value) return;
+  if (notificationTimer) {
+    clearInterval(notificationTimer);
+    notificationTimer = null;
+  }
+  notificationPolling = false;
+  const uid = user.value.id;
+  if (notificationUserId !== uid) {
+    notificationUserId = uid;
+    channelSeenStorageKey = `lume:channel-seen:${uid}`;
+    const rawCursor = storageGet(`lume:notify-cursor:${uid}`);
+    const parsedCursor = rawCursor === null ? null : Number(rawCursor);
+    notificationCursor =
+      parsedCursor !== null && Number.isFinite(parsedCursor) && parsedCursor > 0
+        ? parsedCursor
+        : null;
+    const rawSeen = storageGet(channelSeenStorageKey);
+    channelSeen.value =
+      rawSeen === null ? {} : storageRead<Record<string, number>>(channelSeenStorageKey, {});
+    initialSeenPending = rawSeen === null;
+    channelLatest.value = {};
+    notifiedActivityIds.clear();
+  }
+  dmBaselineReady = false;
+  knownDmLast = new Map();
+  friendsBaselineReady = false;
+  knownIncomingIds = new Set();
+  void pollChannelActivity();
+  notificationTimer = setInterval(() => void pollChannelActivity(), 4000);
+}
+
+function applyActivity(
+  data: ChannelActivityResponse & { channels?: ActivityChannelLatest[] },
+  uid: string,
+) {
+  if (user.value?.id !== uid) return;
+  if (data.channels) {
+    const latest: Record<string, { at: number; authorId: string }> = {};
+    for (const channel of data.channels) {
+      latest[channel.channelId] = {
+        at: channel.latestAt,
+        authorId: channel.latestAuthorId ?? "",
+      };
+    }
+    channelLatest.value = latest;
+    if (initialSeenPending) {
+      const baseline: Record<string, number> = {};
+      for (const channel of data.channels) baseline[channel.channelId] = channel.latestAt;
+      channelSeen.value = { ...channelSeen.value, ...baseline };
+      initialSeenPending = false;
+      persistChannelSeen();
+    }
+  }
+  for (const message of data.messages) {
+    if (notifiedActivityIds.has(message.id)) continue;
+    rememberActivityId(message.id);
+    const known = channelLatest.value[message.channelId];
+    if (!known || known.at < message.createdAt) {
+      channelLatest.value = {
+        ...channelLatest.value,
+        [message.channelId]: { at: message.createdAt, authorId: message.authorId },
+      };
+    }
+    if (isViewingChannel(message.groupId, message.channelId)) {
+      markChannelSeen(message.channelId, Math.max(Date.now(), message.createdAt));
+      continue;
+    }
+    pushNotice(
+      `${message.groupName} · #${message.channelName}`,
+      `${message.authorName}：${activityPreview(message)}`,
+      () => void openChannelFromNotification(message.groupId, message.channelId),
+    );
+  }
+  markViewedChannelSeen();
+  if (typeof data.cursor === "number" && Number.isFinite(data.cursor)) {
+    const nextCursor = Math.max(notificationCursor ?? 0, data.cursor);
+    if (nextCursor !== notificationCursor) {
+      notificationCursor = nextCursor;
+      storageWrite(`lume:notify-cursor:${uid}`, nextCursor);
+    }
+  }
+}
+
+async function pollChannelActivity() {
+  if (!user.value || notificationPolling) return;
+  const uid = user.value.id;
+  notificationPolling = true;
+  try {
+    const data = await api.channelActivity(notificationCursor ?? undefined);
+    if (user.value?.id !== uid) return;
+    applyActivity(data, uid);
+  } catch (error) {
+    const normalized = normalizeError(error);
+    if (normalized.code === "unauthorized") handleUnauthorized();
+  } finally {
+    notificationPolling = false;
+  }
+}
+
+async function openChannelFromNotification(groupId: string, channelId: string) {
+  if (!user.value) return;
+  if (!groups.value.some((group) => group.id === groupId)) {
+    await refreshGroupsOnly();
+  }
+  if (!groups.value.some((group) => group.id === groupId)) {
+    pushToast("群组不存在或你已不在其中", "bad");
+    return;
+  }
+  if (selectedId.value !== groupId || detail.value?.group.id !== groupId) {
+    await selectGroup(groupId);
+  }
+  if (
+    detail.value?.group.id !== groupId ||
+    !detail.value.channels.some((channel) => channel.id === channelId)
+  ) {
+    return;
+  }
+  activeSection.value = "groups";
+  selectedChannelId.value = channelId;
+  mobileView.value = "chat";
+  markViewedChannelSeen();
+}
+
+function isViewingDmThread(peerId: string): boolean {
+  return (
+    activeSection.value === "friends" &&
+    selectedThreadId.value === peerId &&
+    mobileView.value === "chat" &&
+    isWindowActive()
+  );
+}
+
+function notifyNewDirectMessages(threads: DmThread[]) {
+  if (!user.value) return;
+  const me = user.value.id;
+  if (!dmBaselineReady) {
+    knownDmLast = new Map(threads.map((thread) => [thread.id, thread.lastMessage.id]));
+    dmBaselineReady = true;
+    return;
+  }
+  const present = new Set<string>();
+  for (const thread of threads) {
+    present.add(thread.id);
+    const last = thread.lastMessage;
+    if (knownDmLast.get(thread.id) === last.id) continue;
+    knownDmLast.set(thread.id, last.id);
+    if (last.senderId === me || thread.unreadCount <= 0) continue;
+    if (isViewingDmThread(thread.peer.id)) continue;
+    const name = thread.remark || thread.peer.displayName || thread.peer.username;
+    const title = thread.stranger ? "陌生人私聊" : "私聊消息";
+    pushNotice(`${title} · ${name}`, previewText(last.content, "[新消息]"), () =>
+      void openDm(thread.peer.id),
+    );
+  }
+  for (const id of Array.from(knownDmLast.keys())) {
+    if (!present.has(id)) knownDmLast.delete(id);
+  }
+}
+
+function notifyNewFriendRequests(response: FriendsResponse) {
+  const incoming = response.incoming ?? [];
+  if (!friendsBaselineReady) {
+    knownIncomingIds = new Set(incoming.map((request) => request.id));
+    friendsBaselineReady = true;
+    return;
+  }
+  const current = new Set<string>();
+  for (const request of incoming) {
+    current.add(request.id);
+    if (knownIncomingIds.has(request.id)) continue;
+    knownIncomingIds.add(request.id);
+    const name = request.profile.displayName || request.profile.username;
+    pushNotice("好友申请", `${name} 请求添加你为好友`, () => selectFriendsTab("pending"));
+  }
+  for (const id of Array.from(knownIncomingIds)) {
+    if (!current.has(id)) knownIncomingIds.delete(id);
+  }
+}
+
 async function changePresenceStatus(status: PresenceStatus) {
   try {
     presence.value = await api.updatePresence({ status });
@@ -547,6 +889,8 @@ async function refreshFriends(quiet = false) {
     ]);
     friends.value = nextFriends;
     dmThreads.value = nextThreads;
+    notifyNewDirectMessages(nextThreads);
+    notifyNewFriendRequests(nextFriends);
   } catch (error) {
     const normalized = normalizeError(error);
     if (normalized.code === "unauthorized") {
@@ -734,6 +1078,7 @@ async function handleAuthenticated(nextUser: User) {
   dmThreads.value = [];
   friendsTab.value = "friends";
   selectedThreadId.value = null;
+  startNotificationSession();
   await loadGroups();
   await Promise.all([refreshFriends(), refreshSelfProfile()]);
   startFriendsPolling();
@@ -756,6 +1101,13 @@ function handleAccountDeleted() {
   pushToast("账号已注销，你的数据已从服务器删除", "ok");
 }
 
+watch(
+  [() => activeSection.value, () => selectedChannelId.value, () => detail.value?.group.id ?? ""],
+  () => {
+    markViewedChannelSeen();
+  },
+);
+
 onBeforeUnmount(() => {
   if (unlistenVoice) {
     unlistenVoice();
@@ -767,9 +1119,14 @@ onBeforeUnmount(() => {
   }
   stopFriendsPolling();
   stopPresenceHeartbeat();
+  stopNotificationSession();
+  window.removeEventListener("focus", handleWindowFocus);
+  document.removeEventListener("visibilitychange", handleVisibilityChange);
 });
 
 onMounted(async () => {
+  window.addEventListener("focus", handleWindowFocus);
+  document.addEventListener("visibilitychange", handleVisibilityChange);
   try {
     unlistenVoice = await listen<VoiceEventPayload>("voice-event", (event) => {
       handleVoiceEvent(event.payload);
@@ -781,6 +1138,7 @@ onMounted(async () => {
     apiBase.value = await api.baseUrl();
     user.value = await api.authRestore();
     if (user.value) {
+      startNotificationSession();
       await loadGroups();
       await Promise.all([refreshFriends(), refreshSelfProfile()]);
       startFriendsPolling();
@@ -838,6 +1196,7 @@ onMounted(async () => {
       :user="user"
       :role="detail?.group.role ?? 'member'"
       :presence="presence"
+      :unread-channel-ids="unreadChannelIds"
       @select-channel="selectChannel"
       @join-voice="selectVoiceFromSidebar"
       @leave-voice="leaveVoice"
@@ -945,8 +1304,20 @@ onMounted(async () => {
   </div>
 
   <div class="toast-stack" aria-live="polite" aria-atomic="false">
-    <div v-for="toast in toasts" :key="toast.id" class="toast" :class="toast.tone">
-      {{ toast.message }}
-    </div>
+    <component
+      :is="toast.onClick ? 'button' : 'div'"
+      v-for="toast in toasts"
+      :key="toast.id"
+      class="toast"
+      :class="[toast.tone, { 'toast-clickable': !!toast.onClick }]"
+      :type="toast.onClick ? 'button' : undefined"
+      @click="toast.onClick?.()"
+    >
+      <template v-if="toast.title">
+        <span class="toast-title">{{ toast.title }}</span>
+        <span class="toast-body">{{ toast.body }}</span>
+      </template>
+      <template v-else>{{ toast.message }}</template>
+    </component>
   </div>
 </template>

@@ -788,6 +788,29 @@ pub struct DmThread {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct ChannelActivityMessage {
+    pub id: String,
+    pub group_id: String,
+    pub group_name: String,
+    pub channel_id: String,
+    pub channel_name: String,
+    pub author_id: String,
+    pub author_name: String,
+    pub content: String,
+    pub has_attachment: bool,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChannelActivityResponse {
+    pub cursor: i64,
+    #[serde(default)]
+    pub messages: Vec<ChannelActivityMessage>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct DmMessage {
     pub id: String,
     pub sender_id: String,
@@ -1925,6 +1948,18 @@ impl ApiClient {
             None,
         )
         .await
+    }
+
+    pub async fn channel_activity(
+        &self,
+        token: &str,
+        since: Option<i64>,
+    ) -> Result<ChannelActivityResponse, ApiError> {
+        let path = match since {
+            Some(value) => format!("/api/channels/activity?since={value}"),
+            None => "/api/channels/activity".to_string(),
+        };
+        self.request(Method::GET, &path, Some(token), None).await
     }
 }
 

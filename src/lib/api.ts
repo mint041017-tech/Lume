@@ -136,6 +136,24 @@ export interface DmThread {
   peerReadAt?: number | null;
 }
 
+export interface ChannelActivityMessage {
+  id: string;
+  groupId: string;
+  groupName: string;
+  channelId: string;
+  channelName: string;
+  authorId: string;
+  authorName: string;
+  content: string;
+  hasAttachment: boolean;
+  createdAt: number;
+}
+
+export interface ChannelActivityResponse {
+  cursor: number;
+  messages: ChannelActivityMessage[];
+}
+
 export interface DmMessage {
   id: string;
   senderId: string;
@@ -450,6 +468,8 @@ export const api = {
   deleteFriendGroup: (groupId: string) =>
     invoke<void>("friend_group_delete", { groupId }),
   listDmThreads: () => invoke<DmThread[]>("dm_threads"),
+  channelActivity: (since?: number) =>
+    invoke<ChannelActivityResponse>("channel_activity", { since: since ?? null }),
   listDmMessages: (peerId: string, query: { before?: string; after?: string; limit?: number } = {}) =>
     invoke<DmMessagePage>("dm_messages", {
       peerId,

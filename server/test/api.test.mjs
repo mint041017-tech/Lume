@@ -2025,6 +2025,80 @@ async function main() {
     assert.equal(download.status, 404);
   });
 
+  await step("跨群组消息通知：游标、成员隔离、本人消息排除与参数校验", async () => {
+    let r = await api("POST", "/api/groups", {
+      token: state.aliceToken,
+      body: { name: `通知测试群_${runId}` },
+    });
+    assert.equal(r.status, 201, JSON.stringify(r.data));
+    const notifyGroupId = r.data.group.id;
+    r = await api("GET", `/api/groups/${notifyGroupId}`, { token: state.aliceToken });
+    assert.equal(r.status, 200);
+    const notifyChannelId = r.data.channels[0].id;
+    r = await api("POST", `/api/groups/${notifyGroupId}/invites`, { token: state.aliceToken });
+    assert.equal(r.status, 201);
+    r = await api("POST", `/api/invites/${r.data.invite.code}/redeem`, {
+      token: state.bobToken,
+    });
+    assert.equal(r.status, 200);
+
+    r = await api("GET", "/api/channels/activity", { token: state.aliceToken });
+    assert.equal(r.status, 200, JSON.stringify(r.data));
+    assert.deepEqual(r.data.messages, []);
+    assert.equal(typeof r.data.cursor, "number");
+    const aliceCursor = r.data.cursor;
+    r = await api("GET", "/api/channels/activity", { token: state.carolToken });
+    assert.equal(r.status, 200);
+    const carolCursor = r.data.cursor;
+
+    r = await api("POST", `/api/channels/${notifyChannelId}/messages`, {
+      token: state.aliceToken,
+      body: { content: "Alice 自己的消息不通知" },
+    });
+    assert.equal(r.status, 201, JSON.stringify(r.data));
+    r = await api("POST", `/api/channels/${notifyChannelId}/messages`, {
+      token: state.bobToken,
+      body: { content: "来自 Bob 的跨群组通知" },
+    });
+    assert.equal(r.status, 201, JSON.stringify(r.data));
+
+    r = await api("GET", `/api/channels/activity?since=${aliceCursor}`, {
+      token: state.aliceToken,
+    });
+    assert.equal(r.status, 200, JSON.stringify(r.data));
+    assert.equal(r.data.messages.length, 1, JSON.stringify(r.data));
+    const activity = r.data.messages[0];
+    assert.equal(activity.groupId, notifyGroupId);
+    assert.equal(activity.groupName, `通知测试群_${runId}`);
+    assert.equal(activity.channelId, notifyChannelId);
+    assert.equal(activity.channelName, "大厅");
+    assert.equal(activity.authorId, state.bobId);
+    assert.equal(activity.authorName, "Bob");
+    assert.equal(activity.content, "来自 Bob 的跨群组通知");
+    assert.equal(activity.hasAttachment, false);
+    assert.equal(typeof r.data.cursor, "number");
+    const latestChannel = r.data.channels.find((item) => item.channelId === notifyChannelId);
+    assert.ok(latestChannel, "频道最新消息摘要应包含该频道");
+    assert.equal(latestChannel.latestAuthorId, state.bobId);
+    assert.ok(latestChannel.latestAt >= activity.createdAt);
+
+    r = await api("GET", `/api/channels/activity?since=${carolCursor}`, {
+      token: state.carolToken,
+    });
+    assert.equal(r.status, 200);
+    assert.equal(
+      r.data.messages.some((item) => item.groupId === notifyGroupId),
+      false,
+      "非成员不能收到该群组消息",
+    );
+
+    r = await api("GET", "/api/channels/activity?since=abc", { token: state.aliceToken });
+    assert.equal(r.status, 400);
+    assert.equal(r.data.error.code, "invalid_since");
+    r = await api("GET", "/api/channels/activity");
+    assert.equal(r.status, 401);
+  });
+
   await step("退出登录后令牌失效", async () => {
     let r = await api("POST", "/api/auth/logout", { token: state.bobToken });
     assert.equal(r.status, 200);

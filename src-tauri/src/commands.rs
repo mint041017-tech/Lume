@@ -16,7 +16,7 @@ use tauri::{AppHandle, Emitter, Manager, State};
 use crate::agora::{AgoraEngine, AgoraError, AgoraEvent, AgoraEventKind};
 use crate::api::{
     ApiClient, ApiError, AppConfig, AttachmentInput, AuthResponse, AuthSettings, Channel,
-    ChatMessage, DownloadedAttachment, DownloadedMedia, DmMessage, DmMessagePage, DmReadResult, DmThread,
+    ChannelActivityResponse, ChatMessage, DownloadedAttachment, DownloadedMedia, DmMessage, DmMessagePage, DmReadResult, DmThread,
     DissolveResult, FriendGroup, FriendRequestEntry, FriendUpdateResult, FriendsResponse, Group,
     GroupDetail, GroupModeration, Invite, JoinResult, ListMessagesQuery, MeResponse, MessagePage,
     PresenceSettings, ReportCreated, RtcToken, SearchGroup, SearchUser, User, UserProfile,
@@ -629,6 +629,16 @@ pub async fn friend_group_delete(
 pub async fn dm_threads(state: State<'_, AppState>) -> Result<Vec<DmThread>, ApiError> {
     state
         .with_token(|api, token| async move { api.list_dms(&token).await })
+        .await
+}
+
+#[tauri::command]
+pub async fn channel_activity(
+    state: State<'_, AppState>,
+    since: Option<i64>,
+) -> Result<ChannelActivityResponse, ApiError> {
+    state
+        .with_token(|api, token| async move { api.channel_activity(&token, since).await })
         .await
 }
 

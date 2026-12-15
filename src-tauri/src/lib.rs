@@ -75,6 +75,7 @@ pub fn run() {
             commands::friend_group_update,
             commands::friend_group_delete,
             commands::dm_threads,
+            commands::channel_activity,
             commands::dm_messages,
             commands::dm_send,
             commands::dm_mark_read,

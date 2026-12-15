@@ -36,6 +36,7 @@ const emit = defineEmits<{
   unauthorized: [];
   accountDeleted: [];
   clearLocal: [logout: boolean];
+  openAdmin: [];
 }>();
 
 const profile = ref<UserProfile | null>(null);
@@ -528,6 +529,19 @@ onBeforeUnmount(() => {
                 </select>
               </label>
               <p class="dc-profile-hint">公开群组由你加入的公开群自动展示。</p>
+            </section>
+
+            <section v-if="currentUser.isAdmin" class="dc-profile-section">
+              <h4>管理员</h4>
+              <p class="dc-profile-hint">
+                查看并处理私聊举报与限制记录（仅管理员可见）。
+              </p>
+              <div class="dc-profile-actions">
+                <button class="dc-btn ghost sm" type="button" @click="emit('openAdmin')">
+                  <Icon name="shield" :size="15" />
+                  <span>打开私聊安全后台</span>
+                </button>
+              </div>
             </section>
 
             <div class="dc-profile-actions">

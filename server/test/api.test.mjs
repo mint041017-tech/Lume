@@ -2260,6 +2260,167 @@ async function main() {
       assert.equal(r.status, 401);
   });
 
+  await step("私聊安全：拉黑、举报与管理员处理", async () => {
+    const register = async (prefix, displayName) => {
+      const r = await api("POST", "/api/auth/register", {
+        body: {
+          username: `${prefix}_${runId}`.slice(0, 20),
+          password: "dm-guard-pass-123",
+          displayName,
+        },
+      });
+      assert.equal(r.status, 201, JSON.stringify(r.data));
+      return { token: r.data.token, id: r.data.user.id };
+    };
+    const guardA = await register("dga", "GuardA");
+    const guardB = await register("dgb", "GuardB");
+
+    let r = await api("POST", `/api/dms/${guardA.id}/messages`, {
+      token: guardB.token,
+      body: { content: "在吗" },
+    });
+    assert.equal(r.status, 201, JSON.stringify(r.data));
+    r = await api("GET", "/api/dms", { token: guardA.token });
+    let thread = r.data.threads.find((item) => item.peer.id === guardB.id);
+    assert.ok(thread);
+    assert.equal(thread.unreadCount, 1);
+    assert.equal(thread.blockedByMe, false);
+    assert.equal(thread.blockedMe, false);
+
+    r = await api("POST", `/api/dms/${guardB.id}/reports`, {
+      token: guardA.token,
+      body: { category: "spam", note: "   " },
+    });
+    assert.equal(r.status, 400, JSON.stringify(r.data));
+    assert.equal(r.data.error.code, "validation_error");
+
+    r = await api("POST", `/api/dms/${guardB.id}/block`, { token: guardA.token });
+    assert.equal(r.status, 200, JSON.stringify(r.data));
+    assert.equal(r.data.blocked, true);
+    r = await api("GET", "/api/dms", { token: guardA.token });
+    thread = r.data.threads.find((item) => item.peer.id === guardB.id);
+    assert.equal(thread.blockedByMe, true);
+    assert.equal(thread.unreadCount, 0);
+    r = await api("GET", `/api/dms/${guardB.id}/messages`, { token: guardA.token });
+    assert.equal(r.data.blockedByMe, true);
+    assert.equal(r.data.blockedMe, false);
+    r = await api("POST", `/api/dms/${guardA.id}/messages`, {
+      token: guardB.token,
+      body: { content: "被拉黑后发送" },
+    });
+    assert.equal(r.status, 403, JSON.stringify(r.data));
+    assert.equal(r.data.error.code, "dm_blocked");
+    assert.equal(r.data.error.blockedMe, true);
+    r = await api("GET", `/api/dms/${guardA.id}/messages`, { token: guardB.token });
+    assert.equal(r.data.blockedMe, true);
+
+    r = await api("DELETE", `/api/dms/${guardB.id}/block`, { token: guardA.token });
+    assert.equal(r.status, 200, JSON.stringify(r.data));
+    assert.equal(r.data.blocked, false);
+    r = await api("POST", `/api/dms/${guardA.id}/messages`, {
+      token: guardB.token,
+      body: { content: "解除拉黑后发送" },
+    });
+    assert.equal(r.status, 201, JSON.stringify(r.data));
+
+    const reports = [];
+    for (const note of ["发送垃圾广告", "重复发广告", "再次骚扰"]) {
+      r = await api("POST", `/api/dms/${guardB.id}/reports`, {
+        token: guardA.token,
+        body: { category: "spam", note },
+      });
+      assert.equal(r.status, 201, JSON.stringify(r.data));
+      reports.push(r.data.id);
+    }
+    r = await api("GET", "/api/dm/notices", { token: guardA.token });
+    assert.equal(r.status, 200);
+    assert.ok(Array.isArray(r.data.notices));
+
+    r = await api("GET", "/api/admin/dm-reports", { token: guardA.token });
+    assert.equal(r.status, 403, JSON.stringify(r.data));
+    assert.equal(r.data.error.code, "forbidden");
+    r = await api("POST", `/api/admin/dm-reports/${reports[0]}/resolve`, {
+      token: guardA.token,
+      body: { decision: "warning", note: "越权处理" },
+    });
+    assert.equal(r.status, 403);
+    assert.equal(r.data.error.code, "forbidden");
+
+    const adminUsername = process.env.LUME_TEST_ADMIN_USERNAME;
+    const adminPassword = process.env.LUME_TEST_ADMIN_PASSWORD;
+    if (!adminUsername || !adminPassword) {
+      console.log("  (跳过管理员处理正向检查：未设置 LUME_TEST_ADMIN_USERNAME / LUME_TEST_ADMIN_PASSWORD)");
+      return;
+    }
+    r = await api("POST", "/api/auth/login", {
+      body: { username: adminUsername, password: adminPassword },
+    });
+    assert.equal(r.status, 200, JSON.stringify(r.data));
+    assert.equal(r.data.user.isAdmin, true);
+    const adminToken = r.data.token;
+
+    r = await api("GET", "/api/admin/dm-reports", { token: adminToken });
+    assert.equal(r.status, 200, JSON.stringify(r.data));
+    assert.ok(r.data.summary.openReports >= 3);
+    assert.ok(
+      r.data.summary.flaggedUsers.some(
+        (item) => item.user.id === guardB.id && item.openCount >= 3,
+      ),
+      "三次待处理举报应在风险关注列表",
+    );
+    const listed = r.data.reports.filter((item) => reports.includes(item.id));
+    assert.equal(listed.length, 3);
+    assert.ok(listed.every((item) => item.reporterId === guardA.id && item.reportedId === guardB.id));
+
+    r = await api("POST", `/api/admin/dm-reports/${reports[0]}/resolve`, {
+      token: adminToken,
+      body: { decision: "restrict_dm", durationSeconds: 3600, note: "限制私聊 1 小时" },
+    });
+    assert.equal(r.status, 200, JSON.stringify(r.data));
+    assert.equal(r.data.resolution, "restrict_dm");
+    assert.ok(r.data.restrictedUntil > Date.now());
+
+    r = await api("POST", `/api/dms/${guardA.id}/messages`, {
+      token: guardB.token,
+      body: { content: "被限制后发送" },
+    });
+    assert.equal(r.status, 403, JSON.stringify(r.data));
+    assert.equal(r.data.error.code, "dm_restricted");
+    assert.ok(r.data.error.restrictedUntil > Date.now());
+    r = await api("GET", `/api/dms/${guardA.id}/messages`, { token: guardB.token });
+    assert.equal(r.status, 200);
+    assert.ok(r.data.myRestrictedUntil > Date.now());
+
+    r = await api("GET", "/api/channels/activity", { token: guardB.token });
+    assert.equal(r.status, 200);
+    const notice = r.data.dmNotices.find((item) => item.content.includes("暂停私聊功能"));
+    assert.ok(notice, "限制后应产生未读处理通知");
+    r = await api("POST", `/api/dm/notices/${notice.id}/read`, { token: guardB.token });
+    assert.equal(r.status, 200);
+    r = await api("GET", "/api/channels/activity", { token: guardB.token });
+    assert.equal(r.data.dmNotices.some((item) => item.id === notice.id), false);
+
+    r = await api("POST", `/api/admin/dm-reports/${reports[0]}/resolve`, {
+      token: adminToken,
+      body: { decision: "dismiss", note: "重复处理" },
+    });
+    assert.equal(r.status, 409);
+    assert.equal(r.data.error.code, "report_already_resolved");
+    r = await api("POST", `/api/admin/dm-reports/${reports[1]}/resolve`, {
+      token: adminToken,
+      body: { decision: "warning", note: "警告一次" },
+    });
+    assert.equal(r.status, 200, JSON.stringify(r.data));
+    r = await api("POST", `/api/admin/dm-reports/${reports[2]}/resolve`, {
+      token: adminToken,
+      body: { decision: "dismiss", note: "证据不足" },
+    });
+    assert.equal(r.status, 200, JSON.stringify(r.data));
+    r = await api("GET", "/api/admin/dm-reports", { token: adminToken });
+    assert.equal(r.status, 200);
+    assert.equal(r.data.reports.filter((item) => reports.includes(item.id) && item.status === "open").length, 0);
+  });
+
   await step("退出登录后令牌失效", async () => {
     let r = await api("POST", "/api/auth/logout", { token: state.bobToken });
     assert.equal(r.status, 200);

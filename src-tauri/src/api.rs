@@ -252,6 +252,10 @@ pub struct User {
     pub created_at: i64,
     #[serde(default)]
     pub avatar_updated_at: i64,
+    #[serde(default)]
+    pub is_admin: bool,
+    #[serde(default)]
+    pub dm_restricted_until: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -784,6 +788,10 @@ pub struct DmThread {
     pub unread_count: i64,
     #[serde(default)]
     pub peer_read_at: Option<i64>,
+    #[serde(default)]
+    pub blocked_by_me: bool,
+    #[serde(default)]
+    pub blocked_me: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -809,6 +817,8 @@ pub struct ChannelActivityResponse {
     pub messages: Vec<ChannelActivityMessage>,
     #[serde(default)]
     pub voice_invites: Vec<VoiceInvite>,
+    #[serde(default)]
+    pub dm_notices: Vec<DmNotice>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -861,6 +871,12 @@ pub struct DmMessagePage {
     pub stranger: bool,
     #[serde(default)]
     pub peer_read_at: Option<i64>,
+    #[serde(default)]
+    pub blocked_by_me: bool,
+    #[serde(default)]
+    pub blocked_me: bool,
+    #[serde(default)]
+    pub my_restricted_until: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -869,6 +885,103 @@ pub struct DmReadResult {
     pub ok: bool,
     #[serde(default)]
     pub last_read_at: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DmBlockResult {
+    pub blocked: bool,
+    #[serde(default)]
+    pub blocked_at: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DmReportSubmitResult {
+    pub id: String,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DmNotice {
+    pub id: String,
+    pub kind: String,
+    pub content: String,
+    pub created_at: i64,
+    #[serde(default)]
+    pub read_at: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AdminDmReport {
+    pub id: String,
+    pub thread_id: String,
+    pub reporter_id: String,
+    pub reported_id: String,
+    #[serde(default)]
+    pub reporter: Option<PublicUser>,
+    #[serde(default)]
+    pub reported: Option<PublicUser>,
+    #[serde(default)]
+    pub message_id: Option<String>,
+    pub category: String,
+    #[serde(default)]
+    pub note: String,
+    pub created_at: i64,
+    pub status: String,
+    #[serde(default)]
+    pub resolved_at: Option<i64>,
+    #[serde(default)]
+    pub resolved_by: Option<String>,
+    #[serde(default)]
+    pub resolution: Option<String>,
+    #[serde(default)]
+    pub resolution_note: String,
+    #[serde(default)]
+    pub reported_restricted_until: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DmReportFlagUser {
+    pub user: PublicUser,
+    pub open_count: i64,
+    pub latest_report_at: i64,
+    pub restricted_until: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AdminDmReportSummary {
+    pub open_reports: i64,
+    pub resolved_reports: i64,
+    pub threshold: i64,
+    #[serde(default)]
+    pub flagged_users: Vec<DmReportFlagUser>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AdminDmReportsResponse {
+    pub summary: AdminDmReportSummary,
+    #[serde(default)]
+    pub reports: Vec<AdminDmReport>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DmResolveResult {
+    pub ok: bool,
+    pub resolution: String,
+    #[serde(default)]
+    pub restricted_until: Option<i64>,
+}
+
+#[derive(Debug, Deserialize)]
+struct DmNoticesResponse {
+    notices: Vec<DmNotice>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1977,6 +2090,100 @@ impl ApiClient {
             &format!("/api/dms/{}/read", url_encode(peer_id)),
             Some(token),
             None,
+        )
+        .await
+    }
+
+    pub async fn block_dm_user(
+        &self,
+        token: &str,
+        peer_id: &str,
+    ) -> Result<DmBlockResult, ApiError> {
+        self.request(
+            Method::POST,
+            &format!("/api/dms/{}/block", url_encode(peer_id)),
+            Some(token),
+            None,
+        )
+        .await
+    }
+
+    pub async fn unblock_dm_user(
+        &self,
+        token: &str,
+        peer_id: &str,
+    ) -> Result<DmBlockResult, ApiError> {
+        self.request(
+            Method::DELETE,
+            &format!("/api/dms/{}/block", url_encode(peer_id)),
+            Some(token),
+            None,
+        )
+        .await
+    }
+
+    pub async fn report_dm_user(
+        &self,
+        token: &str,
+        peer_id: &str,
+        category: &str,
+        note: &str,
+        message_id: Option<&str>,
+    ) -> Result<DmReportSubmitResult, ApiError> {
+        let mut body = serde_json::json!({ "category": category, "note": note });
+        if let Some(message_id) = message_id.filter(|value| !value.is_empty()) {
+            body["messageId"] = Value::String(message_id.to_owned());
+        }
+        self.request(
+            Method::POST,
+            &format!("/api/dms/{}/reports", url_encode(peer_id)),
+            Some(token),
+            Some(&body),
+        )
+        .await
+    }
+
+    pub async fn list_dm_notices(&self, token: &str) -> Result<Vec<DmNotice>, ApiError> {
+        let response: DmNoticesResponse = self
+            .request(Method::GET, "/api/dm/notices", Some(token), None)
+            .await?;
+        Ok(response.notices)
+    }
+
+    pub async fn read_dm_notice(&self, token: &str, notice_id: &str) -> Result<(), ApiError> {
+        let _: Value = self
+            .request(
+                Method::POST,
+                &format!("/api/dm/notices/{}/read", url_encode(notice_id)),
+                Some(token),
+                None,
+            )
+            .await?;
+        Ok(())
+    }
+
+    pub async fn admin_dm_reports(&self, token: &str) -> Result<AdminDmReportsResponse, ApiError> {
+        self.request(Method::GET, "/api/admin/dm-reports", Some(token), None)
+            .await
+    }
+
+    pub async fn resolve_dm_report(
+        &self,
+        token: &str,
+        report_id: &str,
+        decision: &str,
+        duration_seconds: Option<i64>,
+        note: &str,
+    ) -> Result<DmResolveResult, ApiError> {
+        let mut body = serde_json::json!({ "decision": decision, "note": note });
+        if let Some(seconds) = duration_seconds {
+            body["durationSeconds"] = Value::from(seconds);
+        }
+        self.request(
+            Method::POST,
+            &format!("/api/admin/dm-reports/{}/resolve", url_encode(report_id)),
+            Some(token),
+            Some(&body),
         )
         .await
     }

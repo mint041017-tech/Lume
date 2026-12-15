@@ -10,6 +10,7 @@ import {
   type Channel,
   type ChannelActivityMessage,
   type ChannelActivityResponse,
+  type DmNotice,
   type DmThread,
   type FriendsResponse,
   type FriendsTab,
@@ -38,6 +39,7 @@ import FriendsSidebar from "./components/FriendsSidebar.vue";
 import FriendsHome from "./components/FriendsHome.vue";
 import DmChat from "./components/DmChat.vue";
 import ProfileDialog from "./components/ProfileDialog.vue";
+import AdminModerationDialog from "./components/AdminModerationDialog.vue";
 import CreateGroupDialog from "./components/CreateGroupDialog.vue";
 import JoinGroupDialog from "./components/JoinGroupDialog.vue";
 import VoiceInviteDialog from "./components/VoiceInviteDialog.vue";
@@ -78,6 +80,8 @@ const friendsLoading = ref(false);
 const friendsTab = ref<FriendsTab>("friends");
 const selectedThreadId = ref<string | null>(null);
 const profileDialog = ref<{ targetId: string | null; isSelf: boolean } | null>(null);
+const adminDialogOpen = ref(false);
+const dmNotices = ref<DmNotice[]>([]);
 const settings = ref<AuthSettings | null>(null);
 const presence = ref<PresenceSettings | null>(null);
 const toasts = ref<Toast[]>([]);
@@ -671,6 +675,7 @@ function clearSessionState() {
   friendsTab.value = "friends";
   selectedThreadId.value = null;
   profileDialog.value = null;
+  adminDialogOpen.value = false;
   settings.value = null;
   presence.value = null;
   voiceInvites.value = [];
@@ -801,6 +806,7 @@ function stopNotificationSession() {
   initialSeenPending = false;
   channelLatest.value = {};
   channelSeen.value = {};
+  dmNotices.value = [];
   notifiedActivityIds.clear();
   dmBaselineReady = false;
   knownDmLast = new Map();
@@ -847,6 +853,7 @@ function applyActivity(
 ) {
   if (user.value?.id !== uid) return;
   if (Array.isArray(data.voiceInvites)) voiceInvites.value = data.voiceInvites;
+  if (Array.isArray(data.dmNotices)) dmNotices.value = data.dmNotices;
   if (data.channels) {
     const latest: Record<string, { at: number; authorId: string }> = {};
     for (const channel of data.channels) {
@@ -907,6 +914,17 @@ async function pollChannelActivity() {
     if (normalized.code === "unauthorized") handleUnauthorized();
   } finally {
     notificationPolling = false;
+  }
+}
+
+async function dismissDmNotice(noticeId: string) {
+  dmNotices.value = dmNotices.value.filter((notice) => notice.id !== noticeId);
+  try {
+    await api.readDmNotice(noticeId);
+  } catch (error) {
+    const normalized = normalizeError(error);
+    if (normalized.code === "unauthorized") handleUnauthorized();
+    else void pollChannelActivity();
   }
 }
 
@@ -1263,12 +1281,14 @@ async function logout() {
 
 function handleAccountDeleted() {
   profileDialog.value = null;
+  adminDialogOpen.value = false;
   clearSessionState();
   pushToast("账号已注销，你的数据已从服务器删除", "ok");
 }
 
 function handleClearLocalSettings(logoutAfter: boolean) {
   profileDialog.value = null;
+  adminDialogOpen.value = false;
   try {
     const keys: string[] = [];
     for (let index = 0; index < localStorage.length; index += 1) {
@@ -1287,6 +1307,11 @@ function handleClearLocalSettings(logoutAfter: boolean) {
   }
   pushToast("本机设置与缓存已清除，文字消息保留在云端", "ok");
   window.setTimeout(() => window.location.reload(), 650);
+}
+
+function openAdminFromProfile() {
+  profileDialog.value = null;
+  adminDialogOpen.value = true;
 }
 
 watch(
@@ -1365,6 +1390,24 @@ onMounted(async () => {
   <AuthScreen v-else-if="!user" :api-base="apiBase" @authenticated="handleAuthenticated" />
 
   <div v-else class="dc-app" :class="{ 'dc-mobile-chat': mobileView === 'chat' }">
+    <div v-if="dmNotices.length > 0" class="dc-safety-banner-stack" aria-live="assertive">
+      <div
+        v-for="notice in dmNotices"
+        :key="notice.id"
+        class="dc-safety-banner"
+        role="alert"
+      >
+        <Icon name="shield" :size="16" />
+        <span>{{ notice.content }}</span>
+        <button
+          class="btn small ghost"
+          type="button"
+          @click="dismissDmNotice(notice.id)"
+        >
+          知道了
+        </button>
+      </div>
+    </div>
     <GroupRail
       :groups="groups"
       :selected-id="selectedId"
@@ -1507,6 +1550,13 @@ onMounted(async () => {
       @unauthorized="handleUnauthorized"
       @account-deleted="handleAccountDeleted"
       @clear-local="handleClearLocalSettings"
+      @open-admin="openAdminFromProfile"
+    />
+    <AdminModerationDialog
+      v-if="adminDialogOpen"
+      @close="adminDialogOpen = false"
+      @toast="pushToast"
+      @unauthorized="handleUnauthorized"
     />
     <VoiceInviteDialog
       v-if="voiceInviteDialogOpen && voice"

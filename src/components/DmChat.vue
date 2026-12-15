@@ -12,7 +12,15 @@ import {
   type User,
 } from "../lib/api";
 import Icon from "./Icon.vue";
+import Modal from "./Modal.vue";
 import UserAvatar from "./UserAvatar.vue";
+
+const REPORT_CATEGORIES = [
+  { value: "spam", label: "垃圾广告" },
+  { value: "abuse", label: "辱骂攻击" },
+  { value: "harassment", label: "骚扰威胁" },
+  { value: "other", label: "其他" },
+];
 
 const props = defineProps<{
   peerId: string;
@@ -45,7 +53,20 @@ const sending = ref(false);
 const errorText = ref<string | null>(null);
 const draft = ref("");
 const feedRef = ref<HTMLElement | null>(null);
+const blockedByMe = ref(false);
+const blockedMe = ref(false);
+const myRestrictedUntil = ref(0);
+const nowTick = ref(Date.now());
+const menuOpen = ref(false);
+const blockBusy = ref(false);
+const reportOpen = ref(false);
+const reportMessageId = ref<string | null>(null);
+const reportCategory = ref("spam");
+const reportNote = ref("");
+const reportBusy = ref(false);
+const reportError = ref<string | null>(null);
 let pollTimer: ReturnType<typeof setInterval> | null = null;
+let clockTimer: ReturnType<typeof setInterval> | null = null;
 let active = true;
 
 const displayName = () => {
@@ -61,6 +82,16 @@ const peerUser = computed(() => {
     username: source?.username ?? "",
     avatarUpdatedAt: source?.avatarUpdatedAt,
   };
+});
+
+const blocked = computed(() => blockedByMe.value || blockedMe.value);
+const restricted = computed(() => myRestrictedUntil.value > nowTick.value);
+const composeBlocked = computed(() => blocked.value || restricted.value);
+const composerPlaceholder = computed(() => {
+  if (blockedByMe.value) return "已拉黑对方，解除拉黑后才能发送消息";
+  if (blockedMe.value) return "对方已将你拉黑，无法发送消息";
+  if (restricted.value) return "你的私聊功能已被管理员暂停";
+  return `发消息给 @${peer.value?.username ?? props.thread?.peer.username ?? ""}`;
 });
 
 const lastOwnMessage = () => {
@@ -124,6 +155,11 @@ async function loadInitial(peerId: string) {
   hasMore.value = false;
   nextCursor.value = null;
   peerReadAt.value = props.thread?.peerReadAt ?? null;
+  blockedByMe.value = Boolean(props.thread?.blockedByMe);
+  blockedMe.value = Boolean(props.thread?.blockedMe);
+  myRestrictedUntil.value = 0;
+  menuOpen.value = false;
+  reportOpen.value = false;
   try {
     const page = await api.listDmMessages(peerId, { limit: 50 });
     if (peerId !== props.peerId) return;
@@ -134,6 +170,9 @@ async function loadInitial(peerId: string) {
     hasMore.value = page.hasMore;
     nextCursor.value = page.nextCursor ?? null;
     peerReadAt.value = page.peerReadAt ?? null;
+    blockedByMe.value = Boolean(page.blockedByMe);
+    blockedMe.value = Boolean(page.blockedMe);
+    myRestrictedUntil.value = page.myRestrictedUntil ?? 0;
     await scrollToBottom(true);
     if (page.messages.length > 0) void markRead();
   } catch (error) {
@@ -180,6 +219,9 @@ async function pollNewMessages() {
     if (peerId !== props.peerId) return;
     if (page.peer) peer.value = page.peer;
     peerReadAt.value = page.peerReadAt ?? peerReadAt.value;
+    blockedByMe.value = Boolean(page.blockedByMe);
+    blockedMe.value = Boolean(page.blockedMe);
+    myRestrictedUntil.value = page.myRestrictedUntil ?? 0;
     const before = messages.value.length;
     mergeMessages(page.messages);
     if (messages.value.length > before) {
@@ -194,7 +236,7 @@ async function pollNewMessages() {
 
 async function sendMessage() {
   const content = draft.value.trim();
-  if (!content || sending.value) return;
+  if (!content || sending.value || composeBlocked.value) return;
   sending.value = true;
   errorText.value = null;
   try {
@@ -205,9 +247,84 @@ async function sendMessage() {
     emit("threadsChanged");
     void markRead();
   } catch (error) {
+    const normalized = normalizeError(error);
+    if (normalized.code === "dm_blocked" || normalized.code === "dm_restricted") {
+      const details = normalized as unknown as { blockedByMe?: boolean; blockedMe?: boolean; restrictedUntil?: number };
+      if (details.blockedByMe) blockedByMe.value = true;
+      if (details.blockedMe) blockedMe.value = true;
+      if (details.restrictedUntil) myRestrictedUntil.value = details.restrictedUntil;
+      emit("threadsChanged");
+    }
     await handleError(error);
   } finally {
     sending.value = false;
+  }
+}
+
+async function toggleBlock() {
+  if (blockBusy.value) return;
+  blockBusy.value = true;
+  menuOpen.value = false;
+  try {
+    if (blockedByMe.value) {
+      await api.unblockDmUser(props.peerId);
+      blockedByMe.value = false;
+      emit("toast", "已解除拉黑，可以恢复私聊", "ok");
+    } else {
+      await api.blockDmUser(props.peerId);
+      blockedByMe.value = true;
+      emit("toast", "已拉黑对方，对方不会收到通知", "ok");
+    }
+    emit("threadsChanged");
+  } catch (error) {
+    const normalized = normalizeError(error);
+    if (normalized.code === "unauthorized") {
+      emit("unauthorized");
+      return;
+    }
+    emit("toast", normalized.message, "bad");
+  } finally {
+    blockBusy.value = false;
+  }
+}
+
+function openReport(messageId: string | null) {
+  reportMessageId.value = messageId;
+  reportCategory.value = "spam";
+  reportNote.value = "";
+  reportError.value = null;
+  reportOpen.value = true;
+  menuOpen.value = false;
+}
+
+function closeReport() {
+  if (reportBusy.value) return;
+  reportOpen.value = false;
+  reportError.value = null;
+}
+
+async function submitReport() {
+  if (reportBusy.value) return;
+  const note = reportNote.value.trim();
+  if (!note) {
+    reportError.value = "请填写举报说明，方便管理员判断";
+    return;
+  }
+  reportBusy.value = true;
+  reportError.value = null;
+  try {
+    await api.reportDmUser(props.peerId, reportCategory.value, note, reportMessageId.value);
+    reportOpen.value = false;
+    emit("toast", "举报已提交，管理员会尽快处理", "ok");
+  } catch (error) {
+    const normalized = normalizeError(error);
+    if (normalized.code === "unauthorized") {
+      emit("unauthorized");
+      return;
+    }
+    reportError.value = normalized.message;
+  } finally {
+    reportBusy.value = false;
   }
 }
 
@@ -234,16 +351,22 @@ watch(
     isFriend.value = thread.isFriend;
     stranger.value = thread.stranger;
     peerReadAt.value = thread.peerReadAt ?? peerReadAt.value;
+    blockedByMe.value = Boolean(thread.blockedByMe);
+    blockedMe.value = Boolean(thread.blockedMe);
   },
 );
 
 onMounted(() => {
   pollTimer = setInterval(() => void pollNewMessages(), 5000);
+  clockTimer = setInterval(() => {
+    nowTick.value = Date.now();
+  }, 15000);
 });
 
 onBeforeUnmount(() => {
   active = false;
   if (pollTimer) clearInterval(pollTimer);
+  if (clockTimer) clearInterval(clockTimer);
 });
 </script>
 
@@ -301,6 +424,42 @@ onBeforeUnmount(() => {
         >
           <Icon name="users" :size="18" />
         </button>
+        <div class="dc-dm-menu-wrap">
+          <button
+            class="dc-icon-btn"
+            type="button"
+            title="私聊安全操作"
+            aria-label="私聊安全操作"
+            :aria-expanded="menuOpen ? 'true' : 'false'"
+            @click="menuOpen = !menuOpen"
+          >
+            <Icon name="more" :size="18" />
+          </button>
+          <div v-if="menuOpen" class="dc-menu-scrim" @click="menuOpen = false"></div>
+          <div v-if="menuOpen" class="dc-menu dc-dm-menu" role="menu">
+            <button
+              class="dc-menu-item"
+              :class="{ danger: !blockedByMe }"
+              type="button"
+              role="menuitem"
+              :disabled="blockBusy"
+              @click="toggleBlock"
+            >
+              <Icon name="shield" :size="16" />
+              <span>{{ blockedByMe ? "解除拉黑" : "拉黑对方" }}</span>
+            </button>
+            <div class="dc-menu-sep" role="separator"></div>
+            <button
+              class="dc-menu-item"
+              type="button"
+              role="menuitem"
+              @click="openReport(null)"
+            >
+              <Icon name="flag" :size="16" />
+              <span>举报</span>
+            </button>
+          </div>
+        </div>
       </div>
     </header>
 
@@ -314,6 +473,21 @@ onBeforeUnmount(() => {
           <Icon name="message" :size="16" />
           <span>
             你们还不是好友。若对方允许陌生人私聊，消息会送达；否则发送时会提示无法送达。
+          </span>
+        </div>
+        <div v-if="blockedByMe" class="dc-dm-notice danger" role="status">
+          <Icon name="shield" :size="16" />
+          <span>你已拉黑对方，解除拉黑后才能发送消息。</span>
+        </div>
+        <div v-else-if="blockedMe" class="dc-dm-notice danger" role="status">
+          <Icon name="shield" :size="16" />
+          <span>对方已将你拉黑，无法发送消息。</span>
+        </div>
+        <div v-if="restricted" class="dc-dm-notice danger" role="alert">
+          <Icon name="shield" :size="16" />
+          <span>
+            你的私聊功能已被管理员暂停，暂时无法发送消息（至
+            {{ formatDateTime(myRestrictedUntil) }}）。
           </span>
         </div>
         <div v-if="hasMore" class="dc-dm-more">
@@ -341,6 +515,17 @@ onBeforeUnmount(() => {
             <div class="dc-dm-msg-head">
               <strong>{{ isMine(message) ? currentUser.displayName : displayName() }}</strong>
               <time>{{ formatDateTime(message.createdAt) }}</time>
+              <button
+                v-if="!isMine(message)"
+                class="dc-dm-msg-report"
+                type="button"
+                title="举报该消息"
+                aria-label="举报该消息"
+                @click="openReport(message.id)"
+              >
+                <Icon name="flag" :size="13" />
+                <span>举报</span>
+              </button>
             </div>
             <p>{{ message.content }}</p>
           </div>
@@ -362,14 +547,15 @@ onBeforeUnmount(() => {
           v-model="draft"
           rows="1"
           maxlength="4000"
-          :placeholder="`发消息给 @${peer?.username ?? thread?.peer.username ?? ''}`"
+          :placeholder="composerPlaceholder"
           aria-label="私信内容"
+          :disabled="composeBlocked"
           @keydown="onComposerKeydown"
         ></textarea>
         <button
           class="dc-send-btn"
           type="button"
-          :disabled="sending || !draft.trim()"
+          :disabled="sending || !draft.trim() || composeBlocked"
           title="发送消息"
           aria-label="发送消息"
           @click="sendMessage"
@@ -378,5 +564,59 @@ onBeforeUnmount(() => {
         </button>
       </div>
     </div>
+
+    <Modal
+      v-if="reportOpen"
+      title="举报对方"
+      subtitle="举报会提交给管理员人工处理，对方不会收到通知。"
+      @close="closeReport"
+    >
+      <div class="dc-report-target">
+        <UserAvatar :user="peerUser" size="md" />
+        <div>
+          <strong>{{ displayName() }}</strong>
+          <span v-if="peerUser.username">@{{ peerUser.username }}</span>
+        </div>
+      </div>
+      <p v-if="reportMessageId" class="dc-report-context">
+        <Icon name="flag" :size="14" />
+        <span>已附带被举报的消息作为处理上下文</span>
+      </p>
+      <div class="dc-report-cats" role="group" aria-label="举报分类">
+        <button
+          v-for="item in REPORT_CATEGORIES"
+          :key="item.value"
+          type="button"
+          class="dc-chip"
+          :class="{ active: reportCategory === item.value }"
+          :disabled="reportBusy"
+          @click="reportCategory = item.value"
+        >
+          {{ item.label }}
+        </button>
+      </div>
+      <label class="field">
+        <span>举报说明</span>
+        <textarea
+          v-model="reportNote"
+          rows="3"
+          maxlength="500"
+          placeholder="请描述发生了什么，方便管理员判断…"
+          :disabled="reportBusy"
+        ></textarea>
+      </label>
+      <p class="hint">
+        举报后你仍可继续正常私聊、拉黑或解除拉黑；请如实填写，滥用举报可能影响你的账号使用。
+      </p>
+      <p v-if="reportError" class="form-error" role="alert">{{ reportError }}</p>
+      <template #footer>
+        <button class="btn ghost" type="button" :disabled="reportBusy" @click="closeReport">
+          取消
+        </button>
+        <button class="btn primary" type="button" :disabled="reportBusy" @click="submitReport">
+          {{ reportBusy ? "提交中…" : "提交举报" }}
+        </button>
+      </template>
+    </Modal>
   </section>
 </template>

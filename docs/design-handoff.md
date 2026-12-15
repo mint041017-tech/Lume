@@ -1,7 +1,7 @@
 # Lume 设计概览与实现交接
 
 > 完整决策见 `docs/project-memory.md`。本文面向接手实现的 Agent，只给出总体结构、模块边界与阅读顺序。
-> 当前状态：**实现阶段（2026-12-15）**。第 1 步工程骨架、第 2 步账号/群组闭环、在线状态（四种状态、隐身/勿扰、隐藏“语音中”）、账号注销（密码确认、群主前置校验、关联数据清理）、群组禁言（§2.4）、群组举报与处理记录（§2.4）、群组解散预告与本机完整归档（§2.4）、第 2.5 步好友与私聊（含桌面独立私聊窗口）、第 4 步语音会话租约（服务端 + 客户端）、第 7 步文字聊天与文件、头像与群组图标、群组消息提醒与未读红点（§2.6）已完成并验证；第 3 步「Agora 语音闭环」进行中：Token 签发、Windows 与 Android 原生 Agora SDK 适配、Android 前台服务与 Discord 风格前端界面已落地，两端均通过测试向量端到端验证到 Agora 返回 110，真实双向通话等待真实 Agora 凭据。
+> 当前状态：**实现阶段（2026-12-15）**。第 1 步工程骨架、第 2 步账号/群组闭环、在线状态（四种状态、隐身/勿扰、隐藏“语音中”）、账号注销（密码确认、群主前置校验、关联数据清理）、群组禁言（§2.4）、群组举报与处理记录（§2.4）、群组解散预告与本机完整归档（§2.4）、第 2.5 步好友与私聊（含桌面独立私聊窗口、拉黑/举报与管理员处理）、第 4 步语音会话租约（服务端 + 客户端）、第 7 步文字聊天与文件、头像与群组图标、群组消息提醒与未读红点（§2.6）已完成并验证；第 3 步「Agora 语音闭环」进行中：Token 签发、Windows 与 Android 原生 Agora SDK 适配、Android 前台服务与 Discord 风格前端界面已落地，两端均通过测试向量端到端验证到 Agora 返回 110，真实双向通话等待真实 Agora 凭据。
 >
 > **UI 与交互基线（2026-12-15 用户确认）**：界面布局和操作逻辑尽可能对齐 Discord：最左群组图标栏、频道侧栏、主内容区、右侧成员列表，语音频道下展示语音成员与加入入口，底部语音状态条提供静音/离开等控制。
 
@@ -62,7 +62,7 @@ Agora RTC
 
 - 前端：`src/App.vue`（会话恢复、群组工作台、语音事件与租约事件处理、Toast）；`src/components/AuthScreen.vue`、`GroupRail.vue`（最左群组图标栏）、`ChannelSidebar.vue`（频道列表、语音参与者、底部语音/用户面板）、`GroupPanel.vue`（主内容区、语音舞台、成员列表与邀请/建群/退出/转让/管理弹窗）、`CreateGroupDialog.vue`、`JoinGroupDialog.vue`、`Modal.vue`、`Icon.vue`；`src/discord.css`（Discord 风格视觉与移动端单列/成员抽屉布局）；`src/lib/api.ts`（全部 Tauri Command 封装、类型与错误归一化）、`src/lib/voice.ts`（语音命令封装）。旧 `GroupSidebar.vue`、`VoiceDock.vue` 已移除。
 - 客户端核心：`src-tauri/src/api.rs`（reqwest API 客户端，按平台选择 `LUME_API_BASE`，Android 默认 `http://10.0.2.2:8787`）；`src-tauri/src/commands.rs`（会话持久化到 app data 的 `session.json`、全部命令与语音事件/续签）；`src-tauri/src/agora/{mod.rs,native.rs,android.rs}`（统一事件协议、Windows 与 Android 后端）、`src-tauri/native/{include/lume_agora.h,src/lume_agora.cpp}`（Agora Windows SDK 适配）；`src-tauri/src/lib.rs`（状态注入与命令注册）。
-- 后端：`server/src/index.ts`（Worker 路由）、`server/migrations/0001_init.sql`（users/sessions/groups/group_members/channels/invite_links/group_events/bans 等表）、`server/migrations/0002_voice_sessions.sql`（voice_sessions 表）、`server/migrations/0003_chat.sql`（messages 扩展 reply_to_id/expired_at 与游标索引、attachments 表）、`server/migrations/0006_moderation.sql`（group_members.muted_until 与索引）、`server/migrations/0007_reports.sql`（group_reports 与 group_moderation_log 表）、`server/migrations/0008_dissolution.sql`（groups.dissolve_at/dissolve_requested_at/dissolve_revoked 与 voice_history 表）、`server/migrations/0009_media.sql`（users.avatar_key/avatar_updated_at 与 groups.icon_key/icon_updated_at）、`server/migrations/0010_voice_invites.sql`（voice_invites 表）、`server/test/api.test.mjs`（当前 30 步集成测试，含语音会话租约、聊天与附件、保留期限、好友/私聊、在线状态、群组禁言、举报处理记录、解散归档、账号注销、头像/群组图标、跨群组消息通知与好友语音房邀请）。
+- 后端：`server/src/index.ts`（Worker 路由）、`server/migrations/0001_init.sql`（users/sessions/groups/group_members/channels/invite_links/group_events/bans 等表）、`server/migrations/0002_voice_sessions.sql`（voice_sessions 表）、`server/migrations/0003_chat.sql`（messages 扩展 reply_to_id/expired_at 与游标索引、attachments 表）、`server/migrations/0006_moderation.sql`（group_members.muted_until 与索引）、`server/migrations/0007_reports.sql`（group_reports 与 group_moderation_log 表）、`server/migrations/0008_dissolution.sql`（groups.dissolve_at/dissolve_requested_at/dissolve_revoked 与 voice_history 表）、`server/migrations/0009_media.sql`（users.avatar_key/avatar_updated_at 与 groups.icon_key/icon_updated_at）、`server/migrations/0010_voice_invites.sql`（voice_invites 表）、`server/migrations/0011_dm_safety.sql`（dm_blocks、dm_reports 表与 users.dm_restricted_until/dm_restricted_at）、`server/test/api.test.mjs`（当前 31 步集成测试，含语音会话租约、聊天与附件、保留期限、好友/私聊、在线状态、群组禁言、举报处理记录、解散归档、账号注销、头像/群组图标、跨群组消息通知、好友语音房邀请与私聊拉黑/举报/管理员处理）。
 - 约定：API `/api` 前缀；错误体 `{ error: { code, message, ... } }`；群主不能直接退出，必须先转让；被移除成员进入黑名单；每用户最多加入 100 个群组，超限返回最不活跃群组列表；新建/加入群组弹窗中的 `GroupLimitList.vue` 会列出最不活跃的 5 个群组并提供直接「退出群组」按钮，群主需先转让或解散，退出后可重新操作；普通成员与管理员都可生成一次性入群链接。
 
 ### 第 2.5 步好友与私聊已落地部分（2026-12-15）
@@ -71,7 +71,14 @@ Agora RTC
 - 客户端核心：`src-tauri/src/api.rs` 增加好友/私聊/用户搜索/公开资料/设置相关方法与类型；`src-tauri/src/commands.rs` 增加对应命令并注册到 `src-tauri/src/lib.rs`；桌面独立私聊窗口命令 `dm_window_open`（async，单例 `dm` 窗口，已存在时发送 `dm-peer-changed` 复用切换会话）、`dm_window_peer`、`dm_window_pin`、`dm_window_close`；`src-tauri/capabilities/default.json` 的 `windows` 增加 `dm` 以允许其 `event.listen`。窗口相关命令保持 `async fn`，避免同步命令在主线程创建 WebView 时死锁。
 - 前端：`src/lib/api.ts` 增加好友/私聊/窗口命令封装；`App.vue` 接入好友/私聊视图与事件（好友列表、待处理、添加好友、群组成员“发消息”、移动端内联私聊）；`FriendsSidebar.vue`、`FriendsHome.vue`、`DmChat.vue`、`ProfileDialog.vue`、`CreateGroupDialog.vue`、`Icon.vue`、`discord.css` 新增对应界面；`DmWindow.vue` 为独立私聊窗口根组件，`main.ts` 按 `getCurrentWindow().label` 区分挂载 `App` 或 `DmWindow`，窗口标题“Lume · 私聊”，`DmChat.vue` 的 `windowMode` 提供置顶/关闭按钮并移除对方语音状态标签。桌面端好友列表与群组成员菜单的“发消息”打开独立窗口；移动端与窄屏仍使用主界面内联私聊。
 - 验证：`pnpm build`、`cargo test`、服务端 22 步测试通过；Windows 桌面端经 CDP 实测单窗口复用切换会话（好友列表与群组成员入口）、置顶状态、关闭后重开、不显示对方语音状态；Android 端重新构建 debug APK 安装验证。
-- 已知限制：悬浮层消息通知入口（含点击打开独立私聊窗口）属于后续步骤；好友语音房邀请已于 2026-12-15 实现（见下）；用户搜索结果与任意他人资料卡均提供「发消息」入口，非好友默认允许陌生人私聊（可在资料设置关闭）。
+- 已知限制：悬浮层消息通知入口（含点击打开独立私聊窗口）属于后续步骤；好友语音房邀请已于 2026-12-15 实现（见下）；用户搜索结果与任意他人资料卡均提供「发消息」入口，非好友默认允许陌生人私聊（可在资料设置关闭）；私聊拉黑/举报与管理员处理后台已于 2026-12-15 实现（见下）。
+
+### 私聊拉黑、举报与管理员处理（§2.5，2026-12-15）
+
+- 服务端：`server/migrations/0011_dm_safety.sql` 新增 `dm_blocks`、`dm_reports` 与 `users.dm_restricted_until/dm_restricted_at`；接口 `POST/DELETE /api/dms/:userId/block`、`POST /api/dms/:userId/reports`（分类 `spam/abuse/harassment/other`，必须填写说明，可附带消息）、`GET /api/dm/notices`、`POST /api/dm/notices/:id/read`、`GET /api/admin/dm-reports`、`POST /api/admin/dm-reports/:reportId/resolve`，`GET /api/channels/activity` 增加 `dmNotices`。拉黑后发送返回 403 `dm_blocked`（`blockedByMe/blockedMe`），被管理员限制期间返回 403 `dm_restricted` 并带 `restrictedUntil`；处理动作支持 `warning`/`dismiss`/`restrict_dm`（1 小时/1 天/7 天）；`users.is_admin` 由首个注册用户自动获得；举报只对管理员可见举报人，处理结果通知被举报人。账号注销与私聊清理同步清理新表。
+- 客户端：`src/lib/api.ts` 增加类型与接口；`src-tauri/src/api.rs`、`commands.rs`、`lib.rs` 新增拉黑/解除拉黑、举报、处理结果通知（列表/已读）、管理员举报列表/处理及动作标签等命令。`DmChat.vue` 增加安全菜单（拉黑/解除拉黑、举报弹窗、消息级举报、陌生人/拉黑/管理员限制提示、输入和发送禁用）；`AdminModerationDialog.vue` 提供管理员后台（风险关注用户、待处理/已处理举报、警告/限制私聊 1 小时/1 天/7 天/忽略、处理备注）；`ProfileDialog.vue` 在自己的资料设置中提供“打开私聊安全后台”入口；`App.vue` 轮询 `dmNotices` 并在顶部显示处理结果横幅（知道了/关闭），`discord.css` 增加对应样式。
+- 验证：服务端集成测试 31 步全部通过；`pnpm build`、`cargo check`、`cargo test`（6 项）通过；Windows 桌面端 CDP 实测举报提交、拉黑/解除拉黑、管理员后台“限制私聊 1 小时”处理、受限用户横幅与私聊输入禁用、API 403 `dm_restricted`；Android x86_64 模拟器实测受限提示与输入禁用、安全菜单与举报弹窗布局、系统返回键关闭弹窗并停留在私聊。
+- 已知限制：Android 后台系统通知仍未实现；管理员后台当前只取最近的待处理/已处理举报，无分页；处理结果横幅“知道了”仅将通知标记已读并隐藏横幅，不会解除管理员限制。
 
 ### 第 3 步已落地部分（2026-12-15，进行中）
 

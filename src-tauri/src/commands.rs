@@ -15,9 +15,10 @@ use tauri::{AppHandle, Emitter, Manager, State};
 
 use crate::agora::{AgoraEngine, AgoraError, AgoraEvent, AgoraEventKind};
 use crate::api::{
-    ApiClient, ApiError, AppConfig, AttachmentInput, AuthResponse, AuthSettings, Channel,
-    ChannelActivityResponse, ChatMessage, DownloadedAttachment, DownloadedMedia, DmMessage, DmMessagePage, DmReadResult, DmThread,
-    VoiceInvite, VoiceInviteAccepted,
+    AdminDmReportsResponse, ApiClient, ApiError, AppConfig, AttachmentInput, AuthResponse,
+    AuthSettings, Channel, ChannelActivityResponse, ChatMessage, DownloadedAttachment,
+    DownloadedMedia, DmBlockResult, DmMessage, DmMessagePage, DmNotice, DmReadResult,
+    DmReportSubmitResult, DmResolveResult, DmThread, VoiceInvite, VoiceInviteAccepted,
     DissolveResult, FriendGroup, FriendRequestEntry, FriendUpdateResult, FriendsResponse, Group,
     GroupDetail, GroupModeration, Invite, JoinResult, ListMessagesQuery, MeResponse, MessagePage,
     PresenceSettings, ReportCreated, RtcToken, SearchGroup, SearchUser, User, UserProfile,
@@ -719,6 +720,84 @@ pub async fn dm_mark_read(
 ) -> Result<DmReadResult, ApiError> {
     state
         .with_token(|api, token| async move { api.mark_dm_read(&token, &peer_id).await })
+        .await
+}
+
+#[tauri::command]
+pub async fn dm_block_user(
+    state: State<'_, AppState>,
+    peer_id: String,
+) -> Result<DmBlockResult, ApiError> {
+    state
+        .with_token(|api, token| async move { api.block_dm_user(&token, &peer_id).await })
+        .await
+}
+
+#[tauri::command]
+pub async fn dm_unblock_user(
+    state: State<'_, AppState>,
+    peer_id: String,
+) -> Result<DmBlockResult, ApiError> {
+    state
+        .with_token(|api, token| async move { api.unblock_dm_user(&token, &peer_id).await })
+        .await
+}
+
+#[tauri::command]
+pub async fn dm_report_user(
+    state: State<'_, AppState>,
+    peer_id: String,
+    category: String,
+    note: String,
+    message_id: Option<String>,
+) -> Result<DmReportSubmitResult, ApiError> {
+    state
+        .with_token(|api, token| async move {
+            api.report_dm_user(&token, &peer_id, &category, &note, message_id.as_deref())
+                .await
+        })
+        .await
+}
+
+#[tauri::command]
+pub async fn dm_notices(state: State<'_, AppState>) -> Result<Vec<DmNotice>, ApiError> {
+    state
+        .with_token(|api, token| async move { api.list_dm_notices(&token).await })
+        .await
+}
+
+#[tauri::command]
+pub async fn dm_notice_read(
+    state: State<'_, AppState>,
+    notice_id: String,
+) -> Result<(), ApiError> {
+    state
+        .with_token(|api, token| async move { api.read_dm_notice(&token, &notice_id).await })
+        .await
+}
+
+#[tauri::command]
+pub async fn admin_dm_reports(
+    state: State<'_, AppState>,
+) -> Result<AdminDmReportsResponse, ApiError> {
+    state
+        .with_token(|api, token| async move { api.admin_dm_reports(&token).await })
+        .await
+}
+
+#[tauri::command]
+pub async fn admin_dm_report_resolve(
+    state: State<'_, AppState>,
+    report_id: String,
+    decision: String,
+    duration_seconds: Option<i64>,
+    note: String,
+) -> Result<DmResolveResult, ApiError> {
+    state
+        .with_token(|api, token| async move {
+            api.resolve_dm_report(&token, &report_id, &decision, duration_seconds, &note)
+                .await
+        })
         .await
 }
 

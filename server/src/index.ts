@@ -31,6 +31,8 @@ interface UserRow {
   friend_request_policy: FriendRequestPolicy;
   avatar_key: string | null;
   avatar_updated_at: number;
+  is_admin: number;
+  dm_restricted_until: number;
 }
 
 interface AuthContext {
@@ -42,6 +44,8 @@ interface AuthContext {
     bio: string;
     createdAt: number;
     avatarUpdatedAt: number;
+    isAdmin: boolean;
+    dmRestrictedUntil: number;
   };
 }
 
@@ -119,6 +123,8 @@ function userDto(user: AuthContext["user"]): Record<string, unknown> {
     bio: user.bio,
     createdAt: user.createdAt,
     avatarUpdatedAt: user.avatarUpdatedAt,
+    isAdmin: user.isAdmin,
+    dmRestrictedUntil: user.dmRestrictedUntil,
   };
 }
 
@@ -363,7 +369,8 @@ async function authenticate(request: Request, env: Env): Promise<AuthContext> {
   const tokenHash = await sha256Hex(match[1]);
   const now = Date.now();
   const row = await env.DB.prepare(
-    `SELECT s.token_hash, u.id, u.username, u.display_name, u.bio, u.created_at, u.avatar_updated_at
+    `SELECT s.token_hash, u.id, u.username, u.display_name, u.bio, u.created_at, u.avatar_updated_at,
+            u.is_admin, u.dm_restricted_until
        FROM sessions s JOIN users u ON u.id = s.user_id
       WHERE s.token_hash = ? AND s.expires_at > ?`,
   )
@@ -376,6 +383,8 @@ async function authenticate(request: Request, env: Env): Promise<AuthContext> {
       bio: string;
       created_at: number;
       avatar_updated_at: number;
+      is_admin: number;
+      dm_restricted_until: number;
     }>();
   if (!row) {
     throw new HttpError(401, "unauthorized", "登录已失效，请重新登录");
@@ -389,6 +398,8 @@ async function authenticate(request: Request, env: Env): Promise<AuthContext> {
       bio: row.bio ?? "",
       createdAt: row.created_at,
       avatarUpdatedAt: row.avatar_updated_at ?? 0,
+      isAdmin: Boolean(row.is_admin),
+      dmRestrictedUntil: row.dm_restricted_until ?? 0,
     },
   };
 }
@@ -1421,11 +1432,15 @@ async function handleRegister(request: Request, env: Env): Promise<Response> {
   const now = Date.now();
   const userId = crypto.randomUUID();
   const passwordHash = await hashPassword(password);
+  const existingAdmin = await env.DB.prepare(
+    "SELECT 1 AS x FROM users WHERE is_admin = 1 LIMIT 1",
+  ).first<{ x: number }>();
+  const isAdmin = existingAdmin ? 0 : 1;
   try {
     await env.DB.prepare(
-      "INSERT INTO users (id, username, display_name, password_hash, created_at) VALUES (?, ?, ?, ?, ?)",
+      "INSERT INTO users (id, username, display_name, password_hash, created_at, is_admin) VALUES (?, ?, ?, ?, ?, ?)",
     )
-      .bind(userId, username, displayName, passwordHash, now)
+      .bind(userId, username, displayName, passwordHash, now, isAdmin)
       .run();
   } catch (error) {
     const message = String(error);
@@ -1439,7 +1454,16 @@ async function handleRegister(request: Request, env: Env): Promise<Response> {
   return json(
     {
       token,
-      user: { id: userId, username, displayName, bio: "", createdAt: now, avatarUpdatedAt: 0 },
+      user: {
+        id: userId,
+        username,
+        displayName,
+        bio: "",
+        createdAt: now,
+        avatarUpdatedAt: 0,
+        isAdmin: Boolean(isAdmin),
+        dmRestrictedUntil: 0,
+      },
       settings: settingsDto(1, "1d"),
       presence: presenceSelfDto(presence),
     },
@@ -1456,7 +1480,7 @@ async function handleLogin(request: Request, env: Env): Promise<Response> {
   }
   const user = await env.DB.prepare(
     `SELECT id, username, display_name, password_hash, bio, allow_stranger_dm,
-            friend_request_policy, created_at, avatar_updated_at
+            friend_request_policy, created_at, avatar_updated_at, is_admin, dm_restricted_until
        FROM users WHERE username = ?`,
   )
     .bind(rawUsername)
@@ -1475,6 +1499,8 @@ async function handleLogin(request: Request, env: Env): Promise<Response> {
       bio: user.bio ?? "",
       createdAt: user.created_at,
       avatarUpdatedAt: user.avatar_updated_at ?? 0,
+      isAdmin: Boolean(user.is_admin),
+      dmRestrictedUntil: user.dm_restricted_until ?? 0,
     },
     settings: settingsDto(user.allow_stranger_dm, user.friend_request_policy),
     presence: presenceSelfDto(presence),
@@ -3311,6 +3337,16 @@ async function handleDeleteAccount(request: Request, env: Env): Promise<Response
           SET banned_by = (SELECT owner_id FROM groups WHERE groups.id = group_bans.group_id)
         WHERE banned_by = ?`,
     ).bind(userId),
+    env.DB.prepare("DELETE FROM dm_user_notices WHERE user_id = ?").bind(userId),
+    env.DB.prepare("DELETE FROM dm_reports WHERE reporter_id = ? OR reported_id = ?").bind(
+      userId,
+      userId,
+    ),
+    env.DB.prepare("DELETE FROM dm_blocks WHERE blocker_id = ? OR blocked_id = ?").bind(
+      userId,
+      userId,
+    ),
+    env.DB.prepare("DELETE FROM dm_thread_participants WHERE user_id = ?").bind(userId),
     env.DB.prepare("DELETE FROM users WHERE id = ?").bind(userId),
   ]);
 
@@ -3859,16 +3895,65 @@ async function ensureDmThread(
   if (existing) return existing;
   const [low, high] = orderedUserPair(a, b);
   const now = Date.now();
-  await env.DB.prepare(
-    "INSERT OR IGNORE INTO dm_threads (id, user_low_id, user_high_id, created_at) VALUES (?, ?, ?, ?)",
-  )
-    .bind(crypto.randomUUID(), low, high, now)
-    .run();
+  const threadId = crypto.randomUUID();
+  await env.DB.batch([
+    env.DB.prepare(
+      "INSERT OR IGNORE INTO dm_threads (id, user_low_id, user_high_id, created_at) VALUES (?, ?, ?, ?)",
+    ).bind(threadId, low, high, now),
+    env.DB.prepare(
+      "INSERT OR IGNORE INTO dm_thread_participants (thread_id, user_id, joined_at) VALUES (?, ?, ?)",
+    ).bind(threadId, low, now),
+    env.DB.prepare(
+      "INSERT OR IGNORE INTO dm_thread_participants (thread_id, user_id, joined_at) VALUES (?, ?, ?)",
+    ).bind(threadId, high, now),
+  ]);
   const row = await findDmThread(env, a, b);
   if (!row) {
     throw new HttpError(500, "internal_error", "无法创建私聊会话");
   }
   return row;
+}
+
+async function dmBlockState(
+  env: Env,
+  me: string,
+  peerId: string,
+): Promise<{ blockedByMe: boolean; blockedMe: boolean }> {
+  const rows = await env.DB.prepare(
+    `SELECT blocker_id FROM dm_blocks
+      WHERE (blocker_id = ? AND blocked_id = ?) OR (blocker_id = ? AND blocked_id = ?)`,
+  )
+    .bind(me, peerId, peerId, me)
+    .all<{ blocker_id: string }>();
+  let blockedByMe = false;
+  let blockedMe = false;
+  for (const row of rows.results ?? []) {
+    if (row.blocker_id === me) blockedByMe = true;
+    if (row.blocker_id === peerId) blockedMe = true;
+  }
+  return { blockedByMe, blockedMe };
+}
+
+async function unreadDmNotices(env: Env, userId: string): Promise<Array<Record<string, unknown>>> {
+  const rows = await env.DB.prepare(
+    `SELECT id, kind, content, created_at FROM dm_user_notices
+      WHERE user_id = ? AND read_at IS NULL
+      ORDER BY created_at ASC, rowid ASC LIMIT 20`,
+  )
+    .bind(userId)
+    .all<{ id: string; kind: string; content: string; created_at: number }>();
+  return (rows.results ?? []).map((row) => ({
+    id: row.id,
+    kind: row.kind,
+    content: row.content,
+    createdAt: row.created_at,
+  }));
+}
+
+async function requireAdmin(auth: AuthContext): Promise<void> {
+  if (!auth.user.isAdmin) {
+    throw new HttpError(403, "forbidden", "该操作需要管理员权限");
+  }
 }
 
 async function handleListDms(request: Request, env: Env): Promise<Response> {
@@ -3912,6 +3997,8 @@ async function handleListDms(request: Request, env: Env): Promise<Response> {
       .first<{ remark: string | null }>();
     const peer = await publicProfile(env, peerId, false);
     if (!peer) continue;
+    const block = await dmBlockState(env, me, peerId);
+    const blocked = block.blockedByMe || block.blockedMe;
     out.push({
       id: thread.id,
       peer,
@@ -3925,8 +4012,10 @@ async function handleListDms(request: Request, env: Env): Promise<Response> {
         createdAt: last.created_at,
       },
       lastMessageAt: last.created_at,
-      unreadCount: unread?.count ?? 0,
+      unreadCount: blocked ? 0 : (unread?.count ?? 0),
       peerReadAt: isFriend ? (peerRead?.last_read_at ?? null) : null,
+      blockedByMe: block.blockedByMe,
+      blockedMe: block.blockedMe,
     });
   }
   out.sort((a, b) => b.lastMessageAt - a.lastMessageAt);
@@ -3950,6 +4039,10 @@ async function handleListDmMessages(
   }
   const isFriend = await areFriends(env, me, peerId);
   const thread = await findDmThread(env, me, peerId);
+  const now = Date.now();
+  const block = await dmBlockState(env, me, peerId);
+  const myRestrictedUntil =
+    auth.user.dmRestrictedUntil > now ? auth.user.dmRestrictedUntil : 0;
   if (!thread) {
     return json({
       messages: [],
@@ -3959,6 +4052,9 @@ async function handleListDmMessages(
       isFriend,
       stranger: !isFriend,
       peerReadAt: null,
+      blockedByMe: block.blockedByMe,
+      blockedMe: block.blockedMe,
+      myRestrictedUntil,
     });
   }
   const limitRaw = Number.parseInt(url.searchParams.get("limit") ?? "", 10);
@@ -4032,6 +4128,9 @@ async function handleListDmMessages(
     isFriend,
     stranger: !isFriend,
     peerReadAt: isFriend ? (peerRead?.last_read_at ?? null) : null,
+    blockedByMe: block.blockedByMe,
+    blockedMe: block.blockedMe,
+    myRestrictedUntil,
   });
 }
 
@@ -4053,6 +4152,21 @@ async function handleSendDmMessage(
   if (!peer) {
     throw new HttpError(404, "user_not_found", "用户不存在");
   }
+  const now = Date.now();
+  if (auth.user.dmRestrictedUntil > now) {
+    throw new HttpError(403, "dm_restricted", "你的私聊功能已被管理员暂停，暂时无法发送消息", {
+      restrictedUntil: auth.user.dmRestrictedUntil,
+    });
+  }
+  const block = await dmBlockState(env, me, peerId);
+  if (block.blockedByMe || block.blockedMe) {
+    throw new HttpError(
+      403,
+      "dm_blocked",
+      block.blockedByMe ? "你已拉黑对方，解除拉黑后才能发送消息" : "对方已将你拉黑，无法发送消息",
+      block,
+    );
+  }
   const body = await readJson(request);
   const content = requireString(body, "content", "消息内容", {
     min: 1,
@@ -4066,7 +4180,6 @@ async function handleSendDmMessage(
     }
     thread = await ensureDmThread(env, me, peerId);
   }
-  const now = Date.now();
   const id = crypto.randomUUID();
   await env.DB.prepare(
     "INSERT INTO dm_messages (id, thread_id, sender_id, content, created_at) VALUES (?, ?, ?, ?, ?)",
@@ -4104,6 +4217,345 @@ async function handleMarkDmRead(
     .bind(thread.id, auth.user.id, now)
     .run();
   return json({ ok: true, lastReadAt: now });
+}
+
+const DM_REPORT_CATEGORIES = ["spam", "abuse", "harassment", "other"];
+const DM_REPORT_NOTE_MAX = 500;
+const DM_REPORT_FLAG_THRESHOLD = 3;
+const DM_RESTRICT_DURATIONS = new Set([3600, 86400, 604800]);
+
+function dmRestrictDurationLabel(seconds: number): string {
+  if (seconds === 3600) return "1 小时";
+  if (seconds === 86400) return "24 小时";
+  if (seconds === 604800) return "7 天";
+  return `${seconds} 秒`;
+}
+
+async function ensureDmPeerExists(env: Env, me: string, peerId: string): Promise<void> {
+  if (peerId === me) {
+    throw new HttpError(400, "invalid_target", "不能对自己执行该操作");
+  }
+  const peer = await env.DB.prepare("SELECT id FROM users WHERE id = ?")
+    .bind(peerId)
+    .first<{ id: string }>();
+  if (!peer) {
+    throw new HttpError(404, "user_not_found", "用户不存在");
+  }
+}
+
+async function handleBlockDmUser(
+  request: Request,
+  env: Env,
+  peerId: string,
+): Promise<Response> {
+  const auth = await authenticate(request, env);
+  const me = auth.user.id;
+  await ensureDmPeerExists(env, me, peerId);
+  const now = Date.now();
+  await env.DB.prepare(
+    "INSERT OR IGNORE INTO dm_blocks (blocker_id, blocked_id, created_at) VALUES (?, ?, ?)",
+  )
+    .bind(me, peerId, now)
+    .run();
+  const row = await env.DB.prepare(
+    "SELECT created_at FROM dm_blocks WHERE blocker_id = ? AND blocked_id = ?",
+  )
+    .bind(me, peerId)
+    .first<{ created_at: number }>();
+  return json({ blocked: true, blockedAt: row?.created_at ?? now });
+}
+
+async function handleUnblockDmUser(
+  request: Request,
+  env: Env,
+  peerId: string,
+): Promise<Response> {
+  const auth = await authenticate(request, env);
+  const me = auth.user.id;
+  await ensureDmPeerExists(env, me, peerId);
+  await env.DB.prepare("DELETE FROM dm_blocks WHERE blocker_id = ? AND blocked_id = ?")
+    .bind(me, peerId)
+    .run();
+  return json({ blocked: false });
+}
+
+async function handleCreateDmReport(
+  request: Request,
+  env: Env,
+  peerId: string,
+): Promise<Response> {
+  const auth = await authenticate(request, env);
+  const me = auth.user.id;
+  await ensureDmPeerExists(env, me, peerId);
+  const body = await readJson(request);
+  const category = typeof body.category === "string" ? body.category : "";
+  if (!DM_REPORT_CATEGORIES.includes(category)) {
+    throw new HttpError(400, "validation_error", "举报分类无效");
+  }
+  const note = typeof body.note === "string" ? body.note.trim() : "";
+  if (!note) {
+    throw new HttpError(400, "validation_error", "请填写举报说明");
+  }
+  if (note.length > DM_REPORT_NOTE_MAX) {
+    throw new HttpError(400, "validation_error", `举报说明不能超过 ${DM_REPORT_NOTE_MAX} 个字符`);
+  }
+  const messageId =
+    body.messageId === undefined || body.messageId === null || body.messageId === ""
+      ? null
+      : requireString(body, "messageId", "消息", { min: 1, max: 64 });
+  const thread = await ensureDmThread(env, me, peerId);
+  if (messageId) {
+    const message = await env.DB.prepare(
+      "SELECT id, sender_id FROM dm_messages WHERE id = ? AND thread_id = ?",
+    )
+      .bind(messageId, thread.id)
+      .first<{ id: string; sender_id: string }>();
+    if (!message || message.sender_id !== peerId) {
+      throw new HttpError(400, "invalid_message", "被举报的消息不存在或不属于对方");
+    }
+  }
+  const id = crypto.randomUUID();
+  const now = Date.now();
+  await env.DB.prepare(
+    `INSERT INTO dm_reports
+       (id, thread_id, reporter_id, reported_id, message_id, category, note, created_at, status)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'open')`,
+  )
+    .bind(id, thread.id, me, peerId, messageId, category, note, now)
+    .run();
+  // 举报提交后不返回进度信息；举报人不会收到任何后续处理进度通知。
+  return json({ id, createdAt: now }, 201);
+}
+
+interface DmReportRow {
+  id: string;
+  thread_id: string;
+  reporter_id: string;
+  reported_id: string;
+  message_id: string | null;
+  category: string;
+  note: string;
+  created_at: number;
+  status: string;
+  resolved_at: number | null;
+  resolved_by: string | null;
+  resolution: string | null;
+  resolution_note: string;
+}
+
+async function adminDmReportJson(
+  env: Env,
+  row: DmReportRow,
+  cache: Map<string, Record<string, unknown> | null>,
+  restrictedCache: Map<string, number>,
+): Promise<Record<string, unknown>> {
+  const loadProfile = async (id: string) => {
+    if (!cache.has(id)) cache.set(id, await publicProfile(env, id, false));
+    return cache.get(id) ?? null;
+  };
+  let restrictedUntil = restrictedCache.get(row.reported_id);
+  if (restrictedUntil === undefined) {
+    const user = await env.DB.prepare("SELECT dm_restricted_until FROM users WHERE id = ?")
+      .bind(row.reported_id)
+      .first<{ dm_restricted_until: number }>();
+    restrictedUntil = user?.dm_restricted_until ?? 0;
+    restrictedCache.set(row.reported_id, restrictedUntil);
+  }
+  return {
+    id: row.id,
+    threadId: row.thread_id,
+    reporterId: row.reporter_id,
+    reportedId: row.reported_id,
+    reporter: await loadProfile(row.reporter_id),
+    reported: await loadProfile(row.reported_id),
+    messageId: row.message_id,
+    category: row.category,
+    note: row.note,
+    createdAt: row.created_at,
+    status: row.status,
+    resolvedAt: row.resolved_at,
+    resolvedBy: row.resolved_by,
+    resolution: row.resolution,
+    resolutionNote: row.resolution_note,
+    reportedRestrictedUntil: restrictedUntil,
+  };
+}
+
+async function handleAdminDmReports(
+  request: Request,
+  env: Env,
+): Promise<Response> {
+  const auth = await authenticate(request, env);
+  await requireAdmin(auth);
+  const rows = await env.DB.prepare(
+    `SELECT id, thread_id, reporter_id, reported_id, message_id, category, note,
+            created_at, status, resolved_at, resolved_by, resolution, resolution_note
+       FROM dm_reports
+      ORDER BY CASE WHEN status = 'open' THEN 0 ELSE 1 END, created_at DESC
+      LIMIT 100`,
+  ).all<DmReportRow>();
+  const cache = new Map<string, Record<string, unknown> | null>();
+  const restrictedCache = new Map<string, number>();
+  const reports: Array<Record<string, unknown>> = [];
+  for (const row of rows.results ?? []) {
+    reports.push(await adminDmReportJson(env, row, cache, restrictedCache));
+  }
+  const counts = await env.DB.prepare(
+    "SELECT status, COUNT(*) AS count FROM dm_reports GROUP BY status",
+  ).all<{ status: string; count: number }>();
+  let openReports = 0;
+  let resolvedReports = 0;
+  for (const row of counts.results ?? []) {
+    if (row.status === "open") openReports = row.count;
+    if (row.status === "resolved") resolvedReports = row.count;
+  }
+  const flaggedRows = await env.DB.prepare(
+    `SELECT r.reported_id AS user_id, COUNT(*) AS open_count, MAX(r.created_at) AS latest_at,
+            u.dm_restricted_until AS restricted_until
+       FROM dm_reports r JOIN users u ON u.id = r.reported_id
+      WHERE r.status = 'open'
+      GROUP BY r.reported_id
+     HAVING COUNT(*) >= ?
+      ORDER BY open_count DESC, latest_at DESC`,
+  )
+    .bind(DM_REPORT_FLAG_THRESHOLD)
+    .all<{
+      user_id: string;
+      open_count: number;
+      latest_at: number;
+      restricted_until: number;
+    }>();
+  const flaggedUsers: Array<Record<string, unknown>> = [];
+  for (const row of flaggedRows.results ?? []) {
+    const profile = await publicProfile(env, row.user_id, false);
+    if (!profile) continue;
+    flaggedUsers.push({
+      user: profile,
+      openCount: row.open_count,
+      latestReportAt: row.latest_at,
+      restrictedUntil: row.restricted_until,
+    });
+  }
+  return json({
+    summary: {
+      openReports,
+      resolvedReports,
+      threshold: DM_REPORT_FLAG_THRESHOLD,
+      flaggedUsers,
+    },
+    reports,
+  });
+}
+
+async function handleResolveDmReport(
+  request: Request,
+  env: Env,
+  reportId: string,
+): Promise<Response> {
+  const auth = await authenticate(request, env);
+  await requireAdmin(auth);
+  const body = await readJson(request);
+  const decision = typeof body.decision === "string" ? body.decision : "";
+  if (!["warning", "restrict_dm", "dismiss"].includes(decision)) {
+    throw new HttpError(400, "validation_error", "处理决定无效");
+  }
+  let durationSeconds = 0;
+  if (decision === "restrict_dm") {
+    const raw = Number(body.durationSeconds);
+    if (!DM_RESTRICT_DURATIONS.has(raw)) {
+      throw new HttpError(400, "validation_error", "私聊限制时长只能是 1 小时、24 小时或 7 天");
+    }
+    durationSeconds = raw;
+  }
+  const note = typeof body.note === "string" ? body.note.trim() : "";
+  if (note.length > DM_REPORT_NOTE_MAX) {
+    throw new HttpError(400, "validation_error", `处理说明不能超过 ${DM_REPORT_NOTE_MAX} 个字符`);
+  }
+  const report = await env.DB.prepare(
+    `SELECT id, thread_id, reporter_id, reported_id, message_id, category, note,
+            created_at, status, resolved_at, resolved_by, resolution, resolution_note
+       FROM dm_reports WHERE id = ?`,
+  )
+    .bind(reportId)
+    .first<DmReportRow>();
+  if (!report) {
+    throw new HttpError(404, "report_not_found", "举报记录不存在");
+  }
+  if (report.status !== "open") {
+    throw new HttpError(409, "report_already_resolved", "该举报已处理");
+  }
+  const now = Date.now();
+  let noticeContent: string | null = null;
+  let restrictedUntil: number | null = null;
+  const statements: D1PreparedStatement[] = [];
+  if (decision === "warning") {
+    noticeContent = "管理员已就你收到的举报作出处理：警告。请遵守私聊行为规范。";
+  } else if (decision === "restrict_dm") {
+    const target = await env.DB.prepare("SELECT dm_restricted_until FROM users WHERE id = ?")
+      .bind(report.reported_id)
+      .first<{ dm_restricted_until: number }>();
+    const base = Math.max(now, target?.dm_restricted_until ?? 0);
+    restrictedUntil = base + durationSeconds * 1000;
+    noticeContent = `管理员已就你收到的举报作出处理：暂停私聊功能 ${dmRestrictDurationLabel(durationSeconds)}。`;
+    statements.push(
+      env.DB.prepare("UPDATE users SET dm_restricted_until = ? WHERE id = ?").bind(
+        restrictedUntil,
+        report.reported_id,
+      ),
+    );
+  }
+  if (noticeContent) {
+    const noticeId = crypto.randomUUID();
+    statements.push(
+      env.DB.prepare(
+        "INSERT INTO dm_user_notices (id, user_id, kind, report_id, content, created_at) VALUES (?, ?, 'report_result', ?, ?, ?)",
+      ).bind(noticeId, report.reported_id, report.id, noticeContent, now),
+    );
+  }
+  statements.push(
+    env.DB.prepare(
+      `UPDATE dm_reports
+          SET status = 'resolved', resolved_at = ?, resolved_by = ?, resolution = ?, resolution_note = ?
+        WHERE id = ? AND status = 'open'`,
+    ).bind(now, auth.user.id, decision, note, report.id),
+  );
+  await env.DB.batch(statements);
+  return json({ ok: true, resolution: decision, restrictedUntil });
+}
+
+async function handleListDmNotices(request: Request, env: Env): Promise<Response> {
+  const auth = await authenticate(request, env);
+  const rows = await env.DB.prepare(
+    `SELECT id, kind, content, created_at, read_at FROM dm_user_notices
+      WHERE user_id = ?
+      ORDER BY created_at DESC, rowid DESC LIMIT 50`,
+  )
+    .bind(auth.user.id)
+    .all<{ id: string; kind: string; content: string; created_at: number; read_at: number | null }>();
+  return json({
+    notices: (rows.results ?? []).map((row) => ({
+      id: row.id,
+      kind: row.kind,
+      content: row.content,
+      createdAt: row.created_at,
+      readAt: row.read_at,
+    })),
+  });
+}
+
+async function handleReadDmNotice(
+  request: Request,
+  env: Env,
+  noticeId: string,
+): Promise<Response> {
+  const auth = await authenticate(request, env);
+  const now = Date.now();
+  await env.DB.prepare(
+    "UPDATE dm_user_notices SET read_at = ? WHERE id = ? AND user_id = ? AND read_at IS NULL",
+  )
+    .bind(now, noticeId, auth.user.id)
+    .run();
+  return json({ ok: true });
 }
 
 interface ChannelActivityRow {
@@ -4299,6 +4751,7 @@ async function handleChannelActivity(
   const auth = await authenticate(request, env);
   const me = auth.user.id;
   const now = Date.now();
+  const dmNotices = await unreadDmNotices(env, me);
   const channelRows = await env.DB.prepare(
     `SELECT c.id AS channel_id, m.author_id AS latest_author_id, m.created_at AS latest_at
        FROM channels c
@@ -4352,7 +4805,7 @@ async function handleChannelActivity(
   }));
   const rawSince = url.searchParams.get("since");
   if (rawSince === null) {
-    return json({ cursor: now, messages: [], channels, voiceInvites });
+    return json({ cursor: now, messages: [], channels, voiceInvites, dmNotices });
   }
   const since = Number(rawSince);
   if (!Number.isFinite(since) || since < 0) {
@@ -4385,6 +4838,7 @@ async function handleChannelActivity(
     cursor: truncated && last ? last.created_at : now,
     channels,
     voiceInvites,
+    dmNotices,
     messages: list.map((row) => ({
       id: row.id,
       groupId: row.group_id,
@@ -4540,6 +4994,31 @@ async function route(request: Request, env: Env): Promise<Response> {
     }
     if (segments.length === 4 && segments[3] === "read" && method === "POST") {
       return handleMarkDmRead(request, env, segments[2]);
+    }
+    if (segments.length === 4 && segments[3] === "block") {
+      if (method === "POST") return handleBlockDmUser(request, env, segments[2]);
+      if (method === "DELETE") return handleUnblockDmUser(request, env, segments[2]);
+    }
+    if (segments.length === 4 && segments[3] === "reports" && method === "POST") {
+      return handleCreateDmReport(request, env, segments[2]);
+    }
+  }
+
+  if (segments[1] === "dm" && segments[2] === "notices") {
+    if (segments.length === 3 && method === "GET") {
+      return handleListDmNotices(request, env);
+    }
+    if (segments.length === 5 && segments[4] === "read" && method === "POST") {
+      return handleReadDmNotice(request, env, segments[3]);
+    }
+  }
+
+  if (segments[1] === "admin" && segments[2] === "dm-reports") {
+    if (segments.length === 3 && method === "GET") {
+      return handleAdminDmReports(request, env);
+    }
+    if (segments.length === 5 && segments[4] === "resolve" && method === "POST") {
+      return handleResolveDmReport(request, env, segments[3]);
     }
   }
 

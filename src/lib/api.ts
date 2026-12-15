@@ -13,6 +13,8 @@ export interface User {
   bio: string;
   createdAt: number;
   avatarUpdatedAt?: number;
+  isAdmin?: boolean;
+  dmRestrictedUntil?: number;
 }
 
 export interface DownloadedMedia {
@@ -134,6 +136,8 @@ export interface DmThread {
   lastMessageAt: number;
   unreadCount: number;
   peerReadAt?: number | null;
+  blockedByMe: boolean;
+  blockedMe: boolean;
 }
 
 export interface ChannelActivityMessage {
@@ -153,6 +157,7 @@ export interface ChannelActivityResponse {
   cursor: number;
   messages: ChannelActivityMessage[];
   voiceInvites: VoiceInvite[];
+  dmNotices: DmNotice[];
 }
 
 export interface VoiceInvite {
@@ -189,11 +194,76 @@ export interface DmMessagePage {
   isFriend: boolean;
   stranger: boolean;
   peerReadAt?: number | null;
+  blockedByMe: boolean;
+  blockedMe: boolean;
+  myRestrictedUntil: number;
 }
 
 export interface DmReadResult {
   ok: boolean;
   lastReadAt?: number | null;
+}
+
+export interface DmBlockResult {
+  blocked: boolean;
+  blockedAt?: number | null;
+}
+
+export interface DmReportSubmitResult {
+  id: string;
+  createdAt: number;
+}
+
+export interface DmNotice {
+  id: string;
+  kind: string;
+  content: string;
+  createdAt: number;
+  readAt?: number | null;
+}
+
+export interface AdminDmReport {
+  id: string;
+  threadId: string;
+  reporterId: string;
+  reportedId: string;
+  reporter?: PublicUser | null;
+  reported?: PublicUser | null;
+  messageId?: string | null;
+  category: string;
+  note: string;
+  createdAt: number;
+  status: string;
+  resolvedAt?: number | null;
+  resolvedBy?: string | null;
+  resolution?: string | null;
+  resolutionNote: string;
+  reportedRestrictedUntil: number;
+}
+
+export interface DmReportFlagUser {
+  user: PublicUser;
+  openCount: number;
+  latestReportAt: number;
+  restrictedUntil: number;
+}
+
+export interface AdminDmReportSummary {
+  openReports: number;
+  resolvedReports: number;
+  threshold: number;
+  flaggedUsers: DmReportFlagUser[];
+}
+
+export interface AdminDmReportsResponse {
+  summary: AdminDmReportSummary;
+  reports: AdminDmReport[];
+}
+
+export interface DmResolveResult {
+  ok: boolean;
+  resolution: string;
+  restrictedUntil?: number | null;
 }
 
 export interface Group {
@@ -506,6 +576,30 @@ export const api = {
   sendDm: (peerId: string, content: string) =>
     invoke<DmMessage>("dm_send", { peerId, content }),
   markDmRead: (peerId: string) => invoke<DmReadResult>("dm_mark_read", { peerId }),
+  blockDmUser: (peerId: string) => invoke<DmBlockResult>("dm_block_user", { peerId }),
+  unblockDmUser: (peerId: string) => invoke<DmBlockResult>("dm_unblock_user", { peerId }),
+  reportDmUser: (peerId: string, category: string, note: string, messageId?: string | null) =>
+    invoke<DmReportSubmitResult>("dm_report_user", {
+      peerId,
+      category,
+      note,
+      messageId: messageId ?? null,
+    }),
+  listDmNotices: () => invoke<DmNotice[]>("dm_notices"),
+  readDmNotice: (noticeId: string) => invoke<void>("dm_notice_read", { noticeId }),
+  adminDmReports: () => invoke<AdminDmReportsResponse>("admin_dm_reports"),
+  resolveDmReport: (
+    reportId: string,
+    decision: "warning" | "restrict_dm" | "dismiss",
+    note: string,
+    durationSeconds?: number | null,
+  ) =>
+    invoke<DmResolveResult>("admin_dm_report_resolve", {
+      reportId,
+      decision,
+      note,
+      durationSeconds: durationSeconds ?? null,
+    }),
   openDmWindow: (peerId: string) => invoke<void>("dm_window_open", { peerId }),
   dmWindowPeer: () => invoke<string | null>("dm_window_peer"),
   setDmWindowPinned: (pinned: boolean) => invoke<void>("dm_window_pin", { pinned }),

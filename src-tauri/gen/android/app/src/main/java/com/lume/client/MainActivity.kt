@@ -1,10 +1,12 @@
 package com.lume.client
 
 import android.Manifest
-import android.view.ViewGroup
-import android.content.pm.PackageManager
-import android.os.Build
 import android.os.Bundle
+import android.content.pm.PackageManager
+import android.view.View
+import android.view.ViewGroup
+import android.webkit.WebView
+import androidx.activity.OnBackPressedCallback
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.core.view.ViewCompat
@@ -32,16 +34,37 @@ class MainActivity : TauriActivity() {
       insets
     }
     ViewCompat.requestApplyInsets(root)
-    val missing = mutableListOf<String>()
+    onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
+      override fun handleOnBackPressed() {
+        val webView = findWebView(window.decorView)
+        if (webView == null) {
+          finish()
+          return
+        }
+        // 先让页面处理：关闭最上层弹窗，或在移动端聊天页返回频道/好友列表。
+        // 页面没有可回退的内容时（window.__lumeHandleBack 返回 false）再退出应用。
+        webView.evaluateJavascript(
+          "(window.__lumeHandleBack && window.__lumeHandleBack()) === true"
+        ) { result ->
+          if (result != "true") finish()
+        }
+      }
+    })
+    // Android 端暂不发送系统通知（见 docs/project-memory.md 2.6），启动时只申请录音权限，
+    // 避免出现无实际用途的通知权限弹窗。
     if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
-      missing.add(Manifest.permission.RECORD_AUDIO)
+      permissions.launch(arrayOf(Manifest.permission.RECORD_AUDIO))
     }
-    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
-        checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
-      missing.add(Manifest.permission.POST_NOTIFICATIONS)
+  }
+
+  private fun findWebView(view: View): WebView? {
+    if (view is WebView) return view
+    if (view is ViewGroup) {
+      for (index in 0 until view.childCount) {
+        val found = findWebView(view.getChildAt(index))
+        if (found != null) return found
+      }
     }
-    if (missing.isNotEmpty()) {
-      permissions.launch(missing.toTypedArray())
-    }
+    return null
   }
 }

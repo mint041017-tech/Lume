@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref } from "vue";
+import { computed, onBeforeUnmount, ref, watch } from "vue";
 import {
   api,
   formatDateTime,
@@ -14,6 +14,7 @@ import {
 import Icon from "./Icon.vue";
 import UserAvatar from "./UserAvatar.vue";
 import type { FriendsTab } from "../lib/api";
+import { registerBackDismiss } from "../lib/backGuard";
 
 const props = defineProps<{
   friends: FriendsResponse | null;
@@ -42,6 +43,22 @@ const groupsOpen = ref(false);
 const newGroupName = ref("");
 const editingGroupId = ref<string | null>(null);
 const editingGroupName = ref("");
+
+let releaseGroupsBack: (() => void) | null = null;
+watch(groupsOpen, (open) => {
+  if (open) {
+    releaseGroupsBack = registerBackDismiss(() => {
+      groupsOpen.value = false;
+    });
+  } else {
+    releaseGroupsBack?.();
+    releaseGroupsBack = null;
+  }
+});
+onBeforeUnmount(() => {
+  releaseGroupsBack?.();
+  releaseGroupsBack = null;
+});
 
 const groupedFriends = computed(() => {
   const data = props.friends;

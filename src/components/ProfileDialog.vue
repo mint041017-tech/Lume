@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref, watch } from "vue";
+import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import {
   api,
   copyText,
@@ -17,6 +17,7 @@ import {
 import Icon from "./Icon.vue";
 import UserAvatar from "./UserAvatar.vue";
 import { readImageFile } from "../lib/avatarCache";
+import { registerBackDismiss } from "../lib/backGuard";
 
 const props = defineProps<{
   targetId: string | null;
@@ -394,6 +395,15 @@ function submitClearLocal() {
   }
   emit("clearLocal", clearLocalLogout.value);
 }
+
+let releaseBack: (() => void) | null = null;
+onMounted(() => {
+  releaseBack = registerBackDismiss(() => emit("close"));
+});
+onBeforeUnmount(() => {
+  releaseBack?.();
+  releaseBack = null;
+});
 </script>
 
 <template>

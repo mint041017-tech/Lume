@@ -29,6 +29,7 @@ import {
   type VoiceParticipantView,
 } from "./lib/voice";
 import { clearMediaCache } from "./lib/avatarCache";
+import { dismissTopBack } from "./lib/backGuard";
 import AuthScreen from "./components/AuthScreen.vue";
 import GroupRail from "./components/GroupRail.vue";
 import ChannelSidebar from "./components/ChannelSidebar.vue";
@@ -1295,7 +1296,17 @@ watch(
   },
 );
 
+function handleHardwareBack(): boolean {
+  if (dismissTopBack()) return true;
+  if (user.value && mobileView.value === "chat") {
+    mobileView.value = "channels";
+    return true;
+  }
+  return false;
+}
+
 onBeforeUnmount(() => {
+  delete (window as typeof window & { __lumeHandleBack?: () => boolean }).__lumeHandleBack;
   if (unlistenVoice) {
     unlistenVoice();
     unlistenVoice = null;
@@ -1312,6 +1323,8 @@ onBeforeUnmount(() => {
 });
 
 onMounted(async () => {
+  (window as typeof window & { __lumeHandleBack?: () => boolean }).__lumeHandleBack =
+    handleHardwareBack;
   window.addEventListener("focus", handleWindowFocus);
   document.addEventListener("visibilitychange", handleVisibilityChange);
   try {

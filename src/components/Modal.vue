@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { onBeforeUnmount, onMounted } from "vue";
+import { registerBackDismiss } from "../lib/backGuard";
 
 defineProps<{
   title: string;
@@ -13,8 +14,16 @@ function onKeydown(event: KeyboardEvent) {
   if (event.key === "Escape") emit("close");
 }
 
-onMounted(() => window.addEventListener("keydown", onKeydown));
-onBeforeUnmount(() => window.removeEventListener("keydown", onKeydown));
+let releaseBack: (() => void) | null = null;
+onMounted(() => {
+  window.addEventListener("keydown", onKeydown);
+  releaseBack = registerBackDismiss(() => emit("close"));
+});
+onBeforeUnmount(() => {
+  releaseBack?.();
+  releaseBack = null;
+  window.removeEventListener("keydown", onKeydown);
+});
 </script>
 
 <template>

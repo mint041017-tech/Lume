@@ -71,7 +71,7 @@ Agora RTC
 - 客户端核心：`src-tauri/src/api.rs` 增加好友/私聊/用户搜索/公开资料/设置相关方法与类型；`src-tauri/src/commands.rs` 增加对应命令并注册到 `src-tauri/src/lib.rs`；桌面独立私聊窗口命令 `dm_window_open`（async，单例 `dm` 窗口，已存在时发送 `dm-peer-changed` 复用切换会话）、`dm_window_peer`、`dm_window_pin`、`dm_window_close`；`src-tauri/capabilities/default.json` 的 `windows` 增加 `dm` 以允许其 `event.listen`。窗口相关命令保持 `async fn`，避免同步命令在主线程创建 WebView 时死锁。
 - 前端：`src/lib/api.ts` 增加好友/私聊/窗口命令封装；`App.vue` 接入好友/私聊视图与事件（好友列表、待处理、添加好友、群组成员“发消息”、移动端内联私聊）；`FriendsSidebar.vue`、`FriendsHome.vue`、`DmChat.vue`、`ProfileDialog.vue`、`CreateGroupDialog.vue`、`Icon.vue`、`discord.css` 新增对应界面；`DmWindow.vue` 为独立私聊窗口根组件，`main.ts` 按 `getCurrentWindow().label` 区分挂载 `App` 或 `DmWindow`，窗口标题“Lume · 私聊”，`DmChat.vue` 的 `windowMode` 提供置顶/关闭按钮并移除对方语音状态标签。桌面端好友列表与群组成员菜单的“发消息”打开独立窗口；移动端与窄屏仍使用主界面内联私聊。
 - 验证：`pnpm build`、`cargo test`、服务端 22 步测试通过；Windows 桌面端经 CDP 实测单窗口复用切换会话（好友列表与群组成员入口）、置顶状态、关闭后重开、不显示对方语音状态；Android 端重新构建 debug APK 安装验证。
-- 已知限制：悬浮层消息通知入口（含点击打开独立私聊窗口）属于后续步骤；非好友直接发起私聊的 UI 入口目前限于群组成员菜单，陌生人私聊通过好友请求/消息入口进入；好友语音房邀请已于 2026-12-15 实现（见下）。
+- 已知限制：悬浮层消息通知入口（含点击打开独立私聊窗口）属于后续步骤；好友语音房邀请已于 2026-12-15 实现（见下）；用户搜索结果与任意他人资料卡均提供「发消息」入口，非好友默认允许陌生人私聊（可在资料设置关闭）。
 
 ### 第 3 步已落地部分（2026-12-15，进行中）
 
@@ -103,7 +103,7 @@ Agora RTC
 - 客户端 Rust：`src-tauri/src/api.rs` 新增 `get_app_config`、`set_group_retention`、`list_messages`（`MessageQuery`：`before/after/limit/q/authorId/from/to`）、`send_message`（无附件 JSON，有附件 multipart，用 `MessageDraft` 描述待上传文件）、`download_attachment`；`src-tauri/src/commands.rs` 新增 `AppConfig`、`AttachmentDownload` 以及 `app_config`、`group_set_retention`、`chat_messages`、`chat_send_message`、`chat_download_attachment` 命令（下载经 Tauri 保存对话框写入用户选择路径），并注册到 `src-tauri/src/lib.rs`；`Cargo.toml` 为 reqwest 开启 `multipart`、新增 `base64`。
 - 客户端 Vue：`src/components/ChatPanel.vue`（消息列表与按日期分隔、4 秒轮询同步（`after` 游标）、新消息悬浮提示与点击回底、加载更早消息保持滚动位置、搜索面板含关键词/发送者/日期、筛选提示条、回复预览与点击定位、附件待发送列表与上传进度/错误、附件下载、Enter 发送与 Shift+Enter 换行、`expose` 的 `reload`/`refresh`）；`src/components/GroupPanel.vue` 接入 `ChatPanel`（作为主内容滚动区的 `chat` 插槽）、群顶部保留期限入口与弹窗、`CreateGroupDialog.vue` 支持建群时选择保留期限（默认永久）、`src/lib/api.ts` 增加聊天/配置/保留期限命令封装与类型、`Icon.vue` 增加图标、`src/discord.css` 增加聊天与保留期限样式并改为引用 `src/assets/lume-icon.png` 作为群组栏 Logo；`src/discord.css` 移动端单列下聊天视图复用现有布局。
 - 验证：`server/test/api.test.mjs` 扩展至 18 步并全部通过（含私聊/权限、回复、附件上传下载、搜索与保留期限、过期引用）；另有专项验证脚本（`.qa/chat-retention-check.mjs`，未入库）覆盖到期清理；`pnpm build`、`cargo test`（6 项）通过；Windows 桌面端经 CDP 实测发送/回复/附件上传下载/搜索/轮询同步与未读提示/历史分页/保留期限切换，移动宽度（390×844）布局正常；Android x86_64 模拟器安装 APK 并实测登录、进入频道查看历史消息、输入并发送文本消息，修复了软键盘弹出时输入区被遮挡的问题（`MainActivity.kt` 在 `android.R.id.content` 上监听 `WindowInsetsCompat.Type.ime()`，按 `max(0, ime.bottom - navigationBars.bottom)` 设置底部 padding，WebView 随键盘缩小且输入区紧贴键盘上方；移动端隐藏“Enter 发送”提示）。
-- 已知限制与待确认：单条消息大小上限暂定默认 25 MiB（`MESSAGE_MAX_BYTES` 可覆盖），保留期限默认永久、可选 30/90 天，大小上限数值待用户确认；聊天实时同步当前采用 4 秒轮询 `after` 游标而非 WebSocket；群组事件写入了 `retention_changed` 但尚未展示在界面。
+- 已知限制与待确认：单条消息大小上限暂定默认 25 MiB（`MESSAGE_MAX_BYTES` 可覆盖），保留期限默认永久、可选 30/90 天，大小上限数值待用户确认；聊天实时同步当前采用 4 秒轮询 `after` 游标而非 WebSocket；当前系统事件（邀请加入、公开加入、转让群主、角色调整、解散预告/撤销）均已在群组动态与聊天流展示。
 
 ### 在线状态（§2.2，2026-12-15）
 

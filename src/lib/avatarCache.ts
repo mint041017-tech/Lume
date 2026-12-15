@@ -86,6 +86,12 @@ export function invalidateMedia(kind: MediaKind, id: string): void {
   }
 }
 
+/** 清除内存中的头像/图标/临时附件等图片缓存（不触碰磁盘上的用户文件）。 */
+export function clearMediaCache(): void {
+  for (const key of Object.keys(mediaState)) delete mediaState[key];
+  pending.clear();
+}
+
 const ALLOWED_IMAGE_TYPES = ["image/png", "image/jpeg", "image/webp"];
 export const IMAGE_MAX_BYTES = 2 * 1024 * 1024;
 

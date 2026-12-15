@@ -41,6 +41,7 @@ const emit = defineEmits<{
   openInvite: [];
   openCreateChannel: [];
   leaveGroup: [];
+  openProfile: [];
   logout: [];
   statusChange: [status: PresenceStatus];
   voiceVisible: [visible: boolean];
@@ -295,6 +296,15 @@ function pick(action: "invite" | "create" | "leave") {
           @voice-visible="emit('voiceVisible', $event)"
           @ignore-dnd="emit('ignoreDnd', $event)"
         />
+        <button
+          class="dc-icon-btn"
+          type="button"
+          title="个人资料与隐私设置"
+          aria-label="个人资料与隐私设置"
+          @click="emit('openProfile')"
+        >
+          <Icon name="settings" :size="17" />
+        </button>
         <button
           class="dc-icon-btn"
           type="button"

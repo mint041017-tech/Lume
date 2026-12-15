@@ -4369,6 +4369,28 @@ select.dc-input {
   margin-top: 14px;
 }
 
+.dc-local-box {
+  margin-top: 10px;
+  padding: 12px;
+  border: 1px solid rgba(255, 255, 255, 0.09);
+  border-radius: 8px;
+  background: rgba(255, 255, 255, 0.03);
+}
+
+.dc-local-note {
+  margin: 0 0 10px;
+  color: var(--dc-text-soft);
+  font-size: 12.5px;
+  line-height: 1.55;
+}
+
+.dc-local-confirm {
+  margin: 8px 0 0;
+  color: #ffc9ca;
+  font-size: 12.5px;
+  line-height: 1.55;
+}
+
 .dc-danger-section {
   border-top-color: rgba(242, 63, 67, 0.22);
 }

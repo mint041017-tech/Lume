@@ -27,6 +27,7 @@ import {
   type VoiceJoinInfo,
   type VoiceParticipantView,
 } from "./lib/voice";
+import { clearMediaCache } from "./lib/avatarCache";
 import AuthScreen from "./components/AuthScreen.vue";
 import GroupRail from "./components/GroupRail.vue";
 import ChannelSidebar from "./components/ChannelSidebar.vue";
@@ -1211,6 +1212,28 @@ function handleAccountDeleted() {
   pushToast("账号已注销，你的数据已从服务器删除", "ok");
 }
 
+function handleClearLocalSettings(logoutAfter: boolean) {
+  profileDialog.value = null;
+  try {
+    const keys: string[] = [];
+    for (let index = 0; index < localStorage.length; index += 1) {
+      const key = localStorage.key(index);
+      if (key && key.startsWith("lume:")) keys.push(key);
+    }
+    for (const key of keys) localStorage.removeItem(key);
+  } catch {
+    // 本机存储不可用时忽略，仍然清理内存缓存
+  }
+  clearMediaCache();
+  ignoreDndSync.value = false;
+  if (logoutAfter) {
+    void logout();
+    return;
+  }
+  pushToast("本机设置与缓存已清除，文字消息保留在云端", "ok");
+  window.setTimeout(() => window.location.reload(), 650);
+}
+
 watch(
   [() => activeSection.value, () => selectedChannelId.value, () => detail.value?.group.id ?? ""],
   () => {
@@ -1316,6 +1339,7 @@ onMounted(async () => {
       @open-invite="groupPanelRef?.openInvite()"
       @open-create-channel="groupPanelRef?.openCreateChannel()"
       @leave-group="groupPanelRef?.requestLeave()"
+      @open-profile="profileDialog = { targetId: null, isSelf: true }"
       @logout="logout"
       @status-change="changePresenceStatus"
       @voice-visible="changeVoiceVisibility"
@@ -1415,6 +1439,7 @@ onMounted(async () => {
       @toast="pushToast"
       @unauthorized="handleUnauthorized"
       @account-deleted="handleAccountDeleted"
+      @clear-local="handleClearLocalSettings"
     />
     <VoiceInviteDialog
       v-if="voiceInviteDialogOpen && voice"

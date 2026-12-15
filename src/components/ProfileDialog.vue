@@ -34,6 +34,7 @@ const emit = defineEmits<{
   toast: [message: string, tone?: "ok" | "bad"];
   unauthorized: [];
   accountDeleted: [];
+  clearLocal: [logout: boolean];
 }>();
 
 const profile = ref<UserProfile | null>(null);
@@ -50,6 +51,9 @@ const deleteOwnedGroups = ref<OwnedGroup[]>([]);
 const deleting = ref(false);
 const avatarBusy = ref(false);
 const avatarInput = ref<HTMLInputElement | null>(null);
+const clearLocalOpen = ref(false);
+const clearLocalLogout = ref(false);
+const clearLocalConfirming = ref(false);
 
 const displayName = ref("");
 const bio = ref("");
@@ -365,6 +369,31 @@ async function submitDeleteAccount() {
     deleting.value = false;
   }
 }
+
+watch(clearLocalLogout, () => {
+  clearLocalConfirming.value = false;
+});
+
+function openClearLocal() {
+  clearLocalOpen.value = true;
+  clearLocalLogout.value = false;
+  clearLocalConfirming.value = false;
+}
+
+function cancelClearLocal() {
+  clearLocalOpen.value = false;
+  clearLocalLogout.value = false;
+  clearLocalConfirming.value = false;
+}
+
+function submitClearLocal() {
+  // 退出登录必须二次确认；仅清除本地偏好与缓存则直接执行。
+  if (clearLocalLogout.value && !clearLocalConfirming.value) {
+    clearLocalConfirming.value = true;
+    return;
+  }
+  emit("clearLocal", clearLocalLogout.value);
+}
 </script>
 
 <template>
@@ -498,6 +527,45 @@ async function submitDeleteAccount() {
               </button>
               <button class="dc-btn ghost" type="button" @click="emit('close')">取消</button>
             </div>
+
+            <section class="dc-profile-section">
+              <h4>本机设置与数据</h4>
+              <p class="dc-profile-hint">
+                清除这台设备上保存的界面偏好与临时缓存。不会删除服务器上的文字消息、附件，也不会删除你主动保存到本机的文件。
+              </p>
+              <div v-if="!clearLocalOpen" class="dc-profile-actions">
+                <button class="dc-btn ghost sm" type="button" @click="openClearLocal">
+                  清除本机设置…
+                </button>
+              </div>
+              <div v-else class="dc-local-box">
+                <p class="dc-local-note">将清除本机的以下内容：</p>
+                <label class="dc-check-row">
+                  <input type="checkbox" checked disabled />
+                  <span>
+                    <strong>本地偏好与缓存（默认全部清除）</strong>
+                    <em>勿扰本机同步、未读与通知游标、回放确认等本机偏好，以及头像、图标等图片缓存与临时附件缓存；文字消息保留在云端。</em>
+                  </span>
+                </label>
+                <label class="dc-check-row">
+                  <input v-model="clearLocalLogout" type="checkbox" />
+                  <span>
+                    <strong>同时退出登录</strong>
+                    <em>还会清除本机登录会话，需要重新登录；默认不勾选，勾选后需二次确认。</em>
+                  </span>
+                </label>
+                <p class="dc-profile-hint">不会删除录音、截图等用户主动保存的文件。</p>
+                <p v-if="clearLocalConfirming" class="dc-local-confirm">
+                  请再次确认：清除本机设置并退出登录？清除后可重新登录，云端文字消息不受影响。
+                </p>
+                <div class="dc-profile-actions">
+                  <button class="dc-btn primary sm" type="button" @click="submitClearLocal">
+                    {{ clearLocalConfirming ? "再次确认并退出登录" : clearLocalLogout ? "清除并退出登录…" : "确认清除本机设置" }}
+                  </button>
+                  <button class="dc-btn ghost sm" type="button" @click="cancelClearLocal">取消</button>
+                </div>
+              </div>
+            </section>
 
             <section class="dc-profile-section dc-danger-section">
               <h4>注销账号</h4>

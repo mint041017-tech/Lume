@@ -143,6 +143,8 @@ function systemText(message: ChatMessage): string {
     type?: string;
     actorName?: string;
     name?: string;
+    targetName?: string;
+    role?: string;
     dissolveAt?: number;
   };
   if (payload.type === "invite_joined") {
@@ -159,8 +161,20 @@ function systemText(message: ChatMessage): string {
   if (payload.type === "dissolve_revoked" || payload.type === "dissolve_canceled") {
     return `${payload.actorName ?? "群主"} 撤销了群组解散预告`;
   }
-  if (typeof payload.type === "string") return payload.type;
-  return "群组动态";
+  if (payload.type === "ownership_transfer") {
+    return `${payload.actorName ?? "原群主"} 将群主转让给 ${
+      payload.targetName ?? "新群主"
+    }，自己成为管理员`;
+  }
+  if (payload.type === "member_role") {
+    const targetName = payload.targetName ?? "该成员";
+    return payload.role === "admin"
+      ? `${payload.actorName ?? "群主"} 将 ${targetName} 设为管理员`
+      : `${payload.actorName ?? "群主"} 将 ${targetName} 设为成员`;
+  }
+  const content = (message.content ?? "").trim();
+  if (!content || content.startsWith("{")) return "群组设置发生了变更";
+  return content;
 }
 
 function previewOf(message: ChatMessage): string {

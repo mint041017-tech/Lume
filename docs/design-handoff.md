@@ -168,6 +168,7 @@ Agora RTC
 
 - 前端：`ProfileDialog.vue` 自己的资料设置内新增「本机设置与数据」区（`GroupPanel`/`ChannelSidebar`/`FriendsSidebar` 所在视图的底部齿轮均可打开）；「清除本机设置…」展开确认面板，固定清除本地偏好与缓存（`localStorage` 中所有 `lume:` 前缀键，包括勿扰本机同步与未读/通知游标，以及后续回放确认记录；`avatarCache.ts` 的 `clearMediaCache()` 清空头像/图标内存图片缓存），「同时退出登录」默认不勾选，勾选后需二次确认。`App.vue` 新增 `handleClearLocalSettings(logoutAfter)`：清理 `lume:*` 键与 `clearMediaCache()`、重置 `ignoreDndSync`；未退出登录时 Toast 后 `window.location.reload()`，勾选退出登录时调用现有 `logout()`。保留云端文字消息/附件，不删除用户主动保存的文件。
 - 验证：`pnpm build`、`cargo test`（6 项）、`node server/test/api.test.mjs` 30 步通过；Windows 桌面端 CDP 实测清除后仍登录且勿扰本机开关被清除、文字消息保留；勾选退出登录后先出现二次确认、取消勾选复位确认态、再次确认后退出到登录页且本地 `lume:` 键为空，重新登录后历史消息仍在；Android x86_64 模拟器安装 debug APK 实测本机设置面板布局与清除后仍登录。
+- 群组系统事件展示补全（2026-12-15）：`ChatPanel.vue` 的 `systemText` 与 `GroupPanel.vue` 的 `eventViews` 补齐 `ownership_transfer` 与 `member_role` 中文文案；未知类型或 JSON 内容回退为「群组设置发生了变更」，修复聊天流与群组动态直接显示 `member_role` / `ownership_transfer` 原始字符串的问题；桌面端 CDP 验证通过。
 - 边界：当前本地偏好仅有勿扰本机同步与未读/通知游标，回放确认（§2.7）尚未实现；附件下载为临时 Blob（不落盘），系统级通知、悬浮层通知入口、录音/截图等仍待后续。
 
 ## 6. 实现前必须先读

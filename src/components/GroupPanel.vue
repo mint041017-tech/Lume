@@ -290,6 +290,8 @@ const eventViews = computed<EventView[]>(() => {
       const payload = JSON.parse(event.content) as {
         type?: string;
         actorName?: string;
+        targetName?: string;
+        role?: string;
         dissolveAt?: number;
       };
       if (payload.type === "invite_joined") {
@@ -302,6 +304,18 @@ const eventViews = computed<EventView[]>(() => {
         }`;
       } else if (payload.type === "dissolve_revoked" || payload.type === "dissolve_canceled") {
         text = `${payload.actorName ?? "群主"} 撤销了群组解散预告`;
+      } else if (payload.type === "ownership_transfer") {
+        text = `${payload.actorName ?? "原群主"} 将群主转让给 ${
+          payload.targetName ?? "新群主"
+        }，自己成为管理员`;
+      } else if (payload.type === "member_role") {
+        const targetName = payload.targetName ?? "该成员";
+        text =
+          payload.role === "admin"
+            ? `${payload.actorName ?? "群主"} 将 ${targetName} 设为管理员`
+            : `${payload.actorName ?? "群主"} 将 ${targetName} 设为成员`;
+      } else if (typeof payload.type === "string") {
+        text = "群组设置发生了变更";
       }
     } catch {
       // 保留原始内容

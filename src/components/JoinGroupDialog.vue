@@ -1,7 +1,14 @@
 <script setup lang="ts">
 import { ref } from "vue";
 import Modal from "./Modal.vue";
-import { api, normalizeError, type Group, type SearchGroup } from "../lib/api";
+import {
+  api,
+  normalizeError,
+  type Group,
+  type LeastActiveGroup,
+  type SearchGroup,
+} from "../lib/api";
+import GroupLimitList from "./GroupLimitList.vue";
 
 const emit = defineEmits<{ close: []; joined: [result: { group: Group; alreadyMember: boolean }] }>();
 
@@ -17,6 +24,19 @@ const searchError = ref<string | null>(null);
 const results = ref<SearchGroup[]>([]);
 const joiningId = ref<string | null>(null);
 const joinError = ref<string | null>(null);
+const leastActive = ref<LeastActiveGroup[]>([]);
+
+function captureQuota(err: unknown): string {
+  const normalized = normalizeError(err);
+  leastActive.value = Array.isArray(normalized.leastActiveGroups)
+    ? normalized.leastActiveGroups
+    : [];
+  return normalized.message;
+}
+
+function removeLeastActive(groupId: string) {
+  leastActive.value = leastActive.value.filter((item) => item.id !== groupId);
+}
 
 function switchTab(next: "invite" | "search") {
   if (tab.value === next) return;
@@ -24,6 +44,7 @@ function switchTab(next: "invite" | "search") {
   inviteError.value = null;
   joinError.value = null;
   searchError.value = null;
+  leastActive.value = [];
 }
 
 function extractInviteCode(input: string): string {
@@ -36,6 +57,7 @@ function extractInviteCode(input: string): string {
 async function redeem() {
   if (inviteLoading.value) return;
   inviteError.value = null;
+  leastActive.value = [];
   const code = extractInviteCode(inviteInput.value);
   if (!code) {
     inviteError.value = "请输入一次性入群链接或邀请码";
@@ -46,7 +68,7 @@ async function redeem() {
     const result = await api.redeemInvite(code);
     emit("joined", { group: result.group, alreadyMember: result.alreadyMember });
   } catch (err) {
-    inviteError.value = normalizeError(err).message;
+    inviteError.value = captureQuota(err);
   } finally {
     inviteLoading.value = false;
   }
@@ -74,12 +96,13 @@ async function search() {
 async function join(group: SearchGroup) {
   if (joiningId.value) return;
   joinError.value = null;
+  leastActive.value = [];
   joiningId.value = group.id;
   try {
     const result = await api.joinGroup(group.id);
     emit("joined", { group: result.group, alreadyMember: result.alreadyMember });
   } catch (err) {
-    joinError.value = normalizeError(err).message;
+    joinError.value = captureQuota(err);
   } finally {
     joiningId.value = null;
   }
@@ -130,7 +153,15 @@ async function join(group: SearchGroup) {
         />
         <small>一次性链接使用后即失效；如果你已在群组中，会直接进入该群组。</small>
       </label>
-      <p v-if="inviteError" class="form-error" role="alert">{{ inviteError }}</p>
+      <div v-if="inviteError" class="form-error" role="alert">
+        <span>{{ inviteError }}</span>
+        <GroupLimitList
+          v-if="leastActive.length"
+          :groups="leastActive"
+          action-label="加入群组"
+          @left="removeLeastActive"
+        />
+      </div>
       <div class="dialog-actions">
         <button class="btn ghost" type="button" :disabled="inviteLoading" @click="emit('close')">
           取消
@@ -159,7 +190,15 @@ async function join(group: SearchGroup) {
         </button>
       </form>
       <p v-if="searchError" class="form-error" role="alert">{{ searchError }}</p>
-      <p v-if="joinError" class="form-error" role="alert">{{ joinError }}</p>
+      <div v-if="joinError" class="form-error" role="alert">
+        <span>{{ joinError }}</span>
+        <GroupLimitList
+          v-if="leastActive.length"
+          :groups="leastActive"
+          action-label="加入群组"
+          @left="removeLeastActive"
+        />
+      </div>
 
       <div v-if="searchDone" class="search-results">
         <p v-if="results.length === 0" class="empty-inline">

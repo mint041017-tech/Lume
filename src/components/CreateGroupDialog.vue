@@ -3,12 +3,12 @@ import { ref } from "vue";
 import Modal from "./Modal.vue";
 import {
   api,
-  formatDateTime,
   normalizeError,
   type Group,
   type LeastActiveGroup,
   type Visibility,
 } from "../lib/api";
+import GroupLimitList from "./GroupLimitList.vue";
 
 const emit = defineEmits<{ close: []; created: [group: Group] }>();
 
@@ -19,6 +19,10 @@ const retentionDays = ref<number | null>(null);
 const loading = ref(false);
 const error = ref<string | null>(null);
 const leastActive = ref<LeastActiveGroup[]>([]);
+
+function removeLeastActive(groupId: string) {
+  leastActive.value = leastActive.value.filter((item) => item.id !== groupId);
+}
 
 async function submit() {
   if (loading.value) return;
@@ -155,13 +159,12 @@ async function submit() {
 
       <div v-if="error" class="form-error" role="alert">
         <span>{{ error }}</span>
-        <ul v-if="leastActive.length" class="least-active">
-          <li v-for="item in leastActive" :key="item.id">
-            {{ item.name }}
-            <small>最近活跃 {{ formatDateTime(item.lastActiveAt) }}</small>
-          </li>
-        </ul>
-        <small v-if="leastActive.length">退出以上任意群组后即可继续加入或创建。</small>
+        <GroupLimitList
+          v-if="leastActive.length"
+          :groups="leastActive"
+          action-label="创建群组"
+          @left="removeLeastActive"
+        />
       </div>
     </form>
 

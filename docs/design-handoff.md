@@ -63,7 +63,7 @@ Agora RTC
 - 前端：`src/App.vue`（会话恢复、群组工作台、语音事件与租约事件处理、Toast）；`src/components/AuthScreen.vue`、`GroupRail.vue`（最左群组图标栏）、`ChannelSidebar.vue`（频道列表、语音参与者、底部语音/用户面板）、`GroupPanel.vue`（主内容区、语音舞台、成员列表与邀请/建群/退出/转让/管理弹窗）、`CreateGroupDialog.vue`、`JoinGroupDialog.vue`、`Modal.vue`、`Icon.vue`；`src/discord.css`（Discord 风格视觉与移动端单列/成员抽屉布局）；`src/lib/api.ts`（全部 Tauri Command 封装、类型与错误归一化）、`src/lib/voice.ts`（语音命令封装）。旧 `GroupSidebar.vue`、`VoiceDock.vue` 已移除。
 - 客户端核心：`src-tauri/src/api.rs`（reqwest API 客户端，按平台选择 `LUME_API_BASE`，Android 默认 `http://10.0.2.2:8787`）；`src-tauri/src/commands.rs`（会话持久化到 app data 的 `session.json`、全部命令与语音事件/续签）；`src-tauri/src/agora/{mod.rs,native.rs,android.rs}`（统一事件协议、Windows 与 Android 后端）、`src-tauri/native/{include/lume_agora.h,src/lume_agora.cpp}`（Agora Windows SDK 适配）；`src-tauri/src/lib.rs`（状态注入与命令注册）。
 - 后端：`server/src/index.ts`（Worker 路由）、`server/migrations/0001_init.sql`（users/sessions/groups/group_members/channels/invite_links/group_events/bans 等表）、`server/migrations/0002_voice_sessions.sql`（voice_sessions 表）、`server/migrations/0003_chat.sql`（messages 扩展 reply_to_id/expired_at 与游标索引、attachments 表）、`server/migrations/0006_moderation.sql`（group_members.muted_until 与索引）、`server/migrations/0007_reports.sql`（group_reports 与 group_moderation_log 表）、`server/migrations/0008_dissolution.sql`（groups.dissolve_at/dissolve_requested_at/dissolve_revoked 与 voice_history 表）、`server/migrations/0009_media.sql`（users.avatar_key/avatar_updated_at 与 groups.icon_key/icon_updated_at）、`server/test/api.test.mjs`（当前 29 步集成测试，含语音会话租约、聊天与附件、保留期限、好友/私聊、在线状态、群组禁言、举报处理记录、解散归档、账号注销、头像/群组图标与跨群组消息通知）。
-- 约定：API `/api` 前缀；错误体 `{ error: { code, message, ... } }`；群主不能直接退出，必须先转让；被移除成员进入黑名单；每用户最多加入 100 个群组，超限返回最不活跃群组列表；普通成员与管理员都可生成一次性入群链接。
+- 约定：API `/api` 前缀；错误体 `{ error: { code, message, ... } }`；群主不能直接退出，必须先转让；被移除成员进入黑名单；每用户最多加入 100 个群组，超限返回最不活跃群组列表；新建/加入群组弹窗中的 `GroupLimitList.vue` 会列出最不活跃的 5 个群组并提供直接「退出群组」按钮，群主需先转让或解散，退出后可重新操作；普通成员与管理员都可生成一次性入群链接。
 
 ### 第 2.5 步好友与私聊已落地部分（2026-12-15）
 
@@ -166,6 +166,6 @@ Agora RTC
 
 ## 7. 第一件事
 
-**群组消息提醒与未读红点**（§2.6 服务端活动接口、客户端轮询、频道未读红点、跨群/私聊/好友申请可点击应用内提醒与勿扰屏蔽）已完成并在桌面端与 Android 模拟器验证；此前完成的**头像与群组图标**（§2.6）、**账号注销**（§2.2）、**群组解散预告与本机完整归档**（§2.4）保持通过。下一步按第 5 节顺序继续：第 2.4 剩余实时主持能力（语音内移出、服务器静音、共享权限、录制规则等，需结合真实 Agora 凭据）；第 3 步仍受真实 Agora App ID 与 App Certificate 阻塞，凭据到位后验证 Windows↔Android 同频道双向通话、延迟/音质与掉线重连，以及 Android 后台保活与真实语音会话中的租约替换/权限撤销推送；不依赖 Agora 的候选改进：入群上限与“最不活跃群组”提示（§2.3）、好友语音房邀请入口、非好友直接发起私聊入口、按设备本地关闭勿扰同步；随后推进第 5 步屏幕分享闭环、§2.7 录音/设备/回放确认、§2.8/§2.9 悬浮层与 Android 通知。
+**群组消息提醒与未读红点**（§2.6 服务端活动接口、客户端轮询、频道未读红点、跨群/私聊/好友申请可点击应用内提醒与勿扰屏蔽）已完成并在桌面端与 Android 模拟器验证；此前完成的**头像与群组图标**（§2.6）、**账号注销**（§2.2）、**群组解散预告与本机完整归档**（§2.4）保持通过。下一步按第 5 节顺序继续：第 2.4 剩余实时主持能力（语音内移出、服务器静音、共享权限、录制规则等，需结合真实 Agora 凭据）；第 3 步仍受真实 Agora App ID 与 App Certificate 阻塞，凭据到位后验证 Windows↔Android 同频道双向通话、延迟/音质与掉线重连，以及 Android 后台保活与真实语音会话中的租约替换/权限撤销推送；不依赖 Agora 的候选改进：好友语音房邀请入口、非好友直接发起私聊入口、按设备本地关闭勿扰同步；入群上限与“最不活跃群组”提示（§2.3）已在 `GroupLimitList.vue` 补齐并完成桌面端验证；随后推进第 5 步屏幕分享闭环、§2.7 录音/设备/回放确认、§2.8/§2.9 悬浮层与 Android 通知。
 
 第 3 步需要真实的 Agora App ID 与 App Certificate（用于 Cloudflare 本地签发 Token）。当前工程与文档中未提供凭据，开始前需由用户提供或确认测试项目；不要用占位凭据假装完成语音验证。

@@ -24,8 +24,11 @@ import {
 } from "../lib/api";
 import type { VoiceConnection, VoiceParticipantView } from "../lib/voice";
 import ChatPanel from "./ChatPanel.vue";
+import GroupIcon from "./GroupIcon.vue";
 import Icon from "./Icon.vue";
 import Modal from "./Modal.vue";
+import UserAvatar from "./UserAvatar.vue";
+import { readImageFile } from "../lib/avatarCache";
 
 const props = defineProps<{
   detail: GroupDetail | null;
@@ -79,6 +82,8 @@ const dissolveArmed = ref(false);
 const dissolveBusy = ref(false);
 const archiveBusy = ref(false);
 const archiveResult = ref<ArchiveExportResult | null>(null);
+const iconBusy = ref(false);
+const iconInput = ref<HTMLInputElement | null>(null);
 let dissolveArmTimer: ReturnType<typeof setTimeout> | null = null;
 let dissolveExpiryTimer: ReturnType<typeof setTimeout> | null = null;
 
@@ -150,6 +155,7 @@ function resetLocal() {
   dissolveBusy.value = false;
   archiveBusy.value = false;
   archiveResult.value = null;
+  iconBusy.value = false;
   if (dissolveArmTimer) {
     clearTimeout(dissolveArmTimer);
     dissolveArmTimer = null;
@@ -877,6 +883,46 @@ async function exportArchive() {
   }
 }
 
+async function handleGroupIconPick(event: Event) {
+  const input = event.target as HTMLInputElement;
+  const file = input.files?.[0];
+  input.value = "";
+  if (!file || !group.value || !isOwner.value || iconBusy.value) return;
+  clearActionError();
+  iconBusy.value = true;
+  try {
+    let image: { contentType: string; dataBase64: string };
+    try {
+      image = await readImageFile(file);
+    } catch (error) {
+      emit("toast", error instanceof Error ? error.message : "读取图片失败", "bad");
+      return;
+    }
+    await api.groupIconUpload(group.value.id, image.contentType, image.dataBase64);
+    emit("toast", "群组图标已更新", "ok");
+    emit("refresh");
+  } catch (error) {
+    fail(error, "更新群组图标失败");
+  } finally {
+    iconBusy.value = false;
+  }
+}
+
+async function removeGroupIcon() {
+  if (!group.value || !isOwner.value || iconBusy.value) return;
+  clearActionError();
+  iconBusy.value = true;
+  try {
+    await api.groupIconDelete(group.value.id);
+    emit("toast", "已移除群组图标", "ok");
+    emit("refresh");
+  } catch (error) {
+    fail(error, "移除群组图标失败");
+  } finally {
+    iconBusy.value = false;
+  }
+}
+
 async function leaveGroup() {
   if (!group.value || busy.value || isOwner.value) return;
   busy.value = true;
@@ -1197,9 +1243,7 @@ defineExpose({ openInvite, openCreateChannel, requestLeave });
                     :title="canOpenMenu(member) ? '成员操作' : undefined"
                     @click.stop="toggleMemberMenu(member)"
                   >
-                    <span class="dc-avatar md" :class="member.role" aria-hidden="true">
-                      {{ initialOf(member.displayName) }}
-                    </span>
+                    <UserAvatar :user="member" size="md" :variant="member.role" />
                     <span class="dc-member-main">
                       <strong>
                         {{ member.displayName }}
@@ -1467,6 +1511,44 @@ defineExpose({ openInvite, openCreateChannel, requestLeave });
     >
       <div class="dc-group-manage">
         <section class="dc-manage-section">
+          <h3>群组图标</h3>
+          <div class="dc-icon-editor">
+            <GroupIcon :group="group" />
+            <div class="dc-icon-editor-main">
+              <p class="dc-manage-note">
+                图标会显示在左侧群组栏，支持 PNG、JPEG 或 WebP，大小不超过 2 MB。
+              </p>
+              <div class="dc-icon-editor-actions">
+                <button
+                  class="btn primary"
+                  type="button"
+                  :disabled="iconBusy"
+                  @click="iconInput?.click()"
+                >
+                  {{ iconBusy ? "处理中…" : group.iconUpdatedAt ? "更换图标" : "上传图标" }}
+                </button>
+                <button
+                  v-if="group.iconUpdatedAt"
+                  class="btn ghost"
+                  type="button"
+                  :disabled="iconBusy"
+                  @click="removeGroupIcon"
+                >
+                  移除图标
+                </button>
+                <input
+                  ref="iconInput"
+                  class="dc-file-input"
+                  type="file"
+                  accept="image/png,image/jpeg,image/webp"
+                  @change="handleGroupIconPick"
+                />
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <section class="dc-manage-section">
           <h3>解散群组</h3>
           <template v-if="group.dissolveAt">
             <p class="dc-manage-note">
@@ -1580,7 +1662,14 @@ defineExpose({ openInvite, openCreateChannel, requestLeave });
       @close="closeReportDialog"
     >
       <div class="dc-report-target">
-        <span class="dc-avatar md" aria-hidden="true">{{ initialOf(reportTarget.displayName) }}</span>
+        <UserAvatar
+          :user="{
+            id: reportTarget.userId,
+            displayName: reportTarget.displayName,
+            username: reportTarget.username,
+          }"
+          size="md"
+        />
         <div>
           <strong>{{ reportTarget.displayName }}</strong>
           <span v-if="reportTarget.username">@{{ reportTarget.username }}</span>

@@ -16,7 +16,7 @@ use tauri::{AppHandle, Emitter, Manager, State};
 use crate::agora::{AgoraEngine, AgoraError, AgoraEvent, AgoraEventKind};
 use crate::api::{
     ApiClient, ApiError, AppConfig, AttachmentInput, AuthResponse, AuthSettings, Channel,
-    ChatMessage, DownloadedAttachment, DmMessage, DmMessagePage, DmReadResult, DmThread,
+    ChatMessage, DownloadedAttachment, DownloadedMedia, DmMessage, DmMessagePage, DmReadResult, DmThread,
     DissolveResult, FriendGroup, FriendRequestEntry, FriendUpdateResult, FriendsResponse, Group,
     GroupDetail, GroupModeration, Invite, JoinResult, ListMessagesQuery, MeResponse, MessagePage,
     PresenceSettings, ReportCreated, RtcToken, SearchGroup, SearchUser, User, UserProfile,
@@ -342,6 +342,81 @@ pub async fn auth_update_profile(
         .await?;
     state.store_user(&me.user);
     Ok(me)
+}
+
+#[tauri::command]
+pub async fn avatar_upload(
+    state: State<'_, AppState>,
+    content_type: Option<String>,
+    data_base64: String,
+) -> Result<MeResponse, ApiError> {
+    let me = state
+        .with_token(|api, token| async move {
+            api.upload_avatar(&token, content_type.as_deref(), &data_base64)
+                .await
+        })
+        .await?;
+    state.store_user(&me.user);
+    Ok(me)
+}
+
+#[tauri::command]
+pub async fn avatar_delete(state: State<'_, AppState>) -> Result<MeResponse, ApiError> {
+    let me = state
+        .with_token(|api, token| async move { api.delete_avatar(&token).await })
+        .await?;
+    state.store_user(&me.user);
+    Ok(me)
+}
+
+#[tauri::command]
+pub async fn avatar_get(
+    state: State<'_, AppState>,
+    user_id: String,
+) -> Result<DownloadedMedia, ApiError> {
+    state
+        .with_token(|api, token| async move { api.get_user_avatar(&token, &user_id).await })
+        .await
+}
+
+#[tauri::command]
+pub async fn group_icon_upload(
+    state: State<'_, AppState>,
+    group_id: String,
+    content_type: Option<String>,
+    data_base64: String,
+) -> Result<GroupDetail, ApiError> {
+    state
+        .with_token(|api, token| async move {
+            api.upload_group_icon(
+                &token,
+                &group_id,
+                content_type.as_deref(),
+                &data_base64,
+            )
+            .await
+        })
+        .await
+}
+
+#[tauri::command]
+pub async fn group_icon_delete(
+    state: State<'_, AppState>,
+    group_id: String,
+) -> Result<GroupDetail, ApiError> {
+    state
+        .with_token(|api, token| async move { api.delete_group_icon(&token, &group_id).await })
+        .await
+}
+
+#[tauri::command]
+pub async fn group_icon_get(
+    state: State<'_, AppState>,
+    group_id: String,
+) -> Result<DownloadedMedia, ApiError> {
+    state
+        .with_token(|api, token| async move { api.get_group_icon(&token, &group_id).await })
+        .await
 }
 
 #[tauri::command]

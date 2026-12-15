@@ -1,6 +1,7 @@
 <script setup lang="ts">
-import { initialOf, type Group } from "../lib/api";
+import type { Group } from "../lib/api";
 import type { VoiceConnection } from "../lib/voice";
+import GroupIcon from "./GroupIcon.vue";
 import Icon from "./Icon.vue";
 
 defineProps<{
@@ -56,7 +57,7 @@ const emit = defineEmits<{
         :aria-current="group.id === selectedId ? 'page' : undefined"
         @click="emit('select', group.id)"
       >
-        <span class="dc-rail-icon">{{ initialOf(group.name) }}</span>
+        <GroupIcon :group="group" />
         <span
           v-if="group.id === voiceGroupId && voiceStatus"
           class="dc-rail-voice"

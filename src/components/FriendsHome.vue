@@ -3,7 +3,6 @@ import { computed, ref } from "vue";
 import {
   api,
   formatDateTime,
-  initialOf,
   normalizeError,
   presenceDot,
   presenceLabel,
@@ -13,6 +12,7 @@ import {
   type User,
 } from "../lib/api";
 import Icon from "./Icon.vue";
+import UserAvatar from "./UserAvatar.vue";
 import type { FriendsTab } from "../lib/api";
 
 const props = defineProps<{
@@ -290,12 +290,14 @@ async function deleteGroup(groupId: string, name: string) {
                   :title="`查看 ${friendName(entry)} 的资料`"
                   @click="emit('openProfile', entry.user.id)"
                 >
-                  <span class="dc-avatar md" aria-hidden="true">
-                    {{ initialOf(friendName(entry)) }}
+                  <UserAvatar
+                    :user="{ ...entry.user, displayName: friendName(entry) }"
+                    size="md"
+                  >
                     <span v-if="entry.inVoice" class="dc-avatar-voice" title="语音中">
                       <Icon name="speaker" :size="10" />
                     </span>
-                  </span>
+                  </UserAvatar>
                   <span class="dc-fs-row-text">
                     <strong>{{ friendName(entry) }}</strong>
                     <span>
@@ -350,7 +352,7 @@ async function deleteGroup(groupId: string, name: string) {
             </h2>
             <article v-for="request in friends.incoming" :key="request.id" class="dc-fs-row">
               <button class="dc-fs-row-main" type="button" @click="emit('openProfile', request.profile.id)">
-                <span class="dc-avatar md" aria-hidden="true">{{ initialOf(request.profile.displayName) }}</span>
+                <UserAvatar :user="request.profile" size="md" />
                 <span class="dc-fs-row-text">
                   <strong>{{ request.profile.displayName }}</strong>
                   <span>@{{ request.profile.username }} · {{ formatDateTime(request.createdAt) }}</span>
@@ -386,7 +388,7 @@ async function deleteGroup(groupId: string, name: string) {
             </h2>
             <article v-for="request in friends.outgoing" :key="request.id" class="dc-fs-row">
               <button class="dc-fs-row-main" type="button" @click="emit('openProfile', request.profile.id)">
-                <span class="dc-avatar md" aria-hidden="true">{{ initialOf(request.profile.displayName) }}</span>
+                <UserAvatar :user="request.profile" size="md" />
                 <span class="dc-fs-row-text">
                   <strong>{{ request.profile.displayName }}</strong>
                   <span>@{{ request.profile.username }} · 等待对方处理</span>
@@ -412,7 +414,7 @@ async function deleteGroup(groupId: string, name: string) {
             </h2>
             <article v-for="entry in friends.rejectedForMe" :key="entry.requestId" class="dc-fs-row">
               <button class="dc-fs-row-main" type="button" @click="emit('openProfile', entry.profile.id)">
-                <span class="dc-avatar md" aria-hidden="true">{{ initialOf(entry.profile.displayName) }}</span>
+                <UserAvatar :user="entry.profile" size="md" />
                 <span class="dc-fs-row-text">
                   <strong>{{ entry.profile.displayName }}</strong>
                   <span>@{{ entry.profile.username }} · 你已拒绝对方的申请</span>
@@ -469,7 +471,7 @@ async function deleteGroup(groupId: string, name: string) {
                 :title="`查看 ${item.displayName} 的资料`"
                 @click="emit('openProfile', item.id)"
               >
-                <span class="dc-avatar md" aria-hidden="true">{{ initialOf(item.displayName) }}</span>
+                <UserAvatar :user="item" size="md" />
                 <span class="dc-fs-row-text">
                   <strong>{{ item.displayName }}</strong>
                   <span>

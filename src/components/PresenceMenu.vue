@@ -1,19 +1,28 @@
 <script setup lang="ts">
-import { onBeforeUnmount, onMounted, ref } from "vue";
+import { computed, onBeforeUnmount, onMounted, ref } from "vue";
 import {
-  initialOf,
   presenceDot,
   presenceLabel,
   type PresenceSettings,
   type PresenceStatus,
 } from "../lib/api";
+import UserAvatar from "./UserAvatar.vue";
 
 const props = defineProps<{
   presence: PresenceSettings | null;
   displayName: string;
   username: string;
   avatarClass?: string;
+  userId?: string;
+  avatarUpdatedAt?: number;
 }>();
+
+const avatarUser = computed(() => ({
+  id: props.userId ?? "",
+  displayName: props.displayName,
+  username: props.username,
+  avatarUpdatedAt: props.avatarUpdatedAt,
+}));
 
 const emit = defineEmits<{
   change: [status: PresenceStatus];
@@ -67,9 +76,7 @@ onBeforeUnmount(() => {
       :aria-expanded="open"
       @click.stop="open = !open"
     >
-      <span class="dc-avatar sm" :class="avatarClass" aria-hidden="true">
-        {{ initialOf(displayName) }}
-      </span>
+      <UserAvatar :user="avatarUser" size="sm" :variant="avatarClass" />
       <span class="dc-user-meta">
         <strong>{{ displayName }}</strong>
         <span class="dc-presence-line">

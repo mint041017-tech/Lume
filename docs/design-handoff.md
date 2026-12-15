@@ -1,7 +1,7 @@
 # Lume 设计概览与实现交接
 
 > 完整决策见 `docs/project-memory.md`。本文面向接手实现的 Agent，只给出总体结构、模块边界与阅读顺序。
-> 当前状态：**实现阶段（2026-12-15）**。第 1 步工程骨架、第 2 步账号/群组闭环、在线状态（四种状态、隐身/勿扰、隐藏“语音中”）、账号注销（密码确认、群主前置校验、关联数据清理）、群组禁言（§2.4）、群组举报与处理记录（§2.4）、群组解散预告与本机完整归档（§2.4）、第 2.5 步好友与私聊（含桌面独立私聊窗口）、第 4 步语音会话租约（服务端 + 客户端）与第 7 步文字聊天与文件已完成并验证；第 3 步「Agora 语音闭环」进行中：Token 签发、Windows 与 Android 原生 Agora SDK 适配、Android 前台服务与 Discord 风格前端界面已落地，两端均通过测试向量端到端验证到 Agora 返回 110，真实双向通话等待真实 Agora 凭据。
+> 当前状态：**实现阶段（2026-12-15）**。第 1 步工程骨架、第 2 步账号/群组闭环、在线状态（四种状态、隐身/勿扰、隐藏“语音中”）、账号注销（密码确认、群主前置校验、关联数据清理）、群组禁言（§2.4）、群组举报与处理记录（§2.4）、群组解散预告与本机完整归档（§2.4）、第 2.5 步好友与私聊（含桌面独立私聊窗口）、第 4 步语音会话租约（服务端 + 客户端）、第 7 步文字聊天与文件、头像与群组图标（§2.6）已完成并验证；第 3 步「Agora 语音闭环」进行中：Token 签发、Windows 与 Android 原生 Agora SDK 适配、Android 前台服务与 Discord 风格前端界面已落地，两端均通过测试向量端到端验证到 Agora 返回 110，真实双向通话等待真实 Agora 凭据。
 >
 > **UI 与交互基线（2026-12-15 用户确认）**：界面布局和操作逻辑尽可能对齐 Discord：最左群组图标栏、频道侧栏、主内容区、右侧成员列表，语音频道下展示语音成员与加入入口，底部语音状态条提供静音/离开等控制。
 
@@ -62,7 +62,7 @@ Agora RTC
 
 - 前端：`src/App.vue`（会话恢复、群组工作台、语音事件与租约事件处理、Toast）；`src/components/AuthScreen.vue`、`GroupRail.vue`（最左群组图标栏）、`ChannelSidebar.vue`（频道列表、语音参与者、底部语音/用户面板）、`GroupPanel.vue`（主内容区、语音舞台、成员列表与邀请/建群/退出/转让/管理弹窗）、`CreateGroupDialog.vue`、`JoinGroupDialog.vue`、`Modal.vue`、`Icon.vue`；`src/discord.css`（Discord 风格视觉与移动端单列/成员抽屉布局）；`src/lib/api.ts`（全部 Tauri Command 封装、类型与错误归一化）、`src/lib/voice.ts`（语音命令封装）。旧 `GroupSidebar.vue`、`VoiceDock.vue` 已移除。
 - 客户端核心：`src-tauri/src/api.rs`（reqwest API 客户端，按平台选择 `LUME_API_BASE`，Android 默认 `http://10.0.2.2:8787`）；`src-tauri/src/commands.rs`（会话持久化到 app data 的 `session.json`、全部命令与语音事件/续签）；`src-tauri/src/agora/{mod.rs,native.rs,android.rs}`（统一事件协议、Windows 与 Android 后端）、`src-tauri/native/{include/lume_agora.h,src/lume_agora.cpp}`（Agora Windows SDK 适配）；`src-tauri/src/lib.rs`（状态注入与命令注册）。
-- 后端：`server/src/index.ts`（Worker 路由）、`server/migrations/0001_init.sql`（users/sessions/groups/group_members/channels/invite_links/group_events/bans 等表）、`server/migrations/0002_voice_sessions.sql`（voice_sessions 表）、`server/migrations/0003_chat.sql`（messages 扩展 reply_to_id/expired_at 与游标索引、attachments 表）、`server/migrations/0006_moderation.sql`（group_members.muted_until 与索引）、`server/migrations/0007_reports.sql`（group_reports 与 group_moderation_log 表）、`server/migrations/0008_dissolution.sql`（groups.dissolve_at/dissolve_requested_at/dissolve_revoked 与 voice_history 表）、`server/test/api.test.mjs`（当前 27 步集成测试，含语音会话租约、聊天与附件、保留期限、好友/私聊、在线状态、群组禁言、举报处理记录、解散归档与账号注销）。
+- 后端：`server/src/index.ts`（Worker 路由）、`server/migrations/0001_init.sql`（users/sessions/groups/group_members/channels/invite_links/group_events/bans 等表）、`server/migrations/0002_voice_sessions.sql`（voice_sessions 表）、`server/migrations/0003_chat.sql`（messages 扩展 reply_to_id/expired_at 与游标索引、attachments 表）、`server/migrations/0006_moderation.sql`（group_members.muted_until 与索引）、`server/migrations/0007_reports.sql`（group_reports 与 group_moderation_log 表）、`server/migrations/0008_dissolution.sql`（groups.dissolve_at/dissolve_requested_at/dissolve_revoked 与 voice_history 表）、`server/migrations/0009_media.sql`（users.avatar_key/avatar_updated_at 与 groups.icon_key/icon_updated_at）、`server/test/api.test.mjs`（当前 28 步集成测试，含语音会话租约、聊天与附件、保留期限、好友/私聊、在线状态、群组禁言、举报处理记录、解散归档、账号注销与头像/群组图标）。
 - 约定：API `/api` 前缀；错误体 `{ error: { code, message, ... } }`；群主不能直接退出，必须先转让；被移除成员进入黑名单；每用户最多加入 100 个群组，超限返回最不活跃群组列表；普通成员与管理员都可生成一次性入群链接。
 
 ### 第 2.5 步好友与私聊已落地部分（2026-12-15）
@@ -141,6 +141,13 @@ Agora RTC
 - 客户端 Rust：`api.rs` 新增 `delete_account` 请求；`commands.rs` / `lib.rs` 注册 `delete_account` 命令，成功时清除 `session.json` 与内存会话态。
 - 前端：`src/lib/api.ts` 增加 `deleteAccount` 与错误详情类型；`ProfileDialog.vue` 个人资料抽屉底部新增“注销账号”危险区（说明、展开二次确认、当前密码输入、取消/确认、行内错误）；`App.vue` 监听 `account-deleted` 事件，清理会话并回到登录页，提示“账号已注销，你的数据已从服务器删除”；`discord.css` 追加危险区样式。
 - 验证：`server/test/api.test.mjs` 扩展至 27 步全部通过；`pnpm build`、`cargo check`、`cargo test`（6 项）通过；Windows 桌面端 CDP 实测错误密码/空密码、群主未转让时的群组列表提示、转让后注销成功、旧令牌与旧账号登录均 401、群成员/好友关系清理；Android x86_64 模拟器实测打开个人资料弹窗、滚动展开确认、输入密码注销成功、返回登录页并显示 toast，API 验证登录与旧令牌均 401。
+
+### 头像与群组图标（§2.6，2026-12-15）
+
+- 服务端：`server/migrations/0009_media.sql` 为 `users` 增加 `avatar_key/avatar_updated_at`、为 `groups` 增加 `icon_key/icon_updated_at`。`POST /api/auth/me/avatar`、`DELETE /api/auth/me/avatar` 处理当前用户头像（multipart `file`，仅 PNG/JPEG/WebP，≤2 MB，旧文件从 R2 删除）；`GET /api/users/:id/avatar` 需鉴权返回图片；`GET/POST/DELETE /api/groups/:id/icon` 处理群组图标（群主/管理员可写，成员可读，旧文件删除）。用户/群组/好友/成员/消息/私聊等 DTO 返回对应的 `avatarUpdatedAt`/`iconUpdatedAt` 时间戳，客户端据此失效缓存。
+- 客户端 Rust：`api.rs` 增加媒体上传/删除/读取方法；`commands.rs` 与 `lib.rs` 注册 `avatar_upload`、`avatar_delete`、`avatar_get`、`group_icon_upload`、`group_icon_delete`、`group_icon_get`。
+- 前端：`src/lib/avatarCache.ts` 按对象 key 缓存 blob URL；`src/components/UserAvatar.vue` 与 `GroupIcon.vue` 统一渲染图片或首字/文字占位，并用于群组栏、频道栏、聊天消息、成员列表、好友/私聊、个人资料与群组管理；`ProfileDialog.vue` 支持更换/移除头像，`GroupPanel.vue` 群组管理弹窗支持更换/移除图标；`discord.css` 增加对应样式并修复移动端私聊窗口显示；`ChatPanel.vue` 补全解散相关系统事件文案。
+- 验证：`server/test/api.test.mjs` 扩展至 28 步全部通过；`pnpm build`、`cargo test`（6 项）通过；Windows 桌面端 CDP 实测头像上传/移除/非法格式提示、群组图标上传并同步到群组栏与聊天消息；Android x86_64 模拟器实测群组栏、个人资料头像渲染与群组管理图标区布局。
 
 ## 6. 实现前必须先读
 

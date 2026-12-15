@@ -3,7 +3,6 @@ import { computed, ref, watch } from "vue";
 import {
   api,
   copyText,
-  initialOf,
   normalizeError,
   presenceDot,
   presenceLabel,
@@ -16,6 +15,8 @@ import {
   type UserProfile,
 } from "../lib/api";
 import Icon from "./Icon.vue";
+import UserAvatar from "./UserAvatar.vue";
+import { readImageFile } from "../lib/avatarCache";
 
 const props = defineProps<{
   targetId: string | null;
@@ -47,6 +48,8 @@ const deletePassword = ref("");
 const deleteError = ref<string | null>(null);
 const deleteOwnedGroups = ref<OwnedGroup[]>([]);
 const deleting = ref(false);
+const avatarBusy = ref(false);
+const avatarInput = ref<HTMLInputElement | null>(null);
 
 const displayName = ref("");
 const bio = ref("");
@@ -143,6 +146,48 @@ async function copyUsername() {
   if (!profile.value) return;
   const ok = await copyText(profile.value.username);
   emit("toast", ok ? "已复制账号" : "复制失败", ok ? "ok" : "bad");
+}
+
+async function handleAvatarPick(event: Event) {
+  const input = event.target as HTMLInputElement;
+  const file = input.files?.[0];
+  input.value = "";
+  if (!file || !props.isSelf || avatarBusy.value) return;
+  avatarBusy.value = true;
+  try {
+    let image: { contentType: string; dataBase64: string };
+    try {
+      image = await readImageFile(file);
+    } catch (error) {
+      emit("toast", error instanceof Error ? error.message : "读取图片失败", "bad");
+      return;
+    }
+    const me = await api.avatarUpload(image.contentType, image.dataBase64);
+    selfMe.value = me;
+    emit("userUpdated", me);
+    emit("toast", "头像已更新", "ok");
+    await load();
+  } catch (error) {
+    await handleError(error);
+  } finally {
+    avatarBusy.value = false;
+  }
+}
+
+async function removeAvatar() {
+  if (!props.isSelf || avatarBusy.value) return;
+  avatarBusy.value = true;
+  try {
+    const me = await api.avatarDelete();
+    selfMe.value = me;
+    emit("userUpdated", me);
+    emit("toast", "已移除头像", "ok");
+    await load();
+  } catch (error) {
+    await handleError(error);
+  } finally {
+    avatarBusy.value = false;
+  }
 }
 
 async function addFriend() {
@@ -340,7 +385,7 @@ async function submitDeleteAccount() {
         <p v-else-if="errorText && !profile" class="dc-profile-error">{{ errorText }}</p>
         <template v-else-if="profile">
           <div class="dc-profile-hero">
-            <span class="dc-avatar xl" aria-hidden="true">{{ initialOf(peerName) }}</span>
+            <UserAvatar :user="profile" size="xl" />
             <div class="dc-profile-headline">
               <h3>{{ peerName }}</h3>
               <button class="dc-profile-account" type="button" title="复制账号" @click="copyUsername">
@@ -358,6 +403,34 @@ async function submitDeleteAccount() {
                 <span v-if="profile.inVoice" class="dc-dm-tag voice">语音中</span>
               </div>
             </div>
+          </div>
+
+          <div v-if="isSelf" class="dc-profile-avatar-actions">
+            <button
+              class="dc-btn primary sm"
+              type="button"
+              :disabled="avatarBusy"
+              @click="avatarInput?.click()"
+            >
+              {{ avatarBusy ? "处理中…" : profile.avatarUpdatedAt ? "更换头像" : "上传头像" }}
+            </button>
+            <button
+              v-if="profile.avatarUpdatedAt"
+              class="dc-btn ghost sm"
+              type="button"
+              :disabled="avatarBusy"
+              @click="removeAvatar"
+            >
+              移除头像
+            </button>
+            <input
+              ref="avatarInput"
+              class="dc-file-input"
+              type="file"
+              accept="image/png,image/jpeg,image/webp"
+              @change="handleAvatarPick"
+            />
+            <span class="dc-profile-hint">PNG、JPEG 或 WebP，不超过 2 MB。</span>
           </div>
 
           <p class="dc-profile-bio">{{ profile.bio || "这个人很神秘，什么也没写。" }}</p>

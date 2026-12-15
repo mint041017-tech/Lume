@@ -12,6 +12,12 @@ export interface User {
   displayName: string;
   bio: string;
   createdAt: number;
+  avatarUpdatedAt?: number;
+}
+
+export interface DownloadedMedia {
+  contentType: string;
+  dataBase64: string;
 }
 
 export type FriendRequestPolicy = "1d" | "7d" | "never";
@@ -48,6 +54,7 @@ export interface PublicUser {
   publicGroups: PublicGroup[];
   inVoice: boolean;
   status?: string;
+  avatarUpdatedAt?: number;
 }
 
 export type UserRelation =
@@ -167,6 +174,7 @@ export interface Group {
   dissolveAt?: number | null;
   dissolveRevoked?: boolean;
   canRevokeDissolve?: boolean;
+  iconUpdatedAt?: number;
 }
 
 export interface DissolveResult {
@@ -196,6 +204,7 @@ export interface Member {
   inVoice?: boolean;
   status?: string;
   mutedUntil?: number | null;
+  avatarUpdatedAt?: number;
 }
 
 export interface GroupEvent {
@@ -300,6 +309,7 @@ export interface MessageAuthor {
   id: string;
   username: string;
   displayName: string;
+  avatarUpdatedAt?: number;
 }
 
 export interface ReplyTo {
@@ -394,6 +404,10 @@ export const api = {
       displayName: displayName ?? null,
       bio: bio ?? null,
     }),
+  avatarUpload: (contentType: string, dataBase64: string) =>
+    invoke<MeResponse>("avatar_upload", { contentType, dataBase64 }),
+  avatarDelete: () => invoke<MeResponse>("avatar_delete"),
+  avatarGet: (userId: string) => invoke<DownloadedMedia>("avatar_get", { userId }),
   updateSettings: (input: {
     allowStrangerDm?: boolean;
     friendRequestPolicy?: FriendRequestPolicy;
@@ -473,6 +487,10 @@ export const api = {
     invoke<ArchiveExportResult>("group_archive_export", { groupId }),
   searchGroups: (query: string) => invoke<SearchGroup[]>("groups_search", { query }),
   groupDetail: (groupId: string) => invoke<GroupDetail>("group_detail", { groupId }),
+  groupIconUpload: (groupId: string, contentType: string, dataBase64: string) =>
+    invoke<GroupDetail>("group_icon_upload", { groupId, contentType, dataBase64 }),
+  groupIconDelete: (groupId: string) => invoke<GroupDetail>("group_icon_delete", { groupId }),
+  groupIconGet: (groupId: string) => invoke<DownloadedMedia>("group_icon_get", { groupId }),
   createChannel: (groupId: string, name: string) =>
     invoke<Channel>("channel_create", { groupId, name }),
   createInvite: (groupId: string) => invoke<Invite>("invite_create", { groupId }),

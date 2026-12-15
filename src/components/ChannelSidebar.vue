@@ -268,6 +268,8 @@ function pick(action: "invite" | "create" | "leave") {
           :presence="presence"
           :display-name="user.displayName"
           :username="user.username"
+          :user-id="user.id"
+          :avatar-updated-at="user.avatarUpdatedAt"
           :avatar-class="role"
           @change="emit('statusChange', $event)"
           @voice-visible="emit('voiceVisible', $event)"

@@ -29,6 +29,8 @@ interface UserRow {
   bio: string;
   allow_stranger_dm: number;
   friend_request_policy: FriendRequestPolicy;
+  avatar_key: string | null;
+  avatar_updated_at: number;
 }
 
 interface AuthContext {
@@ -39,6 +41,7 @@ interface AuthContext {
     displayName: string;
     bio: string;
     createdAt: number;
+    avatarUpdatedAt: number;
   };
 }
 
@@ -115,6 +118,7 @@ function userDto(user: AuthContext["user"]): Record<string, unknown> {
     displayName: user.displayName,
     bio: user.bio,
     createdAt: user.createdAt,
+    avatarUpdatedAt: user.avatarUpdatedAt,
   };
 }
 
@@ -359,7 +363,7 @@ async function authenticate(request: Request, env: Env): Promise<AuthContext> {
   const tokenHash = await sha256Hex(match[1]);
   const now = Date.now();
   const row = await env.DB.prepare(
-    `SELECT s.token_hash, u.id, u.username, u.display_name, u.bio, u.created_at
+    `SELECT s.token_hash, u.id, u.username, u.display_name, u.bio, u.created_at, u.avatar_updated_at
        FROM sessions s JOIN users u ON u.id = s.user_id
       WHERE s.token_hash = ? AND s.expires_at > ?`,
   )
@@ -371,6 +375,7 @@ async function authenticate(request: Request, env: Env): Promise<AuthContext> {
       display_name: string;
       bio: string;
       created_at: number;
+      avatar_updated_at: number;
     }>();
   if (!row) {
     throw new HttpError(401, "unauthorized", "登录已失效，请重新登录");
@@ -383,6 +388,7 @@ async function authenticate(request: Request, env: Env): Promise<AuthContext> {
       displayName: row.display_name,
       bio: row.bio ?? "",
       createdAt: row.created_at,
+      avatarUpdatedAt: row.avatar_updated_at ?? 0,
     },
   };
 }
@@ -465,6 +471,16 @@ async function deleteGroupObjects(env: Env, groupId: string): Promise<void> {
       console.error("dissolve: failed to delete attachment object", attachment.storage_key, error);
     }
   }
+  const icon = await env.DB.prepare("SELECT icon_key FROM groups WHERE id = ?")
+    .bind(groupId)
+    .first<{ icon_key: string | null }>();
+  if (icon?.icon_key) {
+    try {
+      await env.FILES.delete(icon.icon_key);
+    } catch (error) {
+      console.error("dissolve: failed to delete group icon object", icon.icon_key, error);
+    }
+  }
 }
 
 async function purgeGroup(env: Env, groupId: string): Promise<void> {
@@ -491,7 +507,7 @@ async function requireMember(
 ): Promise<{ role: Role; mutedUntil: number | null; group: GroupRow }> {
   const group = await env.DB.prepare(
     `SELECT id, name, description, visibility, owner_id, created_at, retention_days,
-            dissolve_at, dissolve_revoked
+            dissolve_at, dissolve_revoked, icon_key, icon_updated_at
        FROM groups WHERE id = ?`,
   )
     .bind(groupId)
@@ -563,6 +579,8 @@ interface GroupRow {
   retention_days: number | null;
   dissolve_at: number | null;
   dissolve_revoked: number;
+  icon_key: string | null;
+  icon_updated_at: number;
 }
 
 async function groupSummary(
@@ -572,7 +590,7 @@ async function groupSummary(
 ): Promise<Record<string, unknown>> {
   const row = await env.DB.prepare(
     `SELECT g.id, g.name, g.description, g.visibility, g.owner_id, g.created_at, g.retention_days,
-            g.dissolve_at, g.dissolve_revoked,
+            g.dissolve_at, g.dissolve_revoked, g.icon_updated_at,
             gm.role, gm.joined_at,
             (SELECT COUNT(*) FROM group_members m2 WHERE m2.group_id = g.id) AS member_count,
             (SELECT COUNT(*) FROM channels c WHERE c.group_id = g.id) AS channel_count
@@ -590,6 +608,7 @@ async function groupSummary(
       retention_days: number | null;
       dissolve_at: number | null;
       dissolve_revoked: number;
+      icon_updated_at: number;
       role: Role;
       joined_at: number;
       member_count: number;
@@ -612,6 +631,7 @@ async function groupSummary(
     retentionDays: row.retention_days,
     dissolveAt: row.dissolve_at ?? null,
     dissolveRevoked: Boolean(row.dissolve_revoked),
+    iconUpdatedAt: row.icon_updated_at ?? 0,
   };
 }
 
@@ -668,6 +688,7 @@ interface MessageQueryRow {
   expired_at: number | null;
   author_name: string | null;
   author_username: string | null;
+  author_avatar_updated_at: number | null;
   reply_id: string | null;
   reply_kind: string | null;
   reply_content: string | null;
@@ -688,6 +709,7 @@ const MESSAGE_SELECT = `
   SELECT m.id, m.group_id, m.channel_id, m.author_id, m.kind, m.content, m.created_at,
          m.reply_to_id, m.expired_at,
          u.display_name AS author_name, u.username AS author_username,
+         u.avatar_updated_at AS author_avatar_updated_at,
          r.id AS reply_id, r.kind AS reply_kind, r.content AS reply_content,
          r.expired_at AS reply_expired_at, r.created_at AS reply_created_at,
          ru.display_name AS reply_author_name
@@ -763,6 +785,7 @@ function messageDto(row: MessageQueryRow, attachments: AttachmentRow[]): Record<
           id: row.author_id,
           username: row.author_username ?? "",
           displayName: row.author_name ?? "",
+          avatarUpdatedAt: row.author_avatar_updated_at ?? 0,
         }
       : null,
     replyTo,
@@ -1145,6 +1168,213 @@ async function handleDownloadAttachment(
   });
 }
 
+// ---------------------------------------------------------------------------
+// 头像与群组图标（§2.6）——上传/读取/移除
+// ---------------------------------------------------------------------------
+
+const MEDIA_MAX_BYTES = 2 * 1024 * 1024;
+
+function detectImageType(bytes: Uint8Array): { mime: string; ext: string } | null {
+  if (
+    bytes.length >= 8 &&
+    bytes[0] === 0x89 &&
+    bytes[1] === 0x50 &&
+    bytes[2] === 0x4e &&
+    bytes[3] === 0x47 &&
+    bytes[4] === 0x0d &&
+    bytes[5] === 0x0a &&
+    bytes[6] === 0x1a &&
+    bytes[7] === 0x0a
+  ) {
+    return { mime: "image/png", ext: "png" };
+  }
+  if (bytes.length >= 3 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) {
+    return { mime: "image/jpeg", ext: "jpg" };
+  }
+  if (
+    bytes.length >= 12 &&
+    bytes[0] === 0x52 &&
+    bytes[1] === 0x49 &&
+    bytes[2] === 0x46 &&
+    bytes[3] === 0x46 &&
+    bytes[8] === 0x57 &&
+    bytes[9] === 0x45 &&
+    bytes[10] === 0x42 &&
+    bytes[11] === 0x50
+  ) {
+    return { mime: "image/webp", ext: "webp" };
+  }
+  return null;
+}
+
+async function readUploadedImage(
+  request: Request,
+): Promise<{ bytes: ArrayBuffer; mime: string; ext: string }> {
+  const contentType = (request.headers.get("content-type") ?? "").toLowerCase();
+  if (!contentType.startsWith("multipart/form-data")) {
+    throw new HttpError(400, "validation_error", "请选择要上传的图片");
+  }
+  const form = await request.formData();
+  const raw = form.get("file");
+  if (raw === null || typeof raw !== "object" || typeof (raw as File).arrayBuffer !== "function") {
+    throw new HttpError(400, "validation_error", "请选择要上传的图片");
+  }
+  const file = raw as File;
+  if (file.size === 0) {
+    throw new HttpError(400, "validation_error", "图片不能为空");
+  }
+  if (file.size > MEDIA_MAX_BYTES) {
+    throw new HttpError(413, "media_too_large", "图片不能超过 2 MB", { maxBytes: MEDIA_MAX_BYTES });
+  }
+  const bytes = await file.arrayBuffer();
+  const detected = detectImageType(new Uint8Array(bytes));
+  if (!detected) {
+    throw new HttpError(400, "unsupported_media_type", "仅支持 PNG、JPEG 或 WebP 图片");
+  }
+  return { bytes, mime: detected.mime, ext: detected.ext };
+}
+
+async function mediaResponse(env: Env, key: string): Promise<Response> {
+  if (!env.FILES) {
+    throw new HttpError(503, "file_storage_not_configured", "文件存储尚未配置");
+  }
+  const object = await env.FILES.get(key);
+  if (!object) {
+    throw new HttpError(404, "media_not_found", "图片不存在");
+  }
+  return new Response(object.body, {
+    headers: {
+      "content-type": object.httpMetadata?.contentType ?? "application/octet-stream",
+      "cache-control": "private, no-store",
+      "x-content-type-options": "nosniff",
+    },
+  });
+}
+
+async function handleUploadAvatar(request: Request, env: Env): Promise<Response> {
+  const auth = await authenticate(request, env);
+  if (!env.FILES) {
+    throw new HttpError(503, "file_storage_not_configured", "文件存储尚未配置");
+  }
+  const { bytes, mime, ext } = await readUploadedImage(request);
+  const old = await env.DB.prepare("SELECT avatar_key FROM users WHERE id = ?")
+    .bind(auth.user.id)
+    .first<{ avatar_key: string | null }>();
+  const key = `avatars/${auth.user.id}/${crypto.randomUUID()}.${ext}`;
+  await env.FILES.put(key, bytes, { httpMetadata: { contentType: mime } });
+  try {
+    await env.DB.prepare("UPDATE users SET avatar_key = ?, avatar_updated_at = ? WHERE id = ?")
+      .bind(key, Date.now(), auth.user.id)
+      .run();
+  } catch (error) {
+    await env.FILES.delete(key).catch(() => undefined);
+    throw error;
+  }
+  if (old?.avatar_key) {
+    await env.FILES.delete(old.avatar_key).catch(() => undefined);
+  }
+  return handleMe(request, env);
+}
+
+async function handleDeleteAvatar(request: Request, env: Env): Promise<Response> {
+  const auth = await authenticate(request, env);
+  const old = await env.DB.prepare("SELECT avatar_key FROM users WHERE id = ?")
+    .bind(auth.user.id)
+    .first<{ avatar_key: string | null }>();
+  await env.DB.prepare("UPDATE users SET avatar_key = NULL, avatar_updated_at = 0 WHERE id = ?")
+    .bind(auth.user.id)
+    .run();
+  if (old?.avatar_key && env.FILES) {
+    await env.FILES.delete(old.avatar_key).catch(() => undefined);
+  }
+  return handleMe(request, env);
+}
+
+async function handleGetUserAvatar(
+  request: Request,
+  env: Env,
+  userId: string,
+): Promise<Response> {
+  await authenticate(request, env);
+  const row = await env.DB.prepare("SELECT avatar_key FROM users WHERE id = ?")
+    .bind(userId)
+    .first<{ avatar_key: string | null }>();
+  if (!row) {
+    throw new HttpError(404, "user_not_found", "用户不存在");
+  }
+  if (!row.avatar_key) {
+    throw new HttpError(404, "avatar_not_found", "该用户尚未设置头像");
+  }
+  return mediaResponse(env, row.avatar_key);
+}
+
+async function handleUploadGroupIcon(
+  request: Request,
+  env: Env,
+  groupId: string,
+): Promise<Response> {
+  const auth = await authenticate(request, env);
+  const { role, group } = await requireMember(env, groupId, auth.user.id);
+  if (role !== "owner") {
+    throw new HttpError(403, "forbidden", "仅群主可以修改群组图标");
+  }
+  if (!env.FILES) {
+    throw new HttpError(503, "file_storage_not_configured", "文件存储尚未配置");
+  }
+  const { bytes, mime, ext } = await readUploadedImage(request);
+  const key = `group-icons/${groupId}/${crypto.randomUUID()}.${ext}`;
+  await env.FILES.put(key, bytes, { httpMetadata: { contentType: mime } });
+  try {
+    await env.DB.prepare("UPDATE groups SET icon_key = ?, icon_updated_at = ? WHERE id = ?")
+      .bind(key, Date.now(), groupId)
+      .run();
+  } catch (error) {
+    await env.FILES.delete(key).catch(() => undefined);
+    throw error;
+  }
+  if (group.icon_key) {
+    await env.FILES.delete(group.icon_key).catch(() => undefined);
+  }
+  return handleGetGroup(request, env, groupId);
+}
+
+async function handleDeleteGroupIcon(
+  request: Request,
+  env: Env,
+  groupId: string,
+): Promise<Response> {
+  const auth = await authenticate(request, env);
+  const { role, group } = await requireMember(env, groupId, auth.user.id);
+  if (role !== "owner") {
+    throw new HttpError(403, "forbidden", "仅群主可以修改群组图标");
+  }
+  await env.DB.prepare("UPDATE groups SET icon_key = NULL, icon_updated_at = 0 WHERE id = ?")
+    .bind(groupId)
+    .run();
+  if (group.icon_key && env.FILES) {
+    await env.FILES.delete(group.icon_key).catch(() => undefined);
+  }
+  return handleGetGroup(request, env, groupId);
+}
+
+async function handleGetGroupIcon(
+  request: Request,
+  env: Env,
+  groupId: string,
+): Promise<Response> {
+  await authenticate(request, env);
+  const group = await env.DB.prepare("SELECT icon_key FROM groups WHERE id = ?")
+    .bind(groupId)
+    .first<{ icon_key: string | null }>();
+  if (!group) {
+    throw new HttpError(404, "group_not_found", "群组不存在");
+  }
+  if (!group.icon_key) {
+    throw new HttpError(404, "group_icon_not_found", "该群组尚未设置图标");
+  }
+  return mediaResponse(env, group.icon_key);
+}
+
 async function handleSetRetention(
   request: Request,
   env: Env,
@@ -1209,7 +1439,7 @@ async function handleRegister(request: Request, env: Env): Promise<Response> {
   return json(
     {
       token,
-      user: { id: userId, username, displayName, bio: "", createdAt: now },
+      user: { id: userId, username, displayName, bio: "", createdAt: now, avatarUpdatedAt: 0 },
       settings: settingsDto(1, "1d"),
       presence: presenceSelfDto(presence),
     },
@@ -1226,7 +1456,7 @@ async function handleLogin(request: Request, env: Env): Promise<Response> {
   }
   const user = await env.DB.prepare(
     `SELECT id, username, display_name, password_hash, bio, allow_stranger_dm,
-            friend_request_policy, created_at
+            friend_request_policy, created_at, avatar_updated_at
        FROM users WHERE username = ?`,
   )
     .bind(rawUsername)
@@ -1244,6 +1474,7 @@ async function handleLogin(request: Request, env: Env): Promise<Response> {
       displayName: user.display_name,
       bio: user.bio ?? "",
       createdAt: user.created_at,
+      avatarUpdatedAt: user.avatar_updated_at ?? 0,
     },
     settings: settingsDto(user.allow_stranger_dm, user.friend_request_policy),
     presence: presenceSelfDto(presence),
@@ -1320,7 +1551,7 @@ async function handleListGroups(request: Request, env: Env): Promise<Response> {
   await purgeDueGroups(env);
   const rows = await env.DB.prepare(
     `SELECT g.id, g.name, g.description, g.visibility, g.owner_id, g.created_at,
-            g.dissolve_at, g.dissolve_revoked,
+            g.dissolve_at, g.dissolve_revoked, g.icon_updated_at,
             gm.role, gm.joined_at, gm.last_active_at,
             (SELECT COUNT(*) FROM group_members m2 WHERE m2.group_id = g.id) AS member_count,
             (SELECT COUNT(*) FROM channels c WHERE c.group_id = g.id) AS channel_count
@@ -1339,6 +1570,7 @@ async function handleListGroups(request: Request, env: Env): Promise<Response> {
       created_at: number;
       dissolve_at: number | null;
       dissolve_revoked: number;
+      icon_updated_at: number;
       role: Role;
       joined_at: number;
       last_active_at: number;
@@ -1359,6 +1591,7 @@ async function handleListGroups(request: Request, env: Env): Promise<Response> {
       createdAt: row.created_at,
       dissolveAt: row.dissolve_at ?? null,
       dissolveRevoked: Boolean(row.dissolve_revoked),
+      iconUpdatedAt: row.icon_updated_at ?? 0,
     };
   });
   return json({ groups });
@@ -1411,7 +1644,7 @@ async function handleSearchGroups(request: Request, env: Env, url: URL): Promise
   }
   const pattern = `%${escapeLike(q)}%`;
   const rows = await env.DB.prepare(
-    `SELECT g.id, g.name, g.description,
+    `SELECT g.id, g.name, g.description, g.icon_updated_at,
             (SELECT COUNT(*) FROM group_members m WHERE m.group_id = g.id) AS member_count,
             EXISTS(SELECT 1 FROM group_members m2 WHERE m2.group_id = g.id AND m2.user_id = ?) AS joined
        FROM groups g
@@ -1430,6 +1663,7 @@ async function handleSearchGroups(request: Request, env: Env, url: URL): Promise
       description: string;
       member_count: number;
       joined: number;
+      icon_updated_at: number;
     };
     return {
       id: row.id,
@@ -1437,6 +1671,7 @@ async function handleSearchGroups(request: Request, env: Env, url: URL): Promise
       description: row.description,
       memberCount: row.member_count,
       joined: Boolean(row.joined),
+      iconUpdatedAt: row.icon_updated_at ?? 0,
     };
   });
   return json({ groups });
@@ -1454,7 +1689,7 @@ async function handleGetGroup(request: Request, env: Env, groupId: string): Prom
       .bind(groupId)
       .all<{ id: string; name: string; created_at: number }>(),
     env.DB.prepare(
-      `SELECT u.id, u.username, u.display_name, gm.role, gm.joined_at, gm.muted_until,
+      `SELECT u.id, u.username, u.display_name, u.avatar_updated_at, gm.role, gm.joined_at, gm.muted_until,
               EXISTS (SELECT 1 FROM voice_sessions vs
                        WHERE vs.user_id = u.id AND vs.expires_at > ?) AS in_voice,
               up.status AS presence_status, up.voice_visible AS voice_visible, up.last_seen_at AS last_seen_at
@@ -1469,6 +1704,7 @@ async function handleGetGroup(request: Request, env: Env, groupId: string): Prom
         id: string;
         username: string;
         display_name: string;
+        avatar_updated_at: number;
         role: Role;
         joined_at: number;
         muted_until: number | null;
@@ -1503,6 +1739,7 @@ async function handleGetGroup(request: Request, env: Env, groupId: string): Prom
       dissolveAt: group.dissolve_at ?? null,
       dissolveRevoked: Boolean(group.dissolve_revoked),
       canRevokeDissolve: group.dissolve_at !== null && !group.dissolve_revoked,
+      iconUpdatedAt: group.icon_updated_at ?? 0,
     },
     channels: (channelsResult.results ?? []).map((channel) => ({
       id: channel.id,
@@ -1513,6 +1750,7 @@ async function handleGetGroup(request: Request, env: Env, groupId: string): Prom
       id: member.id,
       username: member.username,
       displayName: member.display_name,
+      avatarUpdatedAt: member.avatar_updated_at ?? 0,
       role: member.role,
       joinedAt: member.joined_at,
       mutedUntil:
@@ -2851,6 +3089,7 @@ interface PublicUserRow {
   username: string;
   display_name: string;
   bio: string;
+  avatar_updated_at?: number;
 }
 
 interface FriendRequestRow {
@@ -2893,7 +3132,7 @@ async function publicProfile(
   withPublicGroups = false,
 ): Promise<Record<string, unknown> | null> {
   const row = await env.DB.prepare(
-    "SELECT id, username, display_name, bio FROM users WHERE id = ?",
+    "SELECT id, username, display_name, bio, avatar_updated_at FROM users WHERE id = ?",
   )
     .bind(userId)
     .first<PublicUserRow>();
@@ -2922,6 +3161,7 @@ async function publicProfile(
     username: row.username,
     displayName: row.display_name,
     bio: row.bio ?? "",
+    avatarUpdatedAt: row.avatar_updated_at ?? 0,
     publicGroups,
     inVoice: Boolean(voice) && voiceVisible,
     status: visiblePresenceStatus(presence, now),
@@ -3010,9 +3250,9 @@ async function handleDeleteAccount(request: Request, env: Env): Promise<Response
   if (!password) {
     throw new HttpError(400, "validation_error", "请输入密码确认注销账号");
   }
-  const account = await env.DB.prepare("SELECT password_hash FROM users WHERE id = ?")
+  const account = await env.DB.prepare("SELECT password_hash, avatar_key FROM users WHERE id = ?")
     .bind(userId)
-    .first<{ password_hash: string }>();
+    .first<{ password_hash: string; avatar_key: string | null }>();
   if (!account) {
     throw new HttpError(401, "unauthorized", "登录已失效，请重新登录");
   }
@@ -3043,6 +3283,7 @@ async function handleDeleteAccount(request: Request, env: Env): Promise<Response
     .bind(userId, userId)
     .all<{ storage_key: string }>();
   const storageKeys = (attachments.results ?? []).map((row) => row.storage_key);
+  if (account.avatar_key) storageKeys.push(account.avatar_key);
 
   // 账号保留的外键引用（频道、邀请、封禁记录）转交给所在群组的群主，
   // 其余关联数据通过 ON DELETE CASCADE 清理。
@@ -3906,6 +4147,10 @@ async function route(request: Request, env: Env): Promise<Response> {
     if (method === "DELETE" && action === "me" && segments.length === 3) {
       return handleDeleteAccount(request, env);
     }
+    if (action === "me" && segments.length === 4 && segments[3] === "avatar") {
+      if (method === "POST") return handleUploadAvatar(request, env);
+      if (method === "DELETE") return handleDeleteAvatar(request, env);
+    }
     if (
       method === "PATCH" &&
       action === "me" &&
@@ -3923,6 +4168,9 @@ async function route(request: Request, env: Env): Promise<Response> {
   }
 
   if (segments[1] === "users") {
+    if (segments.length === 4 && segments[3] === "avatar" && method === "GET") {
+      return handleGetUserAvatar(request, env, segments[2]);
+    }
     if (segments.length === 3 && segments[2] === "search" && method === "GET") {
       return handleSearchUsers(request, env, url);
     }
@@ -4042,6 +4290,11 @@ async function route(request: Request, env: Env): Promise<Response> {
     if (segments.length === 4) {
       const groupId = segments[2];
       const action = segments[3];
+      if (action === "icon") {
+        if (method === "GET") return handleGetGroupIcon(request, env, groupId);
+        if (method === "POST") return handleUploadGroupIcon(request, env, groupId);
+        if (method === "DELETE") return handleDeleteGroupIcon(request, env, groupId);
+      }
       if (method === "POST" && action === "channels") {
         return handleCreateChannel(request, env, groupId);
       }

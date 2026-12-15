@@ -328,6 +328,7 @@ async function main() {
     assert.equal(hit.joined, false);
     assert.deepEqual(Object.keys(hit).sort(), [
       "description",
+      "iconUpdatedAt",
       "id",
       "joined",
       "memberCount",
@@ -1938,6 +1939,90 @@ async function main() {
 
     r = await api("POST", "/api/auth/register", { body: dave });
     assert.equal(r.status, 201, JSON.stringify(r.data));
+  });
+
+  await step("头像与群组图标：图片校验、权限、R2 存取与移除", async () => {
+    const png = Buffer.from(
+      "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
+      "base64",
+    );
+    const pngForm = () => {
+      const form = new FormData();
+      form.append("file", new Blob([png], { type: "image/png" }), "pic.png");
+      return form;
+    };
+
+    let r = await api("GET", `/api/users/${state.bobId}/avatar`, { token: state.aliceToken });
+    assert.equal(r.status, 404);
+    r = await api("GET", `/api/users/${state.bobId}/avatar`);
+    assert.equal(r.status, 401);
+
+    const badForm = new FormData();
+    badForm.append("file", new Blob(["not an image"], { type: "image/png" }), "fake.png");
+    r = await api("POST", "/api/auth/me/avatar", { token: state.bobToken, form: badForm });
+    assert.equal(r.status, 400);
+    assert.equal(r.data.error.code, "unsupported_media_type");
+
+    r = await api("POST", "/api/auth/me/avatar", { token: state.bobToken, form: pngForm() });
+    assert.equal(r.status, 200, JSON.stringify(r.data));
+    const firstAvatarVersion = r.data.user.avatarUpdatedAt;
+    assert.ok(firstAvatarVersion > 0);
+
+    let download = await fetch(`${BASE}/api/users/${state.bobId}/avatar`, {
+      headers: { authorization: `Bearer ${state.aliceToken}` },
+    });
+    assert.equal(download.status, 200);
+    assert.equal(download.headers.get("content-type"), "image/png");
+    assert.deepEqual(Buffer.from(await download.arrayBuffer()), png);
+
+    r = await api("POST", "/api/auth/me/avatar", { token: state.bobToken, form: pngForm() });
+    assert.equal(r.status, 200, JSON.stringify(r.data));
+    assert.ok(r.data.user.avatarUpdatedAt >= firstAvatarVersion);
+
+    r = await api("DELETE", "/api/auth/me/avatar", { token: state.bobToken });
+    assert.equal(r.status, 200, JSON.stringify(r.data));
+    assert.equal(r.data.user.avatarUpdatedAt, 0);
+    download = await fetch(`${BASE}/api/users/${state.bobId}/avatar`, {
+      headers: { authorization: `Bearer ${state.aliceToken}` },
+    });
+    assert.equal(download.status, 404);
+
+    // 群组图标：仅群主可改，成员/非成员被拒
+    r = await api("POST", "/api/groups", {
+      token: state.aliceToken,
+      body: { name: "图标测试群" },
+    });
+    assert.equal(r.status, 201, JSON.stringify(r.data));
+    const iconGroupId = r.data.group.id;
+    r = await api("POST", `/api/groups/${iconGroupId}/icon`, {
+      token: state.bobToken,
+      form: pngForm(),
+    });
+    assert.equal(r.status, 404);
+
+    r = await api("POST", `/api/groups/${iconGroupId}/icon`, {
+      token: state.aliceToken,
+      form: pngForm(),
+    });
+    assert.equal(r.status, 200, JSON.stringify(r.data));
+    const firstIconVersion = r.data.group.iconUpdatedAt;
+    assert.ok(firstIconVersion > 0);
+
+    download = await fetch(`${BASE}/api/groups/${iconGroupId}/icon`, {
+      headers: { authorization: `Bearer ${state.bobToken}` },
+    });
+    assert.equal(download.status, 200);
+    assert.deepEqual(Buffer.from(await download.arrayBuffer()), png);
+
+    r = await api("DELETE", `/api/groups/${iconGroupId}/icon`, {
+      token: state.aliceToken,
+    });
+    assert.equal(r.status, 200, JSON.stringify(r.data));
+    assert.equal(r.data.group.iconUpdatedAt, 0);
+    download = await fetch(`${BASE}/api/groups/${iconGroupId}/icon`, {
+      headers: { authorization: `Bearer ${state.aliceToken}` },
+    });
+    assert.equal(download.status, 404);
   });
 
   await step("退出登录后令牌失效", async () => {

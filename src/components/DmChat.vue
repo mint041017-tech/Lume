@@ -1,9 +1,8 @@
 <script setup lang="ts">
-import { nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import {
   api,
   formatDateTime,
-  initialOf,
   normalizeError,
   presenceDot,
   presenceLabel,
@@ -13,6 +12,7 @@ import {
   type User,
 } from "../lib/api";
 import Icon from "./Icon.vue";
+import UserAvatar from "./UserAvatar.vue";
 
 const props = defineProps<{
   peerId: string;
@@ -52,6 +52,16 @@ const displayName = () => {
   if (props.thread?.peer.id === props.peerId && props.thread.remark) return props.thread.remark;
   return peer.value?.displayName ?? props.thread?.peer.displayName ?? "私信";
 };
+
+const peerUser = computed(() => {
+  const source = peer.value ?? props.thread?.peer ?? null;
+  return {
+    id: source?.id ?? props.peerId,
+    displayName: source?.displayName ?? "私信",
+    username: source?.username ?? "",
+    avatarUpdatedAt: source?.avatarUpdatedAt,
+  };
+});
 
 const lastOwnMessage = () => {
   for (let index = messages.value.length - 1; index >= 0; index -= 1) {
@@ -243,7 +253,7 @@ onBeforeUnmount(() => {
       <button class="dc-icon-btn dc-mobile-back" type="button" aria-label="返回" @click="emit('back')">
         <Icon name="arrow-left" :size="20" />
       </button>
-      <span class="dc-avatar sm" aria-hidden="true">{{ initialOf(displayName()) }}</span>
+      <UserAvatar :user="peerUser" size="sm" />
       <div class="dc-head-text">
         <h1>{{ displayName() }}</h1>
         <span class="dc-dm-sub">
@@ -323,9 +333,10 @@ onBeforeUnmount(() => {
           class="dc-dm-msg"
           :class="{ mine: isMine(message) }"
         >
-          <span class="dc-avatar sm" aria-hidden="true">
-            {{ initialOf(isMine(message) ? currentUser.displayName : displayName()) }}
-          </span>
+          <UserAvatar
+            :user="isMine(message) ? currentUser : peerUser"
+            size="sm"
+          />
           <div class="dc-dm-msg-body">
             <div class="dc-dm-msg-head">
               <strong>{{ isMine(message) ? currentUser.displayName : displayName() }}</strong>

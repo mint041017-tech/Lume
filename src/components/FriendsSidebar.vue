@@ -1,7 +1,6 @@
 <script setup lang="ts">
 import {
   formatDateTime,
-  initialOf,
   presenceDot,
   type DmThread,
   type FriendsResponse,
@@ -12,6 +11,7 @@ import {
 } from "../lib/api";
 import Icon from "./Icon.vue";
 import PresenceMenu from "./PresenceMenu.vue";
+import UserAvatar from "./UserAvatar.vue";
 
 defineProps<{
   friends: FriendsResponse | null;
@@ -97,10 +97,9 @@ function displayName(thread: DmThread): string {
           type="button"
           @click="emit('selectThread', thread)"
         >
-          <span class="dc-avatar xs" aria-hidden="true">
-            {{ initialOf(displayName(thread)) }}
+          <UserAvatar :user="thread.peer" size="xs">
             <i class="dc-avatar-dot" :class="presenceDot(thread.peer.status)"></i>
-          </span>
+          </UserAvatar>
           <span class="dc-fs-dm-body">
             <span class="dc-fs-dm-top">
               <span class="dc-fs-dm-name">{{ displayName(thread) }}</span>
@@ -121,6 +120,8 @@ function displayName(thread: DmThread): string {
           :presence="presence"
           :display-name="user.displayName"
           :username="user.username"
+          :user-id="user.id"
+          :avatar-updated-at="user.avatarUpdatedAt"
           @change="emit('statusChange', $event)"
           @voice-visible="emit('voiceVisible', $event)"
         />

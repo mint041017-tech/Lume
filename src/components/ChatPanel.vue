@@ -3,7 +3,6 @@ import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue"
 import {
   api,
   formatDateTime,
-  initialOf,
   normalizeError,
   type AppConfig,
   type AttachmentInfo,
@@ -15,6 +14,7 @@ import {
   type User,
 } from "../lib/api";
 import Icon from "./Icon.vue";
+import UserAvatar from "./UserAvatar.vue";
 
 const props = defineProps<{
   channelId: string;
@@ -143,12 +143,21 @@ function systemText(message: ChatMessage): string {
     type?: string;
     actorName?: string;
     name?: string;
+    dissolveAt?: number;
   };
   if (payload.type === "invite_joined") {
     return `${payload.actorName ?? "新成员"} 通过一次性邀请链接加入了群组`;
   }
   if (payload.type === "public_joined") {
     return `${payload.actorName ?? "新成员"} 通过公开搜索加入了群组`;
+  }
+  if (payload.type === "dissolve_scheduled") {
+    return `${payload.actorName ?? "群主"} 发起了群组解散预告${
+      payload.dissolveAt ? `，群组将在 ${formatDateTime(payload.dissolveAt)} 解散` : ""
+    }`;
+  }
+  if (payload.type === "dissolve_revoked" || payload.type === "dissolve_canceled") {
+    return `${payload.actorName ?? "群主"} 撤销了群组解散预告`;
   }
   if (typeof payload.type === "string") return payload.type;
   return "群组动态";
@@ -644,9 +653,11 @@ onBeforeUnmount(() => {
               </div>
             </template>
             <template v-else>
-              <span class="chat-msg-avatar" aria-hidden="true">
-                {{ initialOf(item.message.author?.displayName ?? item.message.author?.username ?? "?") }}
-              </span>
+              <UserAvatar
+                class="chat-msg-avatar"
+                :user="item.message.author ?? { id: '', displayName: '?', username: 'unknown' }"
+                size="md"
+              />
               <div class="chat-msg-body">
                 <header class="chat-msg-head">
                   <strong>{{ item.message.author?.displayName || "未知成员" }}</strong>

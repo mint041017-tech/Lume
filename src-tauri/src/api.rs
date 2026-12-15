@@ -173,6 +173,68 @@ impl ApiClient {
         }
         self.send(builder).await
     }
+
+    async fn upload_media<T: DeserializeOwned>(
+        &self,
+        path: &str,
+        token: &str,
+        content_type: Option<&str>,
+        data_base64: &str,
+    ) -> Result<T, ApiError> {
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(data_base64.trim())
+            .map_err(|_| ApiError::new("invalid_media", "图片数据无法解析"))?;
+        let declared = content_type
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .unwrap_or("image/png");
+        let (mime, file_name) = match declared {
+            "image/jpeg" | "image/jpg" => ("image/jpeg", "image.jpg"),
+            "image/webp" => ("image/webp", "image.webp"),
+            _ => ("image/png", "image.png"),
+        };
+        let part = reqwest::multipart::Part::bytes(bytes)
+            .file_name(file_name)
+            .mime_str(mime)
+            .map_err(|_| ApiError::new("invalid_media", "图片类型无效"))?;
+        let form = reqwest::multipart::Form::new().part("file", part);
+        let url = format!("{}{}", self.base_url, path);
+        let builder = self
+            .http
+            .post(&url)
+            .header("accept", "application/json")
+            .bearer_auth(token)
+            .multipart(form);
+        self.send(builder).await
+    }
+
+    async fn fetch_media(&self, path: &str, token: &str) -> Result<DownloadedMedia, ApiError> {
+        let url = format!("{}{}", self.base_url, path);
+        let response = self
+            .http
+            .get(&url)
+            .bearer_auth(token)
+            .send()
+            .await
+            .map_err(transport_error)?;
+        let status = response.status();
+        if !status.is_success() {
+            let text = response.text().await.unwrap_or_default();
+            let value: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
+            return Err(Self::status_error(status, value));
+        }
+        let content_type = response
+            .headers()
+            .get("content-type")
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or("application/octet-stream")
+            .to_owned();
+        let bytes = response.bytes().await.map_err(transport_error)?;
+        Ok(DownloadedMedia {
+            content_type,
+            data_base64: base64::engine::general_purpose::STANDARD.encode(bytes),
+        })
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -188,6 +250,8 @@ pub struct User {
     #[serde(default)]
     pub bio: String,
     pub created_at: i64,
+    #[serde(default)]
+    pub avatar_updated_at: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -245,6 +309,8 @@ pub struct Group {
     pub dissolve_revoked: bool,
     #[serde(default)]
     pub can_revoke_dissolve: Option<bool>,
+    #[serde(default)]
+    pub icon_updated_at: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -261,6 +327,8 @@ pub struct Member {
     pub id: String,
     pub username: String,
     pub display_name: String,
+    #[serde(default)]
+    pub avatar_updated_at: i64,
     pub role: String,
     pub joined_at: i64,
     #[serde(default)]
@@ -466,6 +534,8 @@ pub struct MessageAuthor {
     pub id: String,
     pub username: String,
     pub display_name: String,
+    #[serde(default)]
+    pub avatar_updated_at: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -565,6 +635,13 @@ pub struct DownloadedAttachment {
     pub data_base64: String,
 }
 
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DownloadedMedia {
+    pub content_type: String,
+    pub data_base64: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PublicGroup {
@@ -580,6 +657,8 @@ pub struct PublicUser {
     pub display_name: String,
     #[serde(default)]
     pub bio: String,
+    #[serde(default)]
+    pub avatar_updated_at: i64,
     #[serde(default)]
     pub public_groups: Vec<PublicGroup>,
     #[serde(default)]
@@ -611,6 +690,8 @@ pub struct UserProfile {
     pub display_name: String,
     #[serde(default)]
     pub bio: String,
+    #[serde(default)]
+    pub avatar_updated_at: i64,
     #[serde(default)]
     pub public_groups: Vec<PublicGroup>,
     #[serde(default)]
@@ -1468,6 +1549,79 @@ impl ApiClient {
         let body = Value::Object(map);
         self.request(Method::PATCH, "/api/auth/me", Some(token), Some(&body))
             .await
+    }
+
+    pub async fn upload_avatar(
+        &self,
+        token: &str,
+        content_type: Option<&str>,
+        data_base64: &str,
+    ) -> Result<MeResponse, ApiError> {
+        self.upload_media("/api/auth/me/avatar", token, content_type, data_base64)
+            .await
+    }
+
+    pub async fn delete_avatar(&self, token: &str) -> Result<MeResponse, ApiError> {
+        self.request::<MeResponse>(Method::DELETE, "/api/auth/me/avatar", Some(token), None)
+            .await
+    }
+
+    pub async fn get_user_avatar(
+        &self,
+        token: &str,
+        user_id: &str,
+    ) -> Result<DownloadedMedia, ApiError> {
+        self.fetch_media(
+            &format!("/api/users/{}/avatar", url_encode(user_id)),
+            token,
+        )
+        .await
+    }
+
+    pub async fn upload_group_icon(
+        &self,
+        token: &str,
+        group_id: &str,
+        content_type: Option<&str>,
+        data_base64: &str,
+    ) -> Result<GroupDetail, ApiError> {
+        let response: GroupDetail = self
+            .upload_media(
+                &format!("/api/groups/{}/icon", url_encode(group_id)),
+                token,
+                content_type,
+                data_base64,
+            )
+            .await?;
+        Ok(response)
+    }
+
+    pub async fn delete_group_icon(
+        &self,
+        token: &str,
+        group_id: &str,
+    ) -> Result<GroupDetail, ApiError> {
+        let response: GroupDetail = self
+            .request(
+                Method::DELETE,
+                &format!("/api/groups/{}/icon", url_encode(group_id)),
+                Some(token),
+                None,
+            )
+            .await?;
+        Ok(response)
+    }
+
+    pub async fn get_group_icon(
+        &self,
+        token: &str,
+        group_id: &str,
+    ) -> Result<DownloadedMedia, ApiError> {
+        self.fetch_media(
+            &format!("/api/groups/{}/icon", url_encode(group_id)),
+            token,
+        )
+        .await
     }
 
     pub async fn update_settings(

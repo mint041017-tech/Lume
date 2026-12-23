@@ -1,39 +1,39 @@
 package com.lume.client
 
 import android.Manifest
-import android.content.Intent
+import android.app.PictureInPictureParams
+import android.content.res.Configuration
+import android.content.pm.ActivityInfo
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
-import android.os.Handler
-import android.os.Looper
-import android.util.Log
+import android.util.Rational
 import android.view.View
 import android.view.ViewGroup
 import android.webkit.WebView
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.core.graphics.Insets
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
-import org.json.JSONObject
+import androidx.core.view.WindowInsetsControllerCompat
 
 class MainActivity : TauriActivity() {
   private val permissions =
     registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { }
-
-  private val mainHandler = Handler(Looper.getMainLooper())
-  private var pendingScript: String? = null
-  private var pendingToken = 0
-  private var pendingAttempts = 0
+  @Volatile private var immersiveFullscreen = false
 
   override fun onCreate(savedInstanceState: Bundle?) {
     enableEdgeToEdge()
     super.onCreate(savedInstanceState)
+    active = this
     val root = findViewById<ViewGroup>(android.R.id.content)
     ViewCompat.setOnApplyWindowInsetsListener(root) { view, insets ->
       val ime = insets.getInsets(WindowInsetsCompat.Type.ime())
-      val bars = insets.getInsets(WindowInsetsCompat.Type.systemBars())
+      // 全屏（沉浸式）时系统栏已隐藏，不再给根布局留状态栏/挖孔的位置，
+      // 否则画面上方会残留一条空白带。
+      val bars = if (immersiveFullscreen) Insets.NONE else insets.getInsets(WindowInsetsCompat.Type.systemBars())
       // Android WebView 不解析 env(safe-area-inset-top)，由原生根布局统一让出状态栏/挖孔区域；
       // 页面底部已有 48px 预留，这里只补足键盘高出系统栏的部分。
       view.setPadding(
@@ -52,7 +52,7 @@ class MainActivity : TauriActivity() {
           finish()
           return
         }
-        // 先让页面处理：关闭最上层弹窗，或在移动端聊天页返回频道/好友列表。
+        // 先让页面处理：关闭最上层弹窗，或在房间页返回首页。
         // 页面没有可回退的内容时（window.__lumeHandleBack 返回 false）再退出应用。
         webView.evaluateJavascript(
           "(window.__lumeHandleBack && window.__lumeHandleBack()) === true"
@@ -65,119 +65,25 @@ class MainActivity : TauriActivity() {
     if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
       missingPermissions.add(Manifest.permission.RECORD_AUDIO)
     }
-    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
-      checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
-    ) {
-      missingPermissions.add(Manifest.permission.POST_NOTIFICATIONS)
-    }
     if (missingPermissions.isNotEmpty()) {
       permissions.launch(missingPermissions.toTypedArray())
-    }
-    handleIntent(intent)
-  }
-
-  override fun onNewIntent(intent: Intent) {
-    super.onNewIntent(intent)
-    setIntent(intent)
-    handleIntent(intent)
-  }
-
-  override fun onResume() {
-    super.onResume()
-    // 回到前台：停止后台轮询并收起已展示的消息通知，由页面接管通知逻辑。
-    LumeNotificationService.appForeground = true
-    LumeNotificationService.stop(this)
-    LumeNotificationService.cancelMessageNotifications(this)
-  }
-
-  override fun onPause() {
-    LumeNotificationService.appForeground = false
-    super.onPause()
-    if (!isFinishing) {
-      // WebView 在后台会暂停 JS 定时器，改由原生前台服务接管轮询与系统通知。
-      try {
-        LumeNotificationService.start(this)
-      } catch (error: Throwable) {
-        Log.w("LumeNotify", "cannot start notification service on pause", error)
-      }
     }
   }
 
   override fun onDestroy() {
-    LumeNotificationService.appForeground = false
-    mainHandler.removeCallbacksAndMessages(null)
+    ScreenShareOverlay.detach()
+    if (active === this) active = null
     super.onDestroy()
   }
 
-  /** 处理来自系统通知的点击或语音通知上的操作按钮。 */
-  private fun handleIntent(intent: Intent?) {
-    if (intent == null) return
-    val voiceAction = intent.getStringExtra(EXTRA_VOICE_ACTION)
-    if (voiceAction != null) {
-      intent.removeExtra(EXTRA_VOICE_ACTION)
-      when (voiceAction) {
-        "toggle_mute" -> deliverScript(
-          "(window.__lumeNativeVoiceAction && window.__lumeNativeVoiceAction('toggle_mute')) === true"
-        )
-        "leave" -> deliverScript(
-          "(window.__lumeNativeVoiceAction && window.__lumeNativeVoiceAction('leave')) === true"
-        )
-      }
-      return
-    }
-    val targetType = intent.getStringExtra(EXTRA_TARGET_TYPE) ?: return
-    val groupId = intent.getStringExtra(EXTRA_GROUP_ID)
-    val channelId = intent.getStringExtra(EXTRA_CHANNEL_ID)
-    val peerId = intent.getStringExtra(EXTRA_PEER_ID)
-    intent.removeExtra(EXTRA_TARGET_TYPE)
-    intent.removeExtra(EXTRA_GROUP_ID)
-    intent.removeExtra(EXTRA_CHANNEL_ID)
-    intent.removeExtra(EXTRA_PEER_ID)
-    val target = JSONObject().put("type", targetType)
-    if (groupId != null) target.put("groupId", groupId)
-    if (channelId != null) target.put("channelId", channelId)
-    if (peerId != null) target.put("peerId", peerId)
-    deliverScript(
-      "(window.__lumeNativeOpen && window.__lumeNativeOpen(${target.toString()})) === true"
+  override fun onPictureInPictureModeChanged(isInPictureInPictureMode: Boolean, newConfig: Configuration) {
+    super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig)
+    val webView = findWebView(window.decorView) ?: return
+    val flag = if (isInPictureInPictureMode) "true" else "false"
+    webView.evaluateJavascript(
+      "window.dispatchEvent(new CustomEvent('lume-pip-change', { detail: { pip: $flag } }));",
+      null,
     )
-  }
-
-  /**
-   * 页面可能尚未恢复登录态/群组数据，通知带来的跳转指令需要在页面返回 true 之前
-   * 反复尝试；新的指令会替换尚未完成的旧指令。
-   */
-  private fun deliverScript(script: String) {
-    pendingScript = script
-    pendingToken += 1
-    pendingAttempts = 0
-    attemptDeliver()
-  }
-
-  private fun attemptDeliver() {
-    val script = pendingScript ?: return
-    if (pendingAttempts > MAX_DELIVER_ATTEMPTS) {
-      pendingScript = null
-      return
-    }
-    val webView = findWebView(window.decorView)
-    if (webView == null) {
-      scheduleRetry()
-      return
-    }
-    val token = pendingToken
-    webView.evaluateJavascript(script) { result ->
-      if (token != pendingToken) return@evaluateJavascript
-      if (result == "true") {
-        pendingScript = null
-      } else {
-        scheduleRetry()
-      }
-    }
-  }
-
-  private fun scheduleRetry() {
-    pendingAttempts += 1
-    mainHandler.postDelayed({ attemptDeliver() }, DELIVER_RETRY_MS)
   }
 
   private fun findWebView(view: View): WebView? {
@@ -192,13 +98,66 @@ class MainActivity : TauriActivity() {
   }
 
   companion object {
-    const val EXTRA_VOICE_ACTION = "lume_voice_action"
-    const val EXTRA_TARGET_TYPE = "lume_target_type"
-    const val EXTRA_GROUP_ID = "lume_group_id"
-    const val EXTRA_CHANNEL_ID = "lume_channel_id"
-    const val EXTRA_PEER_ID = "lume_peer_id"
+    @Volatile
+    var active: MainActivity? = null
 
-    private const val DELIVER_RETRY_MS = 250L
-    private const val MAX_DELIVER_ATTEMPTS = 80
+    /**
+     * Rotation control for the screen-share viewer.
+     *
+     * 0 = unspecified (system default), 1 = portrait, 2 = landscape.
+     * Rust calls this from a JNI-attached thread, so the actual change is
+     * posted onto the UI thread.
+     */
+    @JvmStatic
+    fun setScreenOrientation(mode: Int) {
+      val activity = active ?: return
+      activity.runOnUiThread {
+        activity.requestedOrientation = when (mode) {
+          1 -> ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+          2 -> ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+          else -> ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+        }
+      }
+    }
+
+    /**
+     * Hide or restore the Android system bars for the fullscreen screen-share view.
+     * Rust calls this from a JNI-attached thread, so the actual change is posted
+     * onto the UI thread.
+     */
+    @JvmStatic
+    fun setImmersiveFullscreen(on: Boolean) {
+      val activity = active ?: return
+      activity.runOnUiThread {
+        activity.immersiveFullscreen = on
+        val controller = WindowInsetsControllerCompat(activity.window, activity.window.decorView)
+        if (on) {
+          controller.systemBarsBehavior =
+            WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+          controller.hide(WindowInsetsCompat.Type.systemBars())
+        } else {
+          controller.show(WindowInsetsCompat.Type.systemBars())
+        }
+        val root = activity.findViewById<ViewGroup>(android.R.id.content)
+        ViewCompat.requestApplyInsets(root)
+      }
+    }
+
+    /** Enter the Android system picture-in-picture window (screen-share PiP). */
+    @JvmStatic
+    fun enterPictureInPicture() {
+      val activity = active ?: return
+      activity.runOnUiThread {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+          val params = PictureInPictureParams.Builder()
+            .setAspectRatio(Rational(16, 9))
+            .build()
+          activity.enterPictureInPictureMode(params)
+        } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+          @Suppress("DEPRECATION")
+          activity.enterPictureInPictureMode()
+        }
+      }
+    }
   }
 }

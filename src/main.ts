@@ -1,15 +1,19 @@
 import { createApp } from "vue";
-import { getCurrentWindow } from "@tauri-apps/api/window";
 import App from "./App.vue";
-import DmWindow from "./DmWindow.vue";
-import "./styles.css";
-import "./discord.css";
+import { detectDesktopHost, initTheme } from "./lib/theme";
+import "misans/lib/Normal/MiSansVF.min.css";
+import "@fontsource-variable/baloo-2";
+import "@fontsource/zcool-kuaile";
+import "./styles/tokens.css";
+import "./styles/base.css";
+import "./styles/components.css";
 
-let windowLabel = "main";
-try {
-  windowLabel = getCurrentWindow().label;
-} catch {
-  // 浏览器预览环境没有 Tauri 窗口元数据，按主窗口处理
-}
+detectDesktopHost();
+initTheme();
 
-createApp(windowLabel === "dm" ? DmWindow : App).mount("#app");
+createApp(App).mount("#app");
+
+// Vue 的 SplashScreen 已挂载（同为深色极光背景），移除 index.html 的首帧静态开屏。
+requestAnimationFrame(() => {
+  document.getElementById("initial-splash")?.remove();
+});

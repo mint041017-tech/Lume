@@ -73,6 +73,12 @@ struct JavaEvent {
     user_account: Option<String>,
     #[serde(default)]
     message: Option<String>,
+    #[serde(default)]
+    source_type: Option<i32>,
+    #[serde(default)]
+    width: i32,
+    #[serde(default)]
+    height: i32,
 }
 
 impl JavaEvent {
@@ -86,6 +92,9 @@ impl JavaEvent {
             channel: self.channel,
             user_account: self.user_account,
             message: self.message,
+            source_type: self.source_type.unwrap_or(-1),
+            width: self.width,
+            height: self.height,
         }
     }
 }
@@ -235,6 +244,111 @@ impl AgoraEngine {
 
     pub fn set_speaker_enabled(&self, enabled: bool) -> Result<(), AgoraError> {
         self.call_bool("setSpeakerEnabled", enabled)
+    }
+
+    fn call_int_arg(&self, method: &str, value: i32) -> Result<(), AgoraError> {
+        let mut env = self.attach()?;
+        env.with_local_frame(8, |env| -> Result<(), AgoraError> {
+            let result = env
+                .call_method(self.voice.as_obj(), method, "(I)I", &[JValue::Int(value)])
+                .map_err(|error| jni_error(env, error))?;
+            let code = result.i()?;
+            if code == 0 {
+                Ok(())
+            } else {
+                let message = Self::last_error_with(env)
+                    .filter(|value| !value.is_empty())
+                    .unwrap_or_else(|| format!("AgoraVoice.{method} returned code {code}"));
+                Err(AgoraError::Native { code, message })
+            }
+        })
+    }
+
+    pub fn set_recording_volume(&self, volume: i32) -> Result<(), AgoraError> {
+        self.call_int_arg("setRecordingVolume", volume.clamp(0, 400))
+    }
+
+    pub fn set_playback_volume(&self, volume: i32) -> Result<(), AgoraError> {
+        self.call_int_arg("setPlaybackVolume", volume.clamp(0, 400))
+    }
+
+    pub fn set_user_playback_volume(&self, uid: u32, volume: i32) -> Result<(), AgoraError> {
+        self.call_user_playback_volume(uid, volume)
+    }
+
+    fn call_user_playback_volume(&self, uid: u32, volume: i32) -> Result<(), AgoraError> {
+        let mut env = self.attach()?;
+        env.with_local_frame(8, |env| -> Result<(), AgoraError> {
+            let result = env
+                .call_method(
+                    self.voice.as_obj(),
+                    "setUserPlaybackVolume",
+                    "(II)I",
+                    &[
+                        JValue::Int(uid as i32),
+                        JValue::Int(volume.clamp(0, 400)),
+                    ],
+                )
+                .map_err(|error| jni_error(env, error))?;
+            let code = result.i()?;
+            if code == 0 {
+                Ok(())
+            } else {
+                let message = Self::last_error_with(env)
+                    .filter(|value| !value.is_empty())
+                    .unwrap_or_else(|| {
+                        format!("AgoraVoice.setUserPlaybackVolume returned code {code}")
+                    });
+                Err(AgoraError::Native { code, message })
+            }
+        })
+    }
+
+    /// Agora AI noise suppression for the local microphone.
+    ///
+    /// `mode`: 0 = balanced, 1 = aggressive, 2 = aggressive + low latency.
+    pub fn set_noise_suppression(&self, enabled: bool, mode: u8) -> Result<(), AgoraError> {
+        let mut env = self.attach()?;
+        env.with_local_frame(8, |env| -> Result<(), AgoraError> {
+            let result = env
+                .call_method(
+                    self.voice.as_obj(),
+                    "setNoiseSuppression",
+                    "(ZI)I",
+                    &[JValue::Bool(u8::from(enabled)), JValue::Int(i32::from(mode))],
+                )
+                .map_err(|error| jni_error(env, error))?;
+            let code = result.i()?;
+            if code == 0 {
+                Ok(())
+            } else {
+                let message = Self::last_error_with(env)
+                    .filter(|value| !value.is_empty())
+                    .unwrap_or_else(|| {
+                        format!("AgoraVoice.setNoiseSuppression returned code {code}")
+                    });
+                Err(AgoraError::Native { code, message })
+            }
+        })
+    }
+
+    /// S14: positional payload for the native screen-share overlay. The JSON
+    /// object carries viewId/uid/x/y/width/height/visible/zoom/panX/panY in
+    /// CSS pixels relative to the WebView viewport.
+    pub fn screen_view_sync(&self, payload_json: &str) -> Result<(), AgoraError> {
+        self.call_int(
+            "screenViewSync",
+            "(Ljava/lang/String;)I",
+            &[payload_json],
+        )
+    }
+
+    pub fn screen_view_clear(&self, view_id: &str) -> Result<(), AgoraError> {
+        self.call_int("screenViewClear", "(Ljava/lang/String;)I", &[view_id])
+    }
+
+    pub fn screen_view_clear_all(&self) -> Result<(), AgoraError> {
+        self.call_int("screenViewClearAll", "()I", &[])
     }
 
     pub fn try_recv(&self) -> Result<AgoraEvent, TryRecvError> {

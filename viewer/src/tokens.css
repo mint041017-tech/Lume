@@ -1,0 +1,423 @@
+/* ==========================================================================
+   Lume Design Tokens — Ink & Accent.
+   Surfaces and type stay neutral (ink / paper); a small, deliberate accent
+   palette is drawn from the Lume logo — mint, cyan, coral — and used only
+   where colour carries meaning (presence, speaking, success, warning,
+   danger, info). Light is the default; dark is opt-in via
+   html[data-theme="dark"].
+
+   Layers:
+     1. Base scales (type, radii, motion, layout, layering) — theme-agnostic.
+     2. Core semantic tokens — the only names new UI should ever use.
+     3. Legacy aliases — kept so existing components keep working.
+   ========================================================================== */
+
+:root {
+  /* Typography — 可爱风格艺术字体 (Baloo 2 + ZCOOL KuaiLe) */
+  --font-sans:
+    "Baloo 2 Variable", "ZCOOL KuaiLe", "MiSans VF", "MiSans", "PingFang SC",
+    "Hiragino Sans GB", "Microsoft YaHei UI", "Noto Sans SC", "Segoe UI", system-ui,
+    -apple-system, sans-serif;
+  --font-mono: var(--font-sans);
+  --font-display: "Baloo 2 Variable", "ZCOOL KuaiLe", "MiSans VF", "MiSans", "PingFang SC",
+    "Hiragino Sans GB", "Microsoft YaHei UI", "Noto Sans SC", "Segoe UI", system-ui,
+    -apple-system, sans-serif;
+
+  /* Logo-derived colours, softened so the interface stays calm. */
+  --candy-navy: #374254;
+  --candy-sky: #a9d3db;
+  --candy-sky-deep: #4c8a99;
+  --candy-mint: #b3dbd0;
+  --candy-mint-deep: #4b907f;
+  --candy-coral: #e6b4a4;
+  --candy-coral-deep: #b8735f;
+  --candy-ice: #e9f1f3;
+  /* Legacy alias names kept for older components */
+  --candy-pink: var(--candy-coral);
+  --candy-rose: var(--candy-coral-deep);
+  --candy-lilac: var(--candy-sky);
+  --candy-lemon: var(--candy-mint);
+  --candy-peach: var(--candy-coral);
+
+  --text-2xs: 11px;
+  --text-xs: 12px;
+  --text-sm: 13px;
+  --text-md: 14px;
+  --text-base: 14px;
+  --text-lg: 16px;
+  --text-xl: 19px;
+  --text-2xl: 24px;
+  --text-3xl: 30px;
+  --text-4xl: 40px;
+
+  /* Radii — a tighter, more precise scale */
+  --r-xs: 5px;
+  --r-sm: 7px;
+  --r-md: 9px;
+  --r-lg: 12px;
+  --r-xl: 16px;
+  --r-2xl: 20px;
+  --r-full: 999px;
+
+  /* Spacing (use for new layout work; existing px values remain valid) */
+  --space-1: 4px;
+  --space-2: 8px;
+  --space-3: 12px;
+  --space-4: 16px;
+  --space-5: 20px;
+  --space-6: 24px;
+  --space-8: 32px;
+
+  /* Motion */
+  --ease-out: cubic-bezier(0.22, 1, 0.36, 1);
+  --ease-in-out: cubic-bezier(0.65, 0, 0.35, 1);
+  --ease-spring: cubic-bezier(0.34, 1.45, 0.64, 1);
+  --dur-1: 110ms;
+  --dur-2: 170ms;
+  --dur-3: 260ms;
+
+  /* Layout */
+  --rail-w: 68px;
+  --sidebar-w: 260px;
+  --member-w: 272px;
+  --chrome-h: 36px;
+  --frame-inset: 0px;
+  --frame-radius: 0px;
+
+  /* Layering */
+  --z-chrome: 90;
+  --z-sidebar: 30;
+  --z-overlay: 200;
+  --z-dialog: 210;
+  --z-menu: 240;
+  --z-tooltip: 300;
+  --z-toast: 320;
+}
+
+/* --------------------------------------------------------------------------
+   Light theme — quiet paper, slate ink, one muted accent
+   -------------------------------------------------------------------------- */
+:root,
+html[data-theme="light"] {
+  color-scheme: light;
+
+  --bg: #f6f8fa;
+  --bg-deep: #eef1f4;
+  --bg-subtle: #fbfcfd;
+  --surface: #ffffff;
+  --surface-2: #f7f9fb;
+  --surface-3: #eef2f5;
+  --surface-4: #e4e9ee;
+  --surface-inset: #f2f5f7;
+  --surface-hover: rgba(47, 59, 74, 0.05);
+  --surface-active: rgba(47, 59, 74, 0.09);
+  --surface-selected: rgba(76, 138, 153, 0.12);
+  --surface-overlay: #ffffff;
+
+  --text: #2f3b4a;
+  --text-2: #5c6b7d;
+  --text-3: #8a97a6;
+  --text-inverse: #f7f9fb;
+  --text-on-accent: #ffffff;
+
+  --border: rgba(47, 59, 74, 0.14);
+  --border-strong: rgba(47, 59, 74, 0.26);
+  --border-subtle: rgba(47, 59, 74, 0.07);
+  --divider: rgba(47, 59, 74, 0.09);
+
+  /* A single muted accent; colour is reserved for meaning. */
+  --accent: #4c8a99;
+  --accent-hover: #3f7a88;
+  --accent-active: #356b77;
+  --accent-contrast: #ffffff;
+  --accent-soft: rgba(76, 138, 153, 0.1);
+  --accent-soft-strong: rgba(76, 138, 153, 0.18);
+  --accent-border: rgba(76, 138, 153, 0.3);
+  --accent-glow: rgba(76, 138, 153, 0.18);
+  --side-glow: color-mix(in srgb, var(--accent) 6%, transparent);
+
+  /* Status tones */
+  --ok: #3f8a76;
+  --ok-soft: rgba(63, 138, 118, 0.1);
+  --warn: #a8762f;
+  --warn-soft: rgba(168, 118, 47, 0.1);
+  --danger: #bf6050;
+  --danger-hover: #a84f40;
+  --danger-soft: rgba(191, 96, 80, 0.1);
+  --danger-border: rgba(191, 96, 80, 0.3);
+  --info: #4c8a99;
+  --info-soft: rgba(76, 138, 153, 0.1);
+  --gold: #a8873f;
+  --gold-soft: rgba(168, 135, 63, 0.1);
+
+  /* The rail follows the theme: an ice shelf in light, deep navy in dark. */
+  --rail: #eef2f5;
+  --rail-2: #f7f9fb;
+  --rail-hover: rgba(47, 59, 74, 0.05);
+  --rail-active: rgba(76, 138, 153, 0.12);
+  --rail-text: #2f3b4a;
+  --rail-muted: rgba(47, 59, 74, 0.5);
+  --rail-border: rgba(47, 59, 74, 0.08);
+  --rail-accent: #4c8a99;
+  --rail-shadow: none;
+
+  /* Window frame around the app card (desktop shell) */
+  --frame-bg: #eef2f5;
+  --frame-shadow: none;
+
+  /* Logo artwork: `*-color.png` ships the original brand artwork (ink wordmark,
+     mint/cyan sound bars, coral dot). Light theme shows it as-is; the mono
+     `*-light.png` variants stay for surfaces that need a single-ink mark. */
+  --logo-wordmark-filter: none;
+  --logo-tile-filter: none;
+  --logo-brand-filter: none;
+
+  --scrim: rgba(30, 42, 55, 0.38);
+  --scrim-soft: rgba(30, 42, 55, 0.18);
+  --glass: rgba(250, 251, 252, 0.88);
+  --glass-border: rgba(47, 59, 74, 0.1);
+
+  --shadow-xs: 0 1px 2px rgba(25, 35, 48, 0.05);
+  --shadow-sm: 0 1px 2px rgba(25, 35, 48, 0.05), 0 2px 6px -1px rgba(25, 35, 48, 0.08);
+  --shadow-md: 0 2px 4px rgba(25, 35, 48, 0.04), 0 10px 22px -10px rgba(25, 35, 48, 0.12);
+  --shadow-lg: 0 4px 12px rgba(25, 35, 48, 0.06), 0 22px 50px -20px rgba(25, 35, 48, 0.18);
+  --shadow-pop: 0 4px 10px rgba(25, 35, 48, 0.07), 0 14px 34px -14px rgba(25, 35, 48, 0.16);
+
+  --skeleton: linear-gradient(90deg, #edf1f4 25%, #f8fafb 50%, #edf1f4 75%);
+  --scrollbar: rgba(47, 59, 74, 0.2);
+  --scrollbar-hover: rgba(47, 59, 74, 0.35);
+  --selection: rgba(76, 138, 153, 0.2);
+  --focus-ring: 0 0 0 2px var(--surface), 0 0 0 4px rgba(76, 138, 153, 0.45);
+
+  --speak-ring: #4c8a99;
+  --speak-glow: rgba(76, 138, 153, 0.25);
+  --stage: #1d2633;
+  --stage-2: #293545;
+  --stage-text: #f5f8fb;
+  --stage-muted: rgba(245, 248, 251, 0.6);
+  --stage-border: rgba(255, 255, 255, 0.08);
+  --stage-speak: #9ac4cd;
+  --stage-speak-soft: rgba(154, 196, 205, 0.18);
+}
+
+/* --------------------------------------------------------------------------
+   Dark theme — quiet slate, soft type, muted accent
+   -------------------------------------------------------------------------- */
+html[data-theme="dark"] {
+  color-scheme: dark;
+
+  --bg: #1f252d;
+  --bg-deep: #181d24;
+  --bg-subtle: #252c35;
+  --surface: #2a313b;
+  --surface-2: #303842;
+  --surface-3: #39424e;
+  --surface-4: #454f5c;
+  --surface-inset: #242b34;
+  --surface-hover: rgba(255, 255, 255, 0.05);
+  --surface-active: rgba(255, 255, 255, 0.09);
+  --surface-selected: rgba(141, 182, 194, 0.14);
+  --surface-overlay: #2f3742;
+
+  --text: #eef1f4;
+  --text-2: #b6c0cb;
+  --text-3: #8793a2;
+  --text-inverse: #1f252d;
+  --text-on-accent: #ffffff;
+
+  --border: rgba(255, 255, 255, 0.1);
+  --border-strong: rgba(255, 255, 255, 0.22);
+  --border-subtle: rgba(255, 255, 255, 0.06);
+  --divider: rgba(255, 255, 255, 0.07);
+
+  --accent: #8db6c2;
+  --accent-hover: #a3c7d1;
+  --accent-active: #b8d5dd;
+  --accent-contrast: #1a242c;
+  --accent-soft: rgba(141, 182, 194, 0.12);
+  --accent-soft-strong: rgba(141, 182, 194, 0.22);
+  --accent-border: rgba(141, 182, 194, 0.35);
+  --accent-glow: rgba(141, 182, 194, 0.22);
+  --side-glow: rgba(141, 182, 194, 0.06);
+
+  --ok: #8cc4b3;
+  --ok-soft: rgba(140, 196, 179, 0.12);
+  --warn: #d4aa7c;
+  --warn-soft: rgba(212, 170, 124, 0.12);
+  --danger: #e39a8b;
+  --danger-hover: #ecac9f;
+  --danger-soft: rgba(227, 154, 139, 0.12);
+  --danger-border: rgba(227, 154, 139, 0.3);
+  --info: #8db6c2;
+  --info-soft: rgba(141, 182, 194, 0.12);
+  --gold: #c9ae7c;
+  --gold-soft: rgba(201, 174, 124, 0.12);
+
+  --rail: #1b2129;
+  --rail-2: #252c35;
+  --rail-hover: rgba(255, 255, 255, 0.05);
+  --rail-active: rgba(141, 182, 194, 0.14);
+  --rail-text: #eef1f4;
+  --rail-muted: rgba(238, 241, 244, 0.5);
+  --rail-border: rgba(255, 255, 255, 0.07);
+  --rail-accent: #8db6c2;
+  --rail-shadow: none;
+
+  --frame-bg: var(--bg);
+  --frame-shadow: none;
+
+  --logo-wordmark-filter: none;
+  --logo-tile-filter: none;
+  --logo-brand-filter: none;
+
+  --scrim: rgba(8, 12, 17, 0.72);
+  --scrim-soft: rgba(0, 0, 0, 0.4);
+  --glass: rgba(42, 49, 59, 0.88);
+  --glass-border: rgba(255, 255, 255, 0.09);
+
+  --shadow-xs: 0 1px 2px rgba(0, 0, 0, 0.4);
+  --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.4), 0 2px 6px -1px rgba(0, 0, 0, 0.45);
+  --shadow-md: 0 2px 4px rgba(0, 0, 0, 0.35), 0 12px 28px -10px rgba(0, 0, 0, 0.6);
+  --shadow-lg: 0 4px 12px rgba(0, 0, 0, 0.4), 0 28px 64px -20px rgba(0, 0, 0, 0.75);
+  --shadow-pop: 0 4px 10px rgba(0, 0, 0, 0.45), 0 18px 44px -14px rgba(0, 0, 0, 0.7);
+
+  --skeleton: linear-gradient(90deg, #1d2631 25%, #283342 50%, #1d2631 75%);
+  --scrollbar: rgba(238, 241, 244, 0.16);
+  --scrollbar-hover: rgba(238, 241, 244, 0.3);
+  --selection: rgba(141, 182, 194, 0.26);
+  --focus-ring: 0 0 0 2px var(--surface), 0 0 0 4px rgba(141, 182, 194, 0.45);
+
+  --speak-ring: #8db6c2;
+  --speak-glow: rgba(141, 182, 194, 0.25);
+  --stage: #161b22;
+  --stage-2: #1f262f;
+  --stage-text: #f5f8fb;
+  --stage-muted: rgba(245, 248, 251, 0.58);
+  --stage-border: rgba(255, 255, 255, 0.08);
+  --stage-speak: #8db6c2;
+  --stage-speak-soft: rgba(141, 182, 194, 0.2);
+}
+
+/* --------------------------------------------------------------------------
+   Semantic scale aliases — legacy naming kept only for compatibility.
+   New work should use the core tokens above (--bg / --surface / --text /
+   --accent / --border ...). Numeric accent/warn/bad/gold steps all resolve
+   to the monochrome system.
+   -------------------------------------------------------------------------- */
+:root,
+html[data-theme="light"] {
+  --paper: var(--bg);
+  --paper-2: var(--surface);
+  --paper-3: var(--surface-2);
+  --ink: var(--text);
+  --ink-2: var(--text-2);
+  --ink-3: var(--text-3);
+  --line: var(--border);
+  --line-strong: var(--border-strong);
+  --online: var(--ok);
+  --surface-sunken: var(--surface-inset);
+
+  --accent-50: rgba(128, 216, 232, 0.08);
+  --accent-100: rgba(128, 216, 232, 0.16);
+  --accent-300: rgba(128, 216, 232, 0.45);
+  --accent-400: #6b8194;
+  --accent-500: #4f6579;
+  --accent-600: var(--accent);
+  --accent-700: var(--accent-hover);
+  --accent-800: var(--accent-active);
+  --accent-strong: var(--accent);
+  --accent-fg: var(--accent-contrast);
+  --on-accent: var(--accent-contrast);
+
+  --gold-50: var(--surface-3);
+  --gold-500: #71717a;
+  --gold-700: #3f3f46;
+
+  --warn-50: var(--surface-3);
+  --warn-200: var(--border-strong);
+  --warn-400: #71717a;
+  --warn-500: var(--warn);
+  --warn-700: #3f3f46;
+  --warn-800: #27272a;
+  --warning: var(--warn);
+  --warning-soft: var(--warn-soft);
+  --warning-strong: #27272a;
+
+  --bad-50: #fdf0f0;
+  --bad-500: var(--danger);
+  --bad-700: #9b1c1c;
+
+  --shadow-1: var(--shadow-sm);
+  --shadow-2: var(--shadow-md);
+  --shadow-xl: 0 16px 40px -16px rgba(9, 9, 11, 0.24), 0 4px 12px rgba(9, 9, 11, 0.06);
+
+  --dur-fast: var(--dur-1);
+  --ease: var(--ease-out);
+
+  /* Extra semantic aliases used by newer UI work */
+  --accent-text: var(--accent);
+  --surface-1: var(--surface);
+  --text-strong: var(--text);
+  --text-soft: var(--text-2);
+  --text-muted: var(--text-3);
+  --text-faint: var(--text-3);
+  --border-base: var(--border);
+}
+
+html[data-theme="dark"] {
+  --paper: var(--bg);
+  --paper-2: var(--surface);
+  --paper-3: var(--surface-2);
+  --ink: var(--text);
+  --ink-2: var(--text-2);
+  --ink-3: var(--text-3);
+  --line: var(--border);
+  --line-strong: var(--border-strong);
+  --online: var(--ok);
+  --surface-sunken: var(--surface-inset);
+
+  --accent-50: rgba(128, 216, 232, 0.08);
+  --accent-100: rgba(128, 216, 232, 0.16);
+  --accent-300: rgba(128, 216, 232, 0.4);
+  --accent-400: #93a9bd;
+  --accent-500: #c2d4e3;
+  --accent-600: var(--accent);
+  --accent-700: var(--accent-hover);
+  --accent-800: var(--accent-active);
+  --accent-strong: var(--accent);
+  --accent-fg: var(--accent-contrast);
+  --on-accent: var(--accent-contrast);
+
+  --gold-50: rgba(250, 250, 250, 0.08);
+  --gold-500: #a1a1aa;
+  --gold-700: #d4d4d8;
+
+  --warn-50: rgba(250, 250, 250, 0.08);
+  --warn-200: rgba(250, 250, 250, 0.18);
+  --warn-400: #a1a1aa;
+  --warn-500: var(--warn);
+  --warn-700: #d4d4d8;
+  --warn-800: #e4e4e7;
+  --warning: var(--warn);
+  --warning-soft: var(--warn-soft);
+  --warning-strong: #e4e4e7;
+
+  --bad-50: rgba(248, 113, 113, 0.12);
+  --bad-500: var(--danger);
+  --bad-700: #fca5a5;
+
+  --shadow-1: var(--shadow-sm);
+  --shadow-2: var(--shadow-md);
+  --shadow-xl: 0 20px 50px -20px rgba(0, 0, 0, 0.8), 0 4px 12px rgba(0, 0, 0, 0.4);
+
+  --dur-fast: var(--dur-1);
+  --ease: var(--ease-out);
+
+  --accent-text: var(--accent);
+  --surface-1: var(--surface);
+  --text-strong: var(--text);
+  --text-soft: var(--text-2);
+  --text-muted: var(--text-3);
+  --text-faint: var(--text-3);
+  --border-base: var(--border);
+}

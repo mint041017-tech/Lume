@@ -1,0 +1,27 @@
+-- 取消登录/注册、群组、好友、私信、聊天等旧设计，删除全部旧表与数据。
+DROP TABLE IF EXISTS attachments;
+DROP TABLE IF EXISTS channels;
+DROP TABLE IF EXISTS dm_blocks;
+DROP TABLE IF EXISTS dm_messages;
+DROP TABLE IF EXISTS dm_reads;
+DROP TABLE IF EXISTS dm_reports;
+DROP TABLE IF EXISTS dm_thread_participants;
+DROP TABLE IF EXISTS dm_threads;
+DROP TABLE IF EXISTS dm_user_notices;
+DROP TABLE IF EXISTS friend_groups;
+DROP TABLE IF EXISTS friend_meta;
+DROP TABLE IF EXISTS friend_requests;
+DROP TABLE IF EXISTS friendships;
+DROP TABLE IF EXISTS group_bans;
+DROP TABLE IF EXISTS group_members;
+DROP TABLE IF EXISTS group_moderation_log;
+DROP TABLE IF EXISTS group_reports;
+DROP TABLE IF EXISTS groups;
+DROP TABLE IF EXISTS invite_links;
+DROP TABLE IF EXISTS messages;
+DROP TABLE IF EXISTS sessions;
+DROP TABLE IF EXISTS user_presence;
+DROP TABLE IF EXISTS users;
+DROP TABLE IF EXISTS voice_history;
+DROP TABLE IF EXISTS voice_invites;
+DROP TABLE IF EXISTS voice_sessions;

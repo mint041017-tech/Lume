@@ -1,0 +1,2 @@
+8d697dddcec33175ab838bf1b63c625a8c8803085e2ee4f2d87d189af4eab085  Lume-0.1.0-android-arm64.apk
+9f1bdf3574a8c5fe7723a656644d00d1d765bfbe525c7f60fca350a210287cca  Lume-0.1.0-win-x64-setup.exe

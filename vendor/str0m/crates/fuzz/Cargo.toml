@@ -1,0 +1,160 @@
+[package]
+name = "str0m-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+
+[dependencies.str0m]
+path = "../.."
+features = ["_internal_test_exports"]
+
+# Prevent this from interfering with workspaces
+[workspace]
+members = ["."]
+
+[profile.release]
+debug = 1
+
+[[bin]]
+name = "rtx_buffer"
+path = "fuzz_targets/rtx_buffer.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "rtp_header"
+path = "fuzz_targets/rtp_header.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "rtp_packet"
+path = "fuzz_targets/rtp_packet.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "sdp_offer"
+path = "fuzz_targets/sdp_offer.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "sdp_answer"
+path = "fuzz_targets/sdp_answer.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "depack"
+path = "fuzz_targets/depack.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "receive_register"
+path = "fuzz_targets/receive_register.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "receive"
+path = "fuzz_targets/receive.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "stun"
+path = "fuzz_targets/stun.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "rtcp"
+path = "fuzz_targets/rtcp.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "depack_direct"
+path = "fuzz_targets/depack_direct.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "red_decode"
+path = "fuzz_targets/red_decode.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "twcc"
+path = "fuzz_targets/twcc.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "srtp"
+path = "fuzz_targets/srtp.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "rtcp_feedback"
+path = "fuzz_targets/rtcp_feedback.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "rtp_receive"
+path = "fuzz_targets/rtp_receive.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "ice_agent"
+path = "fuzz_targets/ice_agent.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "candidate"
+path = "fuzz_targets/candidate.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "dcep"
+path = "fuzz_targets/dcep.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "sdp_accept_offer"
+path = "fuzz_targets/sdp_accept_offer.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "sdp_accept_answer"
+path = "fuzz_targets/sdp_accept_answer.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "dependency_descriptor"
+path = "fuzz_targets/dependency_descriptor.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "dependency_descriptor_api"
+path = "fuzz_targets/dependency_descriptor_api.rs"
+test = false
+doc = false

@@ -2,6 +2,15 @@ pub mod agora;
 pub mod api;
 mod commands;
 pub mod native;
+#[cfg(not(target_os = "android"))]
+pub mod p2p_share;
+#[cfg(target_os = "android")]
+#[path = "p2p_share_android.rs"]
+pub mod p2p_share;
+mod p2p_adaptive;
+pub mod screen_share;
+mod signaling;
+mod voice_extras;
 
 use commands::AppState;
 use std::sync::Arc;
@@ -10,7 +19,6 @@ use tauri::Manager;
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
-        .plugin(tauri_plugin_notification::init())
         .setup(|app| {
             if cfg!(debug_assertions) {
                 app.handle().plugin(
@@ -25,18 +33,22 @@ pub fn run() {
                 std::env::consts::OS,
                 std::env::consts::ARCH
             );
-            let session_path = app
+            let identity_path = app
                 .path()
                 .app_data_dir()
-                .ok()
-                .map(|dir| dir.join("session.json"));
+                .map(|dir| dir.join("identity.json"))
+                .unwrap_or_else(|_| std::path::PathBuf::from("lume-identity.json"));
             let api = api::ApiClient::new(api::resolve_base_url());
             log::info!("Lume API base: {}", api.base_url());
-            let state = AppState::new(api, session_path);
+            let screen = Arc::new(screen_share::ScreenShareManager::new(app.handle().clone()));
+            app.manage(Arc::clone(&screen));
+            let p2p = Arc::new(p2p_share::P2PShareManager::new(app.handle().clone()));
+            app.manage(p2p);
+            let state = AppState::new(api, identity_path, screen);
             let voice = state.voice_handle();
             app.manage(state);
-            commands::spawn_voice_monitor(app.handle().clone(), Arc::clone(&voice));
-            commands::spawn_voice_lease_monitor(app.handle().clone(), voice);
+            app.manage(voice_extras::VoiceExtrasState::new(app.handle().clone()));
+            commands::spawn_voice_monitor(app.handle().clone(), voice);
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -45,86 +57,65 @@ pub fn run() {
             commands::native_self_test,
             commands::api_base_url,
             commands::app_config,
-            commands::auth_register,
-            commands::auth_login,
-    commands::auth_logout,
-    commands::auth_delete_account,
-            commands::auth_restore,
-            commands::auth_profile,
-            commands::auth_update_profile,
-            commands::avatar_upload,
-            commands::avatar_delete,
-            commands::avatar_get,
-            commands::group_icon_upload,
-            commands::group_icon_delete,
-            commands::group_icon_get,
-            commands::auth_update_settings,
-            commands::presence_get,
-            commands::presence_update,
-            commands::presence_heartbeat,
-            commands::users_search,
-            commands::user_profile,
-            commands::friends_list,
-            commands::friend_request_create,
-            commands::friend_request_accept,
-            commands::friend_request_reject,
-            commands::friend_request_cancel,
-            commands::friend_delete,
-            commands::friend_rejection_delete,
-            commands::friend_update,
-            commands::friend_group_create,
-            commands::friend_group_update,
-            commands::friend_group_delete,
-            commands::dm_threads,
-    commands::channel_activity,
-    commands::invite_friend_to_voice,
-    commands::accept_voice_invite,
-    commands::decline_voice_invite,
-    commands::dm_messages,
-    commands::dm_send,
-    commands::dm_mark_read,
-    commands::dm_block_user,
-    commands::dm_unblock_user,
-    commands::dm_report_user,
-    commands::dm_notices,
-    commands::dm_notice_read,
-    commands::admin_dm_reports,
-    commands::admin_dm_report_resolve,
-            commands::dm_window_open,
-            commands::dm_window_peer,
-            commands::dm_window_pin,
-            commands::dm_window_close,
-            commands::groups_list,
-            commands::groups_create,
-            commands::group_set_retention,
-            commands::groups_search,
-            commands::group_detail,
-            commands::group_schedule_dissolve,
-            commands::group_cancel_dissolve,
-            commands::group_archive_export,
-            commands::channel_create,
-            commands::invite_create,
-            commands::invite_redeem,
-            commands::groups_join,
-            commands::groups_leave,
-            commands::groups_transfer,
-            commands::member_remove,
-            commands::member_set_role,
-            commands::member_mute,
-            commands::member_unmute,
-            commands::member_report,
-            commands::group_moderation,
-            commands::report_resolve,
-            commands::moderation_note,
-            commands::channel_rtc_token,
+            commands::identity_get,
+            commands::identity_set_name,
+            commands::room_create,
+            commands::room_get,
+            commands::ws_connect,
+            commands::ws_disconnect,
+            commands::room_ws_send,
+            commands::room_token,
             commands::voice_join,
             commands::voice_leave,
             commands::voice_set_muted,
+            commands::voice_set_mic_volume,
+            commands::voice_set_speaker_volume,
+            commands::voice_set_user_volume,
             commands::voice_current,
-            commands::background_notify_sync,
-            commands::chat_messages,
-            commands::chat_send_message,
-            commands::chat_download_attachment,
+            commands::voice_music_apps,
+            commands::voice_music_status,
+            commands::voice_music_start,
+            commands::voice_music_stop,
+            voice_extras::voice_prefs_get,
+            voice_extras::voice_prefs_set,
+            voice_extras::voice_prefs_clear,
+            voice_extras::voice_set_noise_suppression,
+            voice_extras::voice_audio_devices,
+            voice_extras::voice_audio_select,
+            voice_extras::voice_replay_record,
+            voice_extras::voice_replay_confirm,
+            voice_extras::voice_mic_test_start,
+            voice_extras::voice_mic_test_stop,
+            voice_extras::voice_recording_start,
+            voice_extras::voice_recording_stop,
+            voice_extras::voice_recording_status,
+            voice_extras::voice_recording_reveal,
+            voice_extras::voice_music_mode_set,
+            screen_share::screen_sources,
+            screen_share::screen_share_start,
+            screen_share::screen_share_stop,
+            screen_share::screen_share_state,
+            screen_share::screen_share_pause,
+            screen_share::screen_share_resume,
+            screen_share::screen_share_switch_source,
+            screen_share::screen_share_audio_suppress,
+            screen_share::screen_share_set_snapshot_allowed,
+            screen_share::screen_snapshot,
+            screen_share::screen_snapshot_reveal,
+            screen_share::screen_set_remote_quality,
+            screen_share::screen_metrics_get,
+            screen_share::screen_audio_apps,
+            screen_share::screen_view_sync,
+            screen_share::screen_view_clear,
+            screen_share::screen_view_orientation,
+            screen_share::screen_view_fullscreen,
+            screen_share::screen_view_pip,
+            p2p_share::p2p_sources,
+            p2p_share::p2p_preview,
+            p2p_share::p2p_share_start,
+            p2p_share::p2p_share_stop,
+            p2p_share::p2p_share_pause,
+            p2p_share::p2p_signal,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Lume");

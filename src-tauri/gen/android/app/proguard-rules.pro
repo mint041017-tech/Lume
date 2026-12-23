@@ -5,6 +5,11 @@
 # For more details, see
 #   http://developer.android.com/guide/developing/tools/proguard.html
 
+# JNI entry points called from Rust by exact class/method name, and classes
+# instantiated by the Android framework from manifest/intents. R8 must not
+# rename or strip them in release builds.
+-keep class com.lume.client.** { *; }
+
 # If your project uses WebView with JS, uncomment the following
 # and specify the fully qualified class name to the JavaScript interface
 # class:

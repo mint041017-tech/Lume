@@ -2,5 +2,6 @@
     <!-- Base application theme. -->
     <style name="Theme.lume" parent="Theme.Material3.DayNight.NoActionBar">
         <!-- Customize your theme here. -->
+        <item name="android:windowBackground">@drawable/launch_screen</item>
     </style>
 </resources>

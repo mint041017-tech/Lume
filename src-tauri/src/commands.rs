@@ -1,29 +1,32 @@
 // Tauri commands exposed to the Vue frontend.
 //
-// Only state and control messages cross this boundary — never media frames.
+// Lume 的核心只有三件事：房间（房间码，无账号）、语音（声网，双凭据自动切换）、
+// 屏幕分享（P2P 优先在 WebView 里用 WebRTC 完成，声网兜底走这里的 ScreenShareManager）。
+// 只有状态与控制消息穿过 Tauri IPC，媒体帧不经过 Vue / IPC。
 
+use std::collections::hash_map::RandomState;
 use std::fs;
+use std::hash::{BuildHasher, Hasher};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::TryRecvError;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use base64::Engine as _;
-use serde_json::Value;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use tauri::{AppHandle, Emitter, Manager, State};
 
-use crate::agora::{AgoraEngine, AgoraError, AgoraEvent, AgoraEventKind};
+use crate::agora::{AgoraEngine, AgoraEvent, AgoraEventKind};
 use crate::api::{
-    AdminDmReportsResponse, ApiClient, ApiError, AppConfig, AttachmentInput, AuthResponse,
-    AuthSettings, Channel, ChannelActivityResponse, ChatMessage, DownloadedAttachment,
-    DownloadedMedia, DmBlockResult, DmMessage, DmMessagePage, DmNotice, DmReadResult,
-    DmReportSubmitResult, DmResolveResult, DmThread, VoiceInvite, VoiceInviteAccepted,
-    DissolveResult, FriendGroup, FriendRequestEntry, FriendUpdateResult, FriendsResponse, Group,
-    GroupDetail, GroupModeration, Invite, JoinResult, ListMessagesQuery, MeResponse, MessagePage,
-    PresenceSettings, ReportCreated, RtcToken, SearchGroup, SearchUser, User, UserProfile,
+    ApiClient, ApiError, AppConfig, RoomCreated, RoomStatus, RoomToken,
 };
 use crate::native;
+use crate::screen_share::ScreenShareManager;
+use crate::signaling::{self, SignalHandle};
+
+#[cfg(target_os = "windows")]
+use piik_native::capture::{self, AudioCapture, TargetKind};
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -35,51 +38,61 @@ pub struct AppInfo {
     pub debug: bool,
 }
 
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ArchiveExportResult {
-    pub path: String,
-    pub file_count: usize,
-    pub attachment_count: usize,
-    pub failed_attachments: Vec<String>,
-}
-
+/// 本地身份（不是账号，不联网注册）：只用来区分同一房间里的成员、标识房间里的自己。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct StoredSession {
-    token: String,
-    user: User,
+pub struct LocalIdentity {
+    pub user_id: String,
+    pub name: String,
 }
 
 pub struct AppState {
     pub api: ApiClient,
-    session: Mutex<Option<StoredSession>>,
-    session_path: Option<PathBuf>,
+    identity_path: PathBuf,
     voice: Arc<Mutex<Option<VoiceSession>>>,
-    dm_peer: Mutex<Option<String>>,
+    pub(crate) screen: Arc<ScreenShareManager>,
+    signal: Mutex<Option<SignalHandle>>,
+    room_code: Mutex<Option<String>>,
 }
 
 pub(crate) struct VoiceSession {
-    engine: AgoraEngine,
-    channel_id: String,
-    group_id: String,
-    group_name: String,
+    engine: Arc<AgoraEngine>,
+    room_code: String,
+    app_id: String,
+    credential: String,
     channel_name: String,
     account: String,
     uid: Option<u32>,
     muted: bool,
     renewing: bool,
+    switching: bool,
     api: ApiClient,
-    auth_token: String,
     expires_at: i64,
-    lease_id: String,
+    music: Option<MusicSession>,
 }
+
+#[cfg(target_os = "windows")]
+struct MusicSession {
+    id: u64,
+    control: piik_native::capture::AudioControl,
+    label: String,
+    kind: String,
+    process_id: Option<u32>,
+    app_name: Option<String>,
+}
+
+#[cfg(not(target_os = "windows"))]
+struct MusicSession;
+
+#[cfg(target_os = "windows")]
+static NEXT_MUSIC_ID: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct VoiceJoinInfo {
-    pub channel_id: String,
-    pub group_id: String,
+    pub room_code: String,
+    pub app_id: String,
+    pub credential: String,
     pub channel_name: String,
     pub account: String,
     pub uid: Option<u32>,
@@ -89,31 +102,40 @@ pub struct VoiceJoinInfo {
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
-struct VoiceEventPayload {
-    kind: String,
-    code: i32,
-    reason: i32,
-    elapsed_ms: i32,
-    uid: u32,
-    channel: Option<String>,
-    user_account: Option<String>,
-    message: Option<String>,
-    channel_id: Option<String>,
-    expires_at: Option<i64>,
+pub struct VoiceMusicStatus {
+    pub active: bool,
+    pub kind: Option<String>,
+    pub label: Option<String>,
+    pub process_id: Option<u32>,
+    pub app_name: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VoiceEventPayload {
+    pub kind: String,
+    pub code: i32,
+    pub reason: i32,
+    pub elapsed_ms: i32,
+    pub uid: u32,
+    pub channel: Option<String>,
+    pub user_account: Option<String>,
+    pub message: Option<String>,
+    pub room_code: Option<String>,
+    pub expires_at: Option<i64>,
+    pub credential: Option<String>,
+    pub app_id: Option<String>,
 }
 
 impl AppState {
-    pub fn new(api: ApiClient, session_path: Option<PathBuf>) -> Self {
-        let session = session_path
-            .as_ref()
-            .and_then(|path| fs::read_to_string(path).ok())
-            .and_then(|text| serde_json::from_str::<StoredSession>(&text).ok());
+    pub fn new(api: ApiClient, identity_path: PathBuf, screen: Arc<ScreenShareManager>) -> Self {
         Self {
             api,
-            session: Mutex::new(session),
-            session_path,
+            identity_path,
             voice: Arc::new(Mutex::new(None)),
-            dm_peer: Mutex::new(None),
+            screen,
+            signal: Mutex::new(None),
+            room_code: Mutex::new(None),
         }
     }
 
@@ -121,102 +143,113 @@ impl AppState {
         Arc::clone(&self.voice)
     }
 
-    fn stop_voice(&self) {
-        let previous = self.voice.lock().ok().and_then(|mut guard| guard.take());
-        if let Some(session) = previous {
-            let _ = session.engine.leave();
-            notify_voice_left(session);
-        }
-    }
-
-    fn token(&self) -> Result<String, ApiError> {
-        self.session
+    /// Shared handle to the active media engine (if in voice) without holding
+    /// the voice-session lock across SDK calls.
+    pub(crate) fn active_engine(&self) -> Option<Arc<AgoraEngine>> {
+        self.voice
             .lock()
             .ok()
-            .and_then(|guard| guard.as_ref().map(|session| session.token.clone()))
-            .ok_or_else(|| ApiError::new("unauthorized", "请先登录"))
+            .and_then(|guard| guard.as_ref().map(|session| Arc::clone(&session.engine)))
     }
 
-    fn store_session(&self, auth: AuthResponse) {
-        let stored = StoredSession {
-            token: auth.token,
-            user: auth.user,
-        };
-        if let Some(path) = &self.session_path {
-            if let Some(parent) = path.parent() {
-                let _ = fs::create_dir_all(parent);
-            }
-            if let Ok(text) = serde_json::to_string(&stored) {
-                let _ = fs::write(path, text);
-            }
-        }
-        if let Ok(mut guard) = self.session.lock() {
-            *guard = Some(stored);
-        }
+    /// Current microphone-muted flag of the active voice session (if any).
+    pub(crate) fn voice_muted(&self) -> Option<bool> {
+        self.voice
+            .lock()
+            .ok()
+            .and_then(|guard| guard.as_ref().map(|session| session.muted))
     }
 
-    fn clear_session(&self) {
-        if let Some(path) = &self.session_path {
-            let _ = fs::remove_file(path);
-        }
-        if let Ok(mut guard) = self.session.lock() {
-            *guard = None;
-        }
+    /// Agora-assigned local uid of the active voice session (if joined).
+    pub(crate) fn voice_uid(&self) -> Option<u32> {
+        self.voice
+            .lock()
+            .ok()
+            .and_then(|guard| guard.as_ref().and_then(|session| session.uid))
     }
 
-    fn store_user(&self, user: &User) {
-        let mut snapshot: Option<StoredSession> = None;
-        if let Ok(mut guard) = self.session.lock() {
+    /// Reflect a native-side mute change (Android call state) in the session
+    /// flag so UI state stays consistent.
+    pub(crate) fn mark_voice_muted(&self, muted: bool) {
+        if let Ok(mut guard) = self.voice.lock() {
             if let Some(session) = guard.as_mut() {
-                session.user = user.clone();
-                snapshot = Some(session.clone());
-            }
-        }
-        if let (Some(path), Some(session)) = (&self.session_path, snapshot) {
-            if let Ok(text) = serde_json::to_string(&session) {
-                let _ = fs::write(path, text);
+                session.muted = muted;
             }
         }
     }
 
-    async fn with_token<T, F, Fut>(&self, call: F) -> Result<T, ApiError>
-    where
-        F: FnOnce(ApiClient, String) -> Fut,
-        Fut: std::future::Future<Output = Result<T, ApiError>>,
-    {
-        let token = self.token()?;
-        match call(self.api.clone(), token).await {
-            Err(error) if error.code == "unauthorized" => {
-                self.clear_session();
-                self.stop_voice();
-                Err(error)
-            }
-            other => other,
+    fn stop_voice(&self) {
+        let previous = self.voice.lock().ok().and_then(|mut guard| guard.take());
+        if let Some(mut session) = previous {
+            stop_session_music(&session.engine, &mut session.music);
+            let _ = session.engine.leave();
         }
+        self.screen.reset();
+    }
+
+    fn load_identity(&self) -> LocalIdentity {
+        if let Ok(text) = fs::read_to_string(&self.identity_path) {
+            if let Ok(identity) = serde_json::from_str::<LocalIdentity>(&text) {
+                if !identity.user_id.trim().is_empty() {
+                    let mut identity = identity;
+                    if identity.name.trim().is_empty() {
+                        identity.name = default_name(&identity.user_id);
+                    }
+                    return identity;
+                }
+            }
+        }
+        let identity = LocalIdentity {
+            user_id: generate_user_id(),
+            name: String::new(),
+        };
+        let mut identity = identity;
+        identity.name = default_name(&identity.user_id);
+        let _ = self.save_identity(&identity);
+        identity
+    }
+
+    fn save_identity(&self, identity: &LocalIdentity) -> Result<(), ApiError> {
+        if let Some(parent) = self.identity_path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        let text = serde_json::to_string_pretty(identity)
+            .map_err(|error| ApiError::new("identity_encode", error.to_string()))?;
+        fs::write(&self.identity_path, text)
+            .map_err(|error| ApiError::new("identity_save", format!("保存本地身份失败：{error}")))
     }
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct RegisterInput {
-    pub username: String,
-    pub password: String,
-    pub display_name: String,
+fn default_name(user_id: &str) -> String {
+    let suffix: String = user_id
+        .chars()
+        .rev()
+        .take(4)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect();
+    format!("用户{}", suffix.to_uppercase())
 }
 
-#[derive(Debug, Deserialize)]
-pub struct LoginInput {
-    pub username: String,
-    pub password: String,
+fn generate_user_id() -> String {
+    let mut out = String::from("u");
+    for round in 0..2u64 {
+        let mut hasher = RandomState::new().build_hasher();
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0);
+        hasher.write_u64(nanos.wrapping_mul(round + 1));
+        hasher.write_u32(std::process::id());
+        out.push_str(&format!("{:016x}", hasher.finish()));
+    }
+    out.truncate(17);
+    out
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct CreateGroupInput {
-    pub name: String,
-    pub description: String,
-    pub visibility: String,
-    pub retention_days: Option<i64>,
+fn ready_ok() -> Value {
+    serde_json::json!({ "ok": true })
 }
 
 #[tauri::command]
@@ -231,13 +264,13 @@ pub fn app_info() -> AppInfo {
 }
 
 #[tauri::command]
-pub fn native_info() -> Result<native::NativeInfo, String> {
-    native::info().map_err(|error| error.to_string())
+pub fn native_info() -> Result<native::NativeInfo, ApiError> {
+    native::info().map_err(|error| ApiError::new("native", error.to_string()))
 }
 
 #[tauri::command]
-pub fn native_self_test() -> Result<native::NativeSelfTest, String> {
-    native::self_test().map_err(|error| error.to_string())
+pub fn native_self_test() -> Result<native::NativeSelfTest, ApiError> {
+    native::self_test().map_err(|error| ApiError::new("native", error.to_string()))
 }
 
 #[tauri::command]
@@ -247,1038 +280,119 @@ pub fn api_base_url(state: State<'_, AppState>) -> String {
 
 #[tauri::command]
 pub async fn app_config(state: State<'_, AppState>) -> Result<AppConfig, ApiError> {
-    state.api.get_config().await
+    state.api.config().await
 }
 
 #[tauri::command]
-pub async fn auth_register(
+pub fn identity_get(state: State<'_, AppState>) -> LocalIdentity {
+    state.load_identity()
+}
+
+#[tauri::command]
+pub fn identity_set_name(
     state: State<'_, AppState>,
-    input: RegisterInput,
-) -> Result<User, ApiError> {
-    let auth = state
-        .api
-        .register(&input.username, &input.password, &input.display_name)
-        .await?;
-    let user = auth.user.clone();
-    state.store_session(auth);
-    Ok(user)
-}
-
-#[tauri::command]
-pub async fn auth_login(state: State<'_, AppState>, input: LoginInput) -> Result<User, ApiError> {
-    let auth = state.api.login(&input.username, &input.password).await?;
-    let user = auth.user.clone();
-    state.store_session(auth);
-    Ok(user)
-}
-
-#[tauri::command]
-pub async fn auth_logout(state: State<'_, AppState>) -> Result<(), ApiError> {
-    state.stop_voice();
-    if let Ok(token) = state.token() {
-        let _ = state.api.logout(&token).await;
+    name: String,
+) -> Result<LocalIdentity, ApiError> {
+    let name = name.trim();
+    if name.is_empty() {
+        return Err(ApiError::new("invalid_name", "昵称不能为空"));
     }
-    state.clear_session();
+    if name.chars().count() > 32 {
+        return Err(ApiError::new("invalid_name", "昵称不能超过 32 个字符"));
+    }
+    let mut identity = state.load_identity();
+    identity.name = name.to_owned();
+    state.save_identity(&identity)?;
+    Ok(identity)
+}
+
+#[tauri::command]
+pub async fn room_create(state: State<'_, AppState>, code: String) -> Result<RoomCreated, ApiError> {
+    state.api.create_room(code.trim()).await
+}
+
+#[tauri::command]
+pub async fn room_get(state: State<'_, AppState>, code: String) -> Result<RoomStatus, ApiError> {
+    state.api.get_room(code.trim()).await
+}
+
+#[tauri::command]
+pub fn ws_connect(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    code: String,
+    user_id: String,
+    name: String,
+    role: String,
+) -> Result<(), ApiError> {
+    let code = code.trim().to_owned();
+    if code.is_empty() || user_id.trim().is_empty() {
+        return Err(ApiError::new("invalid_argument", "缺少房间码或用户标识"));
+    }
+    let role = if role == "viewer" { "viewer" } else { "app" };
+    if let Ok(mut guard) = state.signal.lock() {
+        if let Some(previous) = guard.take() {
+            previous.close();
+        }
+        let handle = signaling::connect(
+            app,
+            state.api.base_url().to_owned(),
+            code.clone(),
+            user_id,
+            name,
+            role.to_owned(),
+        );
+        *guard = Some(handle);
+    }
+    if let Ok(mut room) = state.room_code.lock() {
+        *room = Some(code);
+    }
     Ok(())
 }
 
 #[tauri::command]
-pub async fn auth_delete_account(
-    state: State<'_, AppState>,
-    password: String,
-) -> Result<(), ApiError> {
-    let token = state.token()?;
-    let result = state.api.delete_account(&token, &password).await;
-    match result {
-        Ok(()) => {
-            state.stop_voice();
-            state.clear_session();
-            Ok(())
-        }
-        Err(error) if error.code == "unauthorized" => {
-            state.stop_voice();
-            state.clear_session();
-            Err(error)
-        }
-        Err(error) => Err(error),
-    }
-}
-
-#[tauri::command]
-pub async fn auth_restore(state: State<'_, AppState>) -> Result<Option<User>, ApiError> {
-    let Ok(token) = state.token() else {
-        return Ok(None);
-    };
-    match state.api.me(&token).await {
-        Ok(me) => {
-            state.store_user(&me.user);
-            Ok(Some(me.user))
-        }
-        Err(error) if error.code == "unauthorized" => {
-            state.clear_session();
-            Ok(None)
-        }
-        Err(error) => Err(error),
-    }
-}
-
-#[tauri::command]
-pub async fn auth_profile(state: State<'_, AppState>) -> Result<MeResponse, ApiError> {
-    let me = state
-        .with_token(|api, token| async move { api.me(&token).await })
-        .await?;
-    state.store_user(&me.user);
-    Ok(me)
-}
-
-#[tauri::command]
-pub async fn auth_update_profile(
-    state: State<'_, AppState>,
-    display_name: Option<String>,
-    bio: Option<String>,
-) -> Result<MeResponse, ApiError> {
-    let me = state
-        .with_token(|api, token| async move {
-            api.update_profile(&token, display_name.as_deref(), bio.as_deref())
-                .await
-        })
-        .await?;
-    state.store_user(&me.user);
-    Ok(me)
-}
-
-#[tauri::command]
-pub async fn avatar_upload(
-    state: State<'_, AppState>,
-    content_type: Option<String>,
-    data_base64: String,
-) -> Result<MeResponse, ApiError> {
-    let me = state
-        .with_token(|api, token| async move {
-            api.upload_avatar(&token, content_type.as_deref(), &data_base64)
-                .await
-        })
-        .await?;
-    state.store_user(&me.user);
-    Ok(me)
-}
-
-#[tauri::command]
-pub async fn avatar_delete(state: State<'_, AppState>) -> Result<MeResponse, ApiError> {
-    let me = state
-        .with_token(|api, token| async move { api.delete_avatar(&token).await })
-        .await?;
-    state.store_user(&me.user);
-    Ok(me)
-}
-
-#[tauri::command]
-pub async fn avatar_get(
-    state: State<'_, AppState>,
-    user_id: String,
-) -> Result<DownloadedMedia, ApiError> {
-    state
-        .with_token(|api, token| async move { api.get_user_avatar(&token, &user_id).await })
-        .await
-}
-
-#[tauri::command]
-pub async fn group_icon_upload(
-    state: State<'_, AppState>,
-    group_id: String,
-    content_type: Option<String>,
-    data_base64: String,
-) -> Result<GroupDetail, ApiError> {
-    state
-        .with_token(|api, token| async move {
-            api.upload_group_icon(
-                &token,
-                &group_id,
-                content_type.as_deref(),
-                &data_base64,
-            )
-            .await
-        })
-        .await
-}
-
-#[tauri::command]
-pub async fn group_icon_delete(
-    state: State<'_, AppState>,
-    group_id: String,
-) -> Result<GroupDetail, ApiError> {
-    state
-        .with_token(|api, token| async move { api.delete_group_icon(&token, &group_id).await })
-        .await
-}
-
-#[tauri::command]
-pub async fn group_icon_get(
-    state: State<'_, AppState>,
-    group_id: String,
-) -> Result<DownloadedMedia, ApiError> {
-    state
-        .with_token(|api, token| async move { api.get_group_icon(&token, &group_id).await })
-        .await
-}
-
-#[tauri::command]
-pub async fn auth_update_settings(
-    state: State<'_, AppState>,
-    allow_stranger_dm: Option<bool>,
-    friend_request_policy: Option<String>,
-) -> Result<AuthSettings, ApiError> {
-    state
-        .with_token(|api, token| async move {
-            api.update_settings(
-                &token,
-                allow_stranger_dm,
-                friend_request_policy.as_deref(),
-            )
-            .await
-        })
-        .await
-}
-
-#[tauri::command]
-pub async fn presence_get(state: State<'_, AppState>) -> Result<PresenceSettings, ApiError> {
-    state
-        .with_token(|api, token| async move { api.get_presence(&token).await })
-        .await
-}
-
-#[tauri::command]
-pub async fn presence_update(
-    state: State<'_, AppState>,
-    status: Option<String>,
-    voice_visible: Option<bool>,
-) -> Result<PresenceSettings, ApiError> {
-    state
-        .with_token(|api, token| async move {
-            api.update_presence(&token, status.as_deref(), voice_visible, true)
-                .await
-        })
-        .await
-}
-
-#[tauri::command]
-pub async fn presence_heartbeat(state: State<'_, AppState>) -> Result<PresenceSettings, ApiError> {
-    state
-        .with_token(|api, token| async move {
-            api.update_presence(&token, None, None, true).await
-        })
-        .await
-}
-
-#[tauri::command]
-pub async fn users_search(
-    state: State<'_, AppState>,
-    query: String,
-) -> Result<Vec<SearchUser>, ApiError> {
-    state
-        .with_token(|api, token| async move { api.search_users(&token, &query).await })
-        .await
-}
-
-#[tauri::command]
-pub async fn user_profile(
-    state: State<'_, AppState>,
-    user_id: String,
-) -> Result<UserProfile, ApiError> {
-    state
-        .with_token(|api, token| async move { api.get_user(&token, &user_id).await })
-        .await
-}
-
-#[tauri::command]
-pub async fn friends_list(state: State<'_, AppState>) -> Result<FriendsResponse, ApiError> {
-    state
-        .with_token(|api, token| async move { api.list_friends(&token).await })
-        .await
-}
-
-#[tauri::command]
-pub async fn friend_request_create(
-    state: State<'_, AppState>,
-    user_id: String,
-) -> Result<FriendRequestEntry, ApiError> {
-    state
-        .with_token(|api, token| async move { api.create_friend_request(&token, &user_id).await })
-        .await
-}
-
-#[tauri::command]
-pub async fn friend_request_accept(
-    state: State<'_, AppState>,
-    request_id: String,
-) -> Result<(), ApiError> {
-    state
-        .with_token(|api, token| async move {
-            api.accept_friend_request(&token, &request_id).await
-        })
-        .await
-}
-
-#[tauri::command]
-pub async fn friend_request_reject(
-    state: State<'_, AppState>,
-    request_id: String,
-) -> Result<(), ApiError> {
-    state
-        .with_token(|api, token| async move {
-            api.reject_friend_request(&token, &request_id).await
-        })
-        .await
-}
-
-#[tauri::command]
-pub async fn friend_request_cancel(
-    state: State<'_, AppState>,
-    request_id: String,
-) -> Result<(), ApiError> {
-    state
-        .with_token(|api, token| async move {
-            api.cancel_friend_request(&token, &request_id).await
-        })
-        .await
-}
-
-#[tauri::command]
-pub async fn friend_delete(state: State<'_, AppState>, friend_id: String) -> Result<(), ApiError> {
-    state
-        .with_token(|api, token| async move { api.delete_friend(&token, &friend_id).await })
-        .await
-}
-
-#[tauri::command]
-pub async fn friend_rejection_delete(
-    state: State<'_, AppState>,
-    applicant_id: String,
-) -> Result<(), ApiError> {
-    state
-        .with_token(|api, token| async move { api.delete_rejection(&token, &applicant_id).await })
-        .await
-}
-
-#[tauri::command]
-pub async fn friend_update(
-    state: State<'_, AppState>,
-    friend_id: String,
-    remark: Option<String>,
-    group_id: Option<String>,
-) -> Result<FriendUpdateResult, ApiError> {
-    let remark = remark.map(|value| {
-        let trimmed = value.trim();
-        if trimmed.is_empty() {
-            None
-        } else {
-            Some(trimmed.to_owned())
-        }
-    });
-    let group = group_id.map(|value| {
-        if value.trim().is_empty() {
-            None
-        } else {
-            Some(value)
-        }
-    });
-    state
-        .with_token(|api, token| async move {
-            api.update_friend(
-                &token,
-                &friend_id,
-                remark.as_ref().map(|value| value.as_deref()),
-                group.as_ref().map(|value| value.as_deref()),
-            )
-            .await
-        })
-        .await
-}
-
-#[tauri::command]
-pub async fn friend_group_create(
-    state: State<'_, AppState>,
-    name: String,
-) -> Result<FriendGroup, ApiError> {
-    state
-        .with_token(|api, token| async move { api.create_friend_group(&token, &name).await })
-        .await
-}
-
-#[tauri::command]
-pub async fn friend_group_update(
-    state: State<'_, AppState>,
-    group_id: String,
-    name: String,
-) -> Result<(), ApiError> {
-    state
-        .with_token(|api, token| async move {
-            api.update_friend_group(&token, &group_id, &name).await
-        })
-        .await
-}
-
-#[tauri::command]
-pub async fn friend_group_delete(
-    state: State<'_, AppState>,
-    group_id: String,
-) -> Result<(), ApiError> {
-    state
-        .with_token(|api, token| async move { api.delete_friend_group(&token, &group_id).await })
-        .await
-}
-
-#[tauri::command]
-pub async fn dm_threads(state: State<'_, AppState>) -> Result<Vec<DmThread>, ApiError> {
-    state
-        .with_token(|api, token| async move { api.list_dms(&token).await })
-        .await
-}
-
-#[tauri::command]
-pub async fn channel_activity(
-    state: State<'_, AppState>,
-    since: Option<i64>,
-) -> Result<ChannelActivityResponse, ApiError> {
-    state
-        .with_token(|api, token| async move { api.channel_activity(&token, since).await })
-        .await
-}
-
-#[tauri::command]
-pub async fn invite_friend_to_voice(
-    state: State<'_, AppState>,
-    friend_id: String,
-    channel_id: String,
-) -> Result<VoiceInvite, ApiError> {
-    state
-        .with_token(|api, token| async move {
-            api.invite_friend_to_voice(&token, &friend_id, &channel_id)
-                .await
-        })
-        .await
-}
-
-#[tauri::command]
-pub async fn accept_voice_invite(
-    state: State<'_, AppState>,
-    invite_id: String,
-) -> Result<VoiceInviteAccepted, ApiError> {
-    state
-        .with_token(|api, token| async move { api.accept_voice_invite(&token, &invite_id).await })
-        .await
-}
-
-#[tauri::command]
-pub async fn decline_voice_invite(
-    state: State<'_, AppState>,
-    invite_id: String,
-) -> Result<(), ApiError> {
-    state
-        .with_token(|api, token| async move { api.decline_voice_invite(&token, &invite_id).await })
-        .await
-}
-
-#[tauri::command]
-pub async fn dm_messages(
-    state: State<'_, AppState>,
-    peer_id: String,
-    before: Option<String>,
-    after: Option<String>,
-    limit: Option<i64>,
-) -> Result<DmMessagePage, ApiError> {
-    state
-        .with_token(|api, token| async move {
-            api.list_dm_messages(
-                &token,
-                &peer_id,
-                before.as_deref(),
-                after.as_deref(),
-                limit,
-            )
-            .await
-        })
-        .await
-}
-
-#[tauri::command]
-pub async fn dm_send(
-    state: State<'_, AppState>,
-    peer_id: String,
-    content: String,
-) -> Result<DmMessage, ApiError> {
-    state
-        .with_token(|api, token| async move {
-            api.send_dm_message(&token, &peer_id, &content).await
-        })
-        .await
-}
-
-#[tauri::command]
-pub async fn dm_mark_read(
-    state: State<'_, AppState>,
-    peer_id: String,
-) -> Result<DmReadResult, ApiError> {
-    state
-        .with_token(|api, token| async move { api.mark_dm_read(&token, &peer_id).await })
-        .await
-}
-
-#[tauri::command]
-pub async fn dm_block_user(
-    state: State<'_, AppState>,
-    peer_id: String,
-) -> Result<DmBlockResult, ApiError> {
-    state
-        .with_token(|api, token| async move { api.block_dm_user(&token, &peer_id).await })
-        .await
-}
-
-#[tauri::command]
-pub async fn dm_unblock_user(
-    state: State<'_, AppState>,
-    peer_id: String,
-) -> Result<DmBlockResult, ApiError> {
-    state
-        .with_token(|api, token| async move { api.unblock_dm_user(&token, &peer_id).await })
-        .await
-}
-
-#[tauri::command]
-pub async fn dm_report_user(
-    state: State<'_, AppState>,
-    peer_id: String,
-    category: String,
-    note: String,
-    message_id: Option<String>,
-) -> Result<DmReportSubmitResult, ApiError> {
-    state
-        .with_token(|api, token| async move {
-            api.report_dm_user(&token, &peer_id, &category, &note, message_id.as_deref())
-                .await
-        })
-        .await
-}
-
-#[tauri::command]
-pub async fn dm_notices(state: State<'_, AppState>) -> Result<Vec<DmNotice>, ApiError> {
-    state
-        .with_token(|api, token| async move { api.list_dm_notices(&token).await })
-        .await
-}
-
-#[tauri::command]
-pub async fn dm_notice_read(
-    state: State<'_, AppState>,
-    notice_id: String,
-) -> Result<(), ApiError> {
-    state
-        .with_token(|api, token| async move { api.read_dm_notice(&token, &notice_id).await })
-        .await
-}
-
-#[tauri::command]
-pub async fn admin_dm_reports(
-    state: State<'_, AppState>,
-) -> Result<AdminDmReportsResponse, ApiError> {
-    state
-        .with_token(|api, token| async move { api.admin_dm_reports(&token).await })
-        .await
-}
-
-#[tauri::command]
-pub async fn admin_dm_report_resolve(
-    state: State<'_, AppState>,
-    report_id: String,
-    decision: String,
-    duration_seconds: Option<i64>,
-    note: String,
-) -> Result<DmResolveResult, ApiError> {
-    state
-        .with_token(|api, token| async move {
-            api.resolve_dm_report(&token, &report_id, &decision, duration_seconds, &note)
-                .await
-        })
-        .await
-}
-
-#[tauri::command]
-pub async fn groups_list(state: State<'_, AppState>) -> Result<Vec<Group>, ApiError> {
-    state
-        .with_token(|api, token| async move { api.list_groups(&token).await })
-        .await
-}
-
-#[tauri::command]
-pub async fn groups_create(
-    state: State<'_, AppState>,
-    input: CreateGroupInput,
-) -> Result<Group, ApiError> {
-    state
-        .with_token(|api, token| async move {
-            api.create_group(
-                &token,
-                &input.name,
-                &input.description,
-                &input.visibility,
-                input.retention_days,
-            )
-            .await
-        })
-        .await
-}
-
-#[tauri::command]
-pub async fn group_set_retention(
-    state: State<'_, AppState>,
-    group_id: String,
-    retention_days: Option<i64>,
-) -> Result<Group, ApiError> {
-    state
-        .with_token(|api, token| async move {
-            api.set_group_retention(&token, &group_id, retention_days)
-                .await
-        })
-        .await
-}
-
-#[tauri::command]
-pub async fn chat_messages(
-    state: State<'_, AppState>,
-    channel_id: String,
-    query: Option<ListMessagesQuery>,
-) -> Result<MessagePage, ApiError> {
-    let query = query.unwrap_or_default();
-    state
-        .with_token(|api, token| async move { api.list_messages(&token, &channel_id, &query).await })
-        .await
-}
-
-#[tauri::command]
-pub async fn chat_send_message(
-    state: State<'_, AppState>,
-    channel_id: String,
-    content: String,
-    reply_to_id: Option<String>,
-    attachments: Vec<AttachmentInput>,
-) -> Result<ChatMessage, ApiError> {
-    state
-        .with_token(|api, token| async move {
-            api.send_chat_message(
-                &token,
-                &channel_id,
-                &content,
-                reply_to_id.as_deref(),
-                &attachments,
-            )
-            .await
-        })
-        .await
-}
-
-#[tauri::command]
-pub async fn chat_download_attachment(
-    state: State<'_, AppState>,
-    attachment_id: String,
-    file_name: String,
-) -> Result<DownloadedAttachment, ApiError> {
-    state
-        .with_token(|api, token| async move {
-            api.download_attachment(&token, &attachment_id, &file_name)
-                .await
-        })
-        .await
-}
-
-#[tauri::command]
-pub async fn groups_search(
-    state: State<'_, AppState>,
-    query: String,
-) -> Result<Vec<SearchGroup>, ApiError> {
-    state
-        .with_token(|api, token| async move { api.search_groups(&token, &query).await })
-        .await
-}
-
-#[tauri::command]
-pub async fn group_detail(
-    state: State<'_, AppState>,
-    group_id: String,
-) -> Result<GroupDetail, ApiError> {
-    state
-        .with_token(|api, token| async move { api.get_group(&token, &group_id).await })
-        .await
-}
-
-#[tauri::command]
-pub async fn group_schedule_dissolve(
-    state: State<'_, AppState>,
-    group_id: String,
-    duration_seconds: i64,
-) -> Result<DissolveResult, ApiError> {
-    state
-        .with_token(|api, token| async move {
-            api.schedule_dissolution(&token, &group_id, duration_seconds)
-                .await
-        })
-        .await
-}
-
-#[tauri::command]
-pub async fn group_cancel_dissolve(
-    state: State<'_, AppState>,
-    group_id: String,
-) -> Result<DissolveResult, ApiError> {
-    state
-        .with_token(|api, token| async move { api.cancel_dissolution(&token, &group_id).await })
-        .await
-}
-
-fn sanitize_archive_file_name(raw: &str, fallback: &str) -> String {
-    let cleaned: String = raw
-        .chars()
-        .filter(|ch| !ch.is_control() && !matches!(ch, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|'))
-        .take(80)
-        .collect();
-    let trimmed = cleaned.trim().trim_matches('.').trim();
-    if trimmed.is_empty() {
-        fallback.to_string()
-    } else {
-        trimmed.to_string()
-    }
-}
-
-#[tauri::command]
-pub async fn group_archive_export(
-    app: AppHandle,
-    state: State<'_, AppState>,
-    group_id: String,
-) -> Result<ArchiveExportResult, ApiError> {
-    let token = state.token()?;
-    let mut archive = state.api.export_group_archive(&token, &group_id).await?;
-    let group_name = archive
-        .pointer("/group/name")
-        .and_then(Value::as_str)
-        .unwrap_or("group");
-    let base_dir = app
-        .path()
-        .download_dir()
-        .or_else(|_| app.path().app_data_dir())
-        .map_err(|_| ApiError::new("archive_io_error", "无法确定归档保存目录"))?;
-    let millis = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis())
-        .unwrap_or(0);
-    let folder = format!(
-        "Lume-Archive-{}-{}",
-        sanitize_archive_file_name(group_name, "group"),
-        millis
-    );
-    let root = base_dir.join(folder);
-    let attachments_dir = root.join("attachments");
-    fs::create_dir_all(&attachments_dir)
-        .map_err(|e| ApiError::new("archive_io_error", format!("无法创建归档目录：{e}")))?;
-
-    let mut pending: Vec<(usize, usize, String, String)> = Vec::new();
-    if let Some(messages) = archive.get("messages").and_then(Value::as_array) {
-        for (message_index, message) in messages.iter().enumerate() {
-            if let Some(attachments) = message.get("attachments").and_then(Value::as_array) {
-                for (attachment_index, attachment) in attachments.iter().enumerate() {
-                    let Some(id) = attachment.get("id").and_then(Value::as_str) else {
-                        continue;
-                    };
-                    let file_name = attachment
-                        .get("fileName")
-                        .and_then(Value::as_str)
-                        .unwrap_or("attachment");
-                    pending.push((
-                        message_index,
-                        attachment_index,
-                        id.to_string(),
-                        file_name.to_string(),
-                    ));
-                }
-            }
+pub fn ws_disconnect(state: State<'_, AppState>) {
+    if let Ok(mut guard) = state.signal.lock() {
+        if let Some(handle) = guard.take() {
+            handle.close();
         }
     }
-
-    let attachment_count = pending.len();
-    let mut file_count = 0usize;
-    let mut failed_attachments: Vec<String> = Vec::new();
-    for (message_index, attachment_index, id, file_name) in pending {
-        let id_part: String = id
-            .chars()
-            .filter(|ch| ch.is_ascii_alphanumeric() || *ch == '-' || *ch == '_')
-            .collect();
-        let safe_name = sanitize_archive_file_name(&file_name, "attachment");
-        let disk_name = format!("{}-{}", id_part, safe_name);
-        let downloaded = match state.api.download_attachment(&token, &id, &file_name).await {
-            Ok(value) => value,
-            Err(err) => {
-                failed_attachments.push(format!("{}（{}）", file_name, err.message));
-                continue;
-            }
-        };
-        let bytes = match base64::engine::general_purpose::STANDARD
-            .decode(downloaded.data_base64.trim())
-        {
-            Ok(bytes) => bytes,
-            Err(_) => {
-                failed_attachments.push(format!("{}（附件数据无效）", file_name));
-                continue;
-            }
-        };
-        if let Err(err) = fs::write(attachments_dir.join(&disk_name), &bytes) {
-            failed_attachments.push(format!("{}（写入失败：{}）", file_name, err));
-            continue;
-        }
-        if let Some(slot) =
-            archive.pointer_mut(&format!("/messages/{}/attachments/{}", message_index, attachment_index))
-        {
-            if let Some(object) = slot.as_object_mut() {
-                object.insert(
-                    "localPath".to_string(),
-                    Value::String(format!("attachments/{}", disk_name)),
-                );
-            }
-        }
-        file_count += 1;
-    }
-
-    let manifest = serde_json::to_string_pretty(&archive)
-        .map_err(|e| ApiError::new("archive_io_error", format!("归档序列化失败：{e}")))?;
-    fs::write(root.join("lume-group-archive.json"), manifest)
-        .map_err(|e| ApiError::new("archive_io_error", format!("无法写入归档文件：{e}")))?;
-
-    Ok(ArchiveExportResult {
-        path: root.to_string_lossy().to_string(),
-        file_count,
-        attachment_count,
-        failed_attachments,
-    })
 }
 
 #[tauri::command]
-pub async fn channel_create(
-    state: State<'_, AppState>,
-    group_id: String,
-    name: String,
-) -> Result<Channel, ApiError> {
-    state
-        .with_token(|api, token| async move { api.create_channel(&token, &group_id, &name).await })
-        .await
+pub fn room_ws_send(state: State<'_, AppState>, payload: Value) -> Result<(), ApiError> {
+    let text = serde_json::to_string(&payload)
+        .map_err(|error| ApiError::new("invalid_argument", format!("信令序列化失败：{error}")))?;
+    let guard = state
+        .signal
+        .lock()
+        .map_err(|_| ApiError::new("signaling_closed", "信令状态异常"))?;
+    let handle = guard
+        .as_ref()
+        .ok_or_else(|| ApiError::new("signaling_closed", "房间连接尚未建立"))?;
+    handle.send_text(text)
 }
 
 #[tauri::command]
-pub async fn invite_create(
-    state: State<'_, AppState>,
-    group_id: String,
-) -> Result<Invite, ApiError> {
-    state
-        .with_token(|api, token| async move { api.create_invite(&token, &group_id).await })
-        .await
-}
-
-#[tauri::command]
-pub async fn invite_redeem(
+pub async fn room_token(
     state: State<'_, AppState>,
     code: String,
-) -> Result<JoinResult, ApiError> {
-    state
-        .with_token(|api, token| async move { api.redeem_invite(&token, &code).await })
-        .await
-}
-
-#[tauri::command]
-pub async fn groups_join(
-    state: State<'_, AppState>,
-    group_id: String,
-) -> Result<JoinResult, ApiError> {
-    state
-        .with_token(|api, token| async move { api.join_public(&token, &group_id).await })
-        .await
-}
-
-#[tauri::command]
-pub async fn groups_leave(
-    state: State<'_, AppState>,
-    group_id: String,
-) -> Result<(), ApiError> {
-    state
-        .with_token(|api, token| async move { api.leave_group(&token, &group_id).await })
-        .await
-}
-
-#[tauri::command]
-pub async fn groups_transfer(
-    state: State<'_, AppState>,
-    group_id: String,
-    user_id: String,
-) -> Result<(), ApiError> {
-    state
-        .with_token(|api, token| async move {
-            api.transfer_ownership(&token, &group_id, &user_id).await
-        })
-        .await
-}
-
-#[tauri::command]
-pub async fn member_remove(
-    state: State<'_, AppState>,
-    group_id: String,
-    user_id: String,
-) -> Result<(), ApiError> {
-    state
-        .with_token(|api, token| async move { api.remove_member(&token, &group_id, &user_id).await })
-        .await
-}
-
-#[tauri::command]
-pub async fn member_set_role(
-    state: State<'_, AppState>,
-    group_id: String,
     user_id: String,
     role: String,
-) -> Result<(), ApiError> {
+    credential: Option<String>,
+) -> Result<RoomToken, ApiError> {
+    let role = if role == "viewer" { "viewer" } else { "app" };
     state
-        .with_token(|api, token| async move {
-            api.set_member_role(&token, &group_id, &user_id, &role).await
-        })
+        .api
+        .room_token(code.trim(), user_id.trim(), role, credential.as_deref())
         .await
 }
 
-#[tauri::command]
-pub async fn member_mute(
-    state: State<'_, AppState>,
-    group_id: String,
-    user_id: String,
-    duration_seconds: i64,
-) -> Result<Option<i64>, ApiError> {
-    state
-        .with_token(|api, token| async move {
-            api.mute_member(&token, &group_id, &user_id, duration_seconds)
-                .await
-        })
-        .await
-}
-
-#[tauri::command]
-pub async fn member_unmute(
-    state: State<'_, AppState>,
-    group_id: String,
-    user_id: String,
-) -> Result<(), ApiError> {
-    state
-        .with_token(|api, token| async move {
-            api.unmute_member(&token, &group_id, &user_id).await
-        })
-        .await
-}
-
-#[tauri::command]
-pub async fn member_report(
-    state: State<'_, AppState>,
-    group_id: String,
-    user_id: String,
-    category: String,
-    detail: String,
-    message_id: Option<String>,
-) -> Result<ReportCreated, ApiError> {
-    state
-        .with_token(|api, token| async move {
-            api.create_report(
-                &token,
-                &group_id,
-                &user_id,
-                &category,
-                &detail,
-                message_id.as_deref(),
-            )
-            .await
-        })
-        .await
-}
-
-#[tauri::command]
-pub async fn group_moderation(
-    state: State<'_, AppState>,
-    group_id: String,
-) -> Result<GroupModeration, ApiError> {
-    state
-        .with_token(|api, token| async move { api.group_moderation(&token, &group_id).await })
-        .await
-}
-
-#[tauri::command]
-pub async fn report_resolve(
-    state: State<'_, AppState>,
-    group_id: String,
-    report_id: String,
-    decision: String,
-    note: String,
-    duration_seconds: Option<i64>,
-) -> Result<Option<i64>, ApiError> {
-    state
-        .with_token(|api, token| async move {
-            api.resolve_report(
-                &token,
-                &group_id,
-                &report_id,
-                &decision,
-                &note,
-                duration_seconds,
-            )
-            .await
-        })
-        .await
-}
-
-#[tauri::command]
-pub async fn moderation_note(
-    state: State<'_, AppState>,
-    group_id: String,
-    user_id: String,
-    note: String,
-) -> Result<(), ApiError> {
-    state
-        .with_token(|api, token| async move {
-            api.add_moderation_note(&token, &group_id, &user_id, &note)
-                .await
-        })
-        .await
-}
-
-#[tauri::command]
-pub async fn channel_rtc_token(
-    state: State<'_, AppState>,
-    channel_id: String,
-) -> Result<RtcToken, ApiError> {
-    state
-        .with_token(|api, token| async move { api.create_rtc_token(&token, &channel_id).await })
-        .await
-}
-
-fn voice_error(error: AgoraError) -> ApiError {
-    ApiError::new("voice_unavailable", format!("语音组件不可用：{error}"))
-}
-
-/// Tell the backend that this device is leaving the voice channel. Fire and forget:
-/// local media must stop immediately even when the network is unavailable.
-fn notify_voice_left(session: VoiceSession) {
-    let api = session.api.clone();
-    let auth_token = session.auth_token.clone();
-    let channel_id = session.channel_id.clone();
-    let lease_id = session.lease_id.clone();
-    tauri::async_runtime::spawn(async move {
-        let _ = api.voice_leave(&auth_token, &channel_id, &lease_id).await;
-    });
-    drop(session);
-}
-
-fn voice_info(session: &VoiceSession) -> VoiceJoinInfo {
+fn session_info(session: &VoiceSession) -> VoiceJoinInfo {
     VoiceJoinInfo {
-        channel_id: session.channel_id.clone(),
-        group_id: session.group_id.clone(),
+        room_code: session.room_code.clone(),
+        app_id: session.app_id.clone(),
+        credential: session.credential.clone(),
         channel_name: session.channel_name.clone(),
         account: session.account.clone(),
         uid: session.uid,
@@ -1289,137 +403,395 @@ fn voice_info(session: &VoiceSession) -> VoiceJoinInfo {
 
 #[tauri::command]
 pub async fn voice_join(
+    app: AppHandle,
     state: State<'_, AppState>,
-    channel_id: String,
-    group_id: String,
-    channel_name: String,
-    group_name: Option<String>,
+    code: String,
+    user_id: String,
+    credential: Option<String>,
 ) -> Result<VoiceJoinInfo, ApiError> {
-    let auth_token = state.token()?;
-    let rtc = match state.api.create_rtc_token(&auth_token, &channel_id).await {
-        Ok(rtc) => rtc,
-        Err(error) => {
-            if error.code == "unauthorized" {
-                state.clear_session();
-                state.stop_voice();
-            }
-            return Err(error);
-        }
-    };
-
-    // Only one Agora engine can be live in this process.
+    let code = code.trim().to_owned();
+    if code.is_empty() || user_id.trim().is_empty() {
+        return Err(ApiError::new("invalid_argument", "缺少房间码或用户标识"));
+    }
+    let rtc = state
+        .api
+        .room_token(&code, user_id.trim(), "app", credential.as_deref())
+        .await?;
+    // 离开上一段语音（如果存在），再建立新引擎。
     state.stop_voice();
-    let channel_name = if channel_name.trim().is_empty() {
-        rtc.channel_name.clone()
-    } else {
-        channel_name
-    };
-    let group_name = group_name.unwrap_or_default().trim().to_owned();
-    let engine = AgoraEngine::create(&rtc.app_id).map_err(voice_error)?;
-    engine
-        .join(&rtc.token, &rtc.channel_name, &rtc.user_account)
-        .map_err(voice_error)?;
-    // Android shows the active call in a foreground-service notification;
-    // desktop builds ignore this call.
-    let _ = engine.update_foreground(&group_name, &channel_name, false);
-
+    let engine = AgoraEngine::create(&rtc.app_id)
+        .map_err(|error| ApiError::new("agora_create", format!("创建声网引擎失败：{error}")))?;
+    if let Err(error) = engine.join(&rtc.token, &rtc.channel_name, &rtc.user_account) {
+        let _ = engine.leave();
+        return Err(ApiError::new(
+            "agora_join",
+            format!("加入声网频道失败：{error}"),
+        ));
+    }
     let session = VoiceSession {
-        engine,
-        channel_id: rtc.channel_name.clone(),
-        group_id,
-        group_name,
-        channel_name,
+        engine: Arc::new(engine),
+        room_code: code.clone(),
+        app_id: rtc.app_id.clone(),
+        credential: rtc.credential.clone(),
+        channel_name: rtc.channel_name.clone(),
         account: rtc.user_account.clone(),
         uid: None,
         muted: false,
         renewing: false,
+        switching: false,
         api: state.api.clone(),
-        auth_token,
         expires_at: rtc.expires_at,
-        lease_id: rtc.lease_id.clone(),
+        music: None,
     };
-    let info = voice_info(&session);
-    let mut guard = state
-        .voice
-        .lock()
-        .map_err(|_| ApiError::new("voice_unavailable", "语音状态异常"))?;
-    *guard = Some(session);
+    let info = session_info(&session);
+    if let Ok(mut guard) = state.voice.lock() {
+        *guard = Some(session);
+    }
+    let _ = app.emit(
+        "voice-credential",
+        serde_json::json!({
+            "credential": rtc.credential,
+            "appId": rtc.app_id,
+            "roomCode": code,
+        }),
+    );
     Ok(info)
 }
 
 #[tauri::command]
-pub fn voice_leave(state: State<'_, AppState>) -> Result<(), ApiError> {
-    let previous = state
+pub fn voice_leave(app: AppHandle, state: State<'_, AppState>) {
+    let previous = state.voice.lock().ok().and_then(|mut guard| guard.take());
+    if let Some(mut session) = previous {
+        let had_music = stop_session_music(&session.engine, &mut session.music);
+        let _ = session.engine.leave();
+        let payload = VoiceEventPayload {
+            kind: "left".to_owned(),
+            code: 0,
+            reason: 0,
+            elapsed_ms: 0,
+            uid: 0,
+            channel: None,
+            user_account: None,
+            message: Some("已离开语音".to_owned()),
+            room_code: Some(session.room_code.clone()),
+            expires_at: None,
+            credential: Some(session.credential.clone()),
+            app_id: Some(session.app_id.clone()),
+        };
+        let _ = app.emit("voice-event", payload);
+        if had_music {
+            let _ = app.emit("voice-music-event", serde_json::json!({ "active": false }));
+        }
+    }
+    state.screen.reset();
+}
+
+#[tauri::command]
+pub fn voice_set_muted(state: State<'_, AppState>, muted: bool) -> Result<Value, ApiError> {
+    let engine = state.active_engine();
+    match engine {
+        Some(engine) => {
+            engine
+                .set_muted(muted)
+                .map_err(|error| ApiError::new("agora_mute", format!("设置静音失败：{error}")))?;
+            if let Ok(mut guard) = state.voice.lock() {
+                if let Some(session) = guard.as_mut() {
+                    session.muted = muted;
+                }
+            }
+            Ok(ready_ok())
+        }
+        None => Err(ApiError::new("not_in_voice", "当前不在语音中")),
+    }
+}
+
+#[tauri::command]
+pub fn voice_set_mic_volume(state: State<'_, AppState>, volume: i32) -> Result<Value, ApiError> {
+    let engine = state
+        .active_engine()
+        .ok_or_else(|| ApiError::new("not_in_voice", "当前不在语音中"))?;
+    engine
+        .set_recording_volume(volume.clamp(0, 100))
+        .map_err(|error| ApiError::new("agora_volume", format!("设置麦克风音量失败：{error}")))?;
+    Ok(ready_ok())
+}
+
+#[tauri::command]
+pub fn voice_set_speaker_volume(state: State<'_, AppState>, volume: i32) -> Result<Value, ApiError> {
+    let engine = state
+        .active_engine()
+        .ok_or_else(|| ApiError::new("not_in_voice", "当前不在语音中"))?;
+    engine
+        .set_playback_volume(volume.clamp(0, 100))
+        .map_err(|error| ApiError::new("agora_volume", format!("设置扬声器音量失败：{error}")))?;
+    Ok(ready_ok())
+}
+
+#[tauri::command]
+pub fn voice_set_user_volume(
+    state: State<'_, AppState>,
+    uid: u32,
+    volume: i32,
+) -> Result<Value, ApiError> {
+    let engine = state
+        .active_engine()
+        .ok_or_else(|| ApiError::new("not_in_voice", "当前不在语音中"))?;
+    engine
+        .set_user_playback_volume(uid, volume.clamp(0, 300))
+        .map_err(|error| ApiError::new("agora_volume", format!("设置成员音量失败：{error}")))?;
+    Ok(ready_ok())
+}
+
+/* ------------------------------ 音乐共享 ------------------------------ */
+
+fn inactive_music_status() -> VoiceMusicStatus {
+    VoiceMusicStatus {
+        active: false,
+        kind: None,
+        label: None,
+        process_id: None,
+        app_name: None,
+    }
+}
+
+fn music_status_of(session: &VoiceSession) -> VoiceMusicStatus {
+    #[cfg(target_os = "windows")]
+    if let Some(music) = session.music.as_ref() {
+        return VoiceMusicStatus {
+            active: true,
+            kind: Some(music.kind.clone()),
+            label: Some(music.label.clone()),
+            process_id: music.process_id,
+            app_name: music.app_name.clone(),
+        };
+    }
+    let _ = session;
+    inactive_music_status()
+}
+
+#[cfg(target_os = "windows")]
+fn stop_session_music(engine: &Arc<AgoraEngine>, music: &mut Option<MusicSession>) -> bool {
+    match music.take() {
+        Some(session) => {
+            session.control.stop();
+            let _ = engine.music_stop();
+            true
+        }
+        None => false,
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn stop_session_music(_engine: &Arc<AgoraEngine>, music: &mut Option<MusicSession>) -> bool {
+    music.take().is_some()
+}
+
+#[tauri::command]
+pub fn voice_music_apps() -> Result<Vec<crate::screen_share::ScreenAudioApp>, ApiError> {
+    #[cfg(target_os = "android")]
+    {
+        return Ok(Vec::new());
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+    Ok(crate::agora::list_audio_apps()
+        .into_iter()
+        .filter(|app| app.process_id > 0 && !app.app_name.is_empty())
+        .map(|app| crate::screen_share::ScreenAudioApp {
+            process_id: app.process_id as u32,
+            app_name: app.app_name,
+        })
+        .collect())
+    }
+}
+
+#[tauri::command]
+pub fn voice_music_status(state: State<'_, AppState>) -> VoiceMusicStatus {
+    state
         .voice
         .lock()
         .ok()
-        .and_then(|mut guard| guard.take());
-    if let Some(session) = previous {
-        let _ = session.engine.leave();
-        notify_voice_left(session);
-    }
-    Ok(())
+        .and_then(|guard| guard.as_ref().map(music_status_of))
+        .unwrap_or_else(inactive_music_status)
 }
 
 #[tauri::command]
-pub fn voice_set_muted(state: State<'_, AppState>, muted: bool) -> Result<(), ApiError> {
+pub async fn voice_music_start(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    kind: String,
+    process_id: Option<u32>,
+    app_name: Option<String>,
+) -> Result<VoiceMusicStatus, ApiError> {
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (app, state, kind, process_id, app_name);
+        return Err(ApiError::new(
+            "music_unsupported",
+            "当前平台暂不支持音乐共享，请在 Windows 桌面端使用",
+        ));
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        let kind = if kind == "app" { "app" } else { "system" };
+        let engine = state
+            .active_engine()
+            .ok_or_else(|| ApiError::new("not_in_voice", "请先加入语音"))?;
+        let voice = state.voice_handle();
+
+        let (mut capture, label, pid, app_label) = if kind == "app" {
+            let pid = process_id
+                .ok_or_else(|| ApiError::new("invalid_argument", "缺少要共享的应用进程"))?;
+            let mut capture = AudioCapture::application(pid).map_err(|error| {
+                ApiError::new("music_capture", format!("无法捕获该应用的音频：{error:#}"))
+            })?;
+            capture.ready().await.map_err(|error| {
+                ApiError::new("music_capture", format!("应用音频启动失败：{error:#}"))
+            })?;
+            let label = app_name
+                .clone()
+                .filter(|name| !name.trim().is_empty())
+                .unwrap_or_else(|| format!("应用 {pid}"));
+            (capture, label, Some(pid), app_name)
+        } else {
+            let target = capture::targets()
+                .map_err(|error| {
+                    ApiError::new("music_capture", format!("枚举音频输出失败：{error}"))
+                })?
+                .into_iter()
+                .find(|target| target.kind == TargetKind::Display)
+                .ok_or_else(|| ApiError::new("music_capture", "没有可用的系统音频输出"))?;
+            let mut capture = AudioCapture::start(target).map_err(|error| {
+                ApiError::new("music_capture", format!("无法捕获系统音频：{error:#}"))
+            })?;
+            capture.ready().await.map_err(|error| {
+                ApiError::new("music_capture", format!("系统音频启动失败：{error:#}"))
+            })?;
+            (capture, "系统音频".to_owned(), None, None)
+        };
+
+        let id = NEXT_MUSIC_ID.fetch_add(1, Ordering::Relaxed);
+        let control = capture.control();
+        {
+            let mut guard = voice
+                .lock()
+                .map_err(|_| ApiError::new("state", "语音状态异常"))?;
+            let session = guard
+                .as_mut()
+                .ok_or_else(|| ApiError::new("not_in_voice", "请先加入语音"))?;
+            stop_session_music(&session.engine, &mut session.music);
+            session.engine.music_start().map_err(|error| {
+                ApiError::new("agora_music", format!("创建音乐音轨失败：{error}"))
+            })?;
+            session.music = Some(MusicSession {
+                id,
+                control,
+                label: label.clone(),
+                kind: kind.to_owned(),
+                process_id: pid,
+                app_name: app_label.clone(),
+            });
+        }
+
+        let _ = app.emit(
+            "voice-music-event",
+            serde_json::json!({
+                "active": true,
+                "kind": kind,
+                "label": label,
+                "processId": pid,
+                "appName": app_label,
+            }),
+        );
+        spawn_music_capture(app.clone(), voice, Arc::clone(&engine), capture, id);
+        Ok(VoiceMusicStatus {
+            active: true,
+            kind: Some(kind.to_owned()),
+            label: Some(label),
+            process_id: pid,
+            app_name: app_label,
+        })
+    }
+}
+
+#[tauri::command]
+pub fn voice_music_stop(app: AppHandle, state: State<'_, AppState>) -> Result<Value, ApiError> {
     let mut guard = state
         .voice
         .lock()
-        .map_err(|_| ApiError::new("voice_unavailable", "语音状态异常"))?;
-    let session = guard
-        .as_mut()
-        .ok_or_else(|| ApiError::new("voice_not_joined", "当前未加入语音"))?;
-    session.engine.set_muted(muted).map_err(voice_error)?;
-    session.muted = muted;
-    let _ = session
-        .engine
-        .update_foreground(&session.group_name, &session.channel_name, muted);
-    Ok(())
+        .map_err(|_| ApiError::new("state", "语音状态异常"))?;
+    let Some(session) = guard.as_mut() else {
+        return Ok(ready_ok());
+    };
+    let had_music = stop_session_music(&session.engine, &mut session.music);
+    drop(guard);
+    if had_music {
+        let _ = app.emit("voice-music-event", serde_json::json!({ "active": false }));
+    }
+    Ok(ready_ok())
+}
+
+#[cfg(target_os = "windows")]
+fn spawn_music_capture(
+    app: AppHandle,
+    voice: Arc<Mutex<Option<VoiceSession>>>,
+    engine: Arc<AgoraEngine>,
+    mut capture: AudioCapture,
+    id: u64,
+) {
+    tauri::async_runtime::spawn(async move {
+        let mut message: Option<String> = None;
+        loop {
+            match capture.recv().await {
+                Some(Ok(frame)) => {
+                    let frames = frame.samples.len() / 2;
+                    if frames == 0 {
+                        continue;
+                    }
+                    let pcm: Vec<i16> = frame
+                        .samples
+                        .iter()
+                        .map(|sample| (sample.clamp(-1.0, 1.0) * 32767.0) as i16)
+                        .collect();
+                    if engine.music_push(&pcm, frames as i32).is_err() {
+                        message = Some("音乐音轨已失效".to_owned());
+                        break;
+                    }
+                }
+                Some(Err(error)) => {
+                    message = Some(format!("音乐采集中断：{error:#}"));
+                    break;
+                }
+                None => break,
+            }
+        }
+        let mut still_active = false;
+        if let Ok(mut guard) = voice.lock() {
+            if let Some(session) = guard.as_mut() {
+                if session.music.as_ref().map(|music| music.id) == Some(id) {
+                    session.music = None;
+                    still_active = true;
+                }
+            }
+        }
+        if still_active {
+            let _ = engine.music_stop();
+            let _ = app.emit(
+                "voice-music-event",
+                serde_json::json!({ "active": false, "message": message }),
+            );
+        }
+    });
 }
 
 #[tauri::command]
-pub fn voice_current(state: State<'_, AppState>) -> Result<Option<VoiceJoinInfo>, ApiError> {
-    let guard = state
+pub fn voice_current(state: State<'_, AppState>) -> Option<VoiceJoinInfo> {
+    state
         .voice
         .lock()
-        .map_err(|_| ApiError::new("voice_unavailable", "语音状态异常"))?;
-    Ok(guard.as_ref().map(voice_info))
-}
-
-/// Persist the Android background-notification settings next to `session.json`
-/// so the native foreground service can poll the same API while WebView timers
-/// are paused. Desktop builds return Ok and write nothing.
-#[tauri::command]
-pub fn background_notify_sync(
-    state: State<'_, AppState>,
-    ignore_dnd: bool,
-    cursor: Option<i64>,
-) -> Result<(), ApiError> {
-    let Some(session_path) = &state.session_path else {
-        return Ok(());
-    };
-    let Some(dir) = session_path.parent() else {
-        return Ok(());
-    };
-    let payload = serde_json::json!({
-        "baseUrl": state.api.base_url(),
-        "ignoreDnd": ignore_dnd,
-        "cursor": cursor,
-    });
-    let text = serde_json::to_string(&payload)
-        .map_err(|error| ApiError::new("notify_config", format!("序列化后台通知配置失败：{error}")))?;
-    fs::create_dir_all(dir)
-        .map_err(|error| ApiError::new("notify_config", format!("创建后台通知配置目录失败：{error}")))?;
-    // Write to a sibling temp file first so the native service never reads a
-    // half-written JSON document.
-    let target = dir.join("lume-notify.json");
-    let temp = dir.join("lume-notify.json.tmp");
-    fs::write(&temp, &text)
-        .map_err(|error| ApiError::new("notify_config", format!("写入后台通知配置失败：{error}")))?;
-    fs::rename(&temp, &target)
-        .map_err(|error| ApiError::new("notify_config", format!("更新后台通知配置失败：{error}")))?;
-    Ok(())
+        .ok()
+        .and_then(|guard| guard.as_ref().map(session_info))
 }
 
 fn voice_event_kind(kind: AgoraEventKind) -> &'static str {
@@ -1437,6 +809,16 @@ fn voice_event_kind(kind: AgoraEventKind) -> &'static str {
         AgoraEventKind::AudioVolume => "audioVolume",
         AgoraEventKind::UserInfo => "userInfo",
         AgoraEventKind::AudioPublishState => "audioPublishState",
+        AgoraEventKind::VideoPublishState => "videoPublishState",
+        AgoraEventKind::RemoteVideoState => "remoteVideoState",
+        AgoraEventKind::FirstRemoteVideoFrame => "firstRemoteVideoFrame",
+        AgoraEventKind::FirstLocalVideoFrame => "firstLocalVideoFrame",
+        AgoraEventKind::LocalVideoState => "localVideoState",
+        AgoraEventKind::VideoSizeChanged => "videoSizeChanged",
+        AgoraEventKind::RemoteUserState => "remoteUserState",
+        AgoraEventKind::StreamMessage => "streamMessage",
+        AgoraEventKind::SnapshotTaken => "snapshotTaken",
+        AgoraEventKind::CallState => "callState",
         AgoraEventKind::Unknown(_) => "unknown",
     }
 }
@@ -1464,93 +846,14 @@ pub(crate) fn spawn_voice_monitor(app: AppHandle, voice: Arc<Mutex<Option<VoiceS
     });
 }
 
-/// Poll the Cloudflare voice lease while connected. The server is the source of
-/// truth for "replaced by another device" and "membership/permission revoked",
-/// neither of which Agora itself can know about.
-pub(crate) fn spawn_voice_lease_monitor(
-    app: AppHandle,
-    voice: Arc<Mutex<Option<VoiceSession>>>,
-) {
-    std::thread::spawn(move || loop {
-        std::thread::sleep(Duration::from_secs(5));
-        let target = {
-            let Ok(guard) = voice.lock() else {
-                break;
-            };
-            guard.as_ref().map(|session| {
-                (
-                    session.api.clone(),
-                    session.auth_token.clone(),
-                    session.channel_id.clone(),
-                    session.lease_id.clone(),
-                )
-            })
-        };
-        let Some((api, auth_token, channel_id, lease_id)) = target else {
-            continue;
-        };
-        let result =
-            tauri::async_runtime::block_on(api.voice_state(&auth_token, &channel_id, &lease_id));
-        match result {
-            Ok(state) if state.active => {}
-            Ok(state) => {
-                let message = match state.reason.as_deref() {
-                    Some("replaced") => "语音会话已在其他设备接替，已退出语音",
-                    Some("expired") => "语音会话已过期，请重新加入语音",
-                    _ => "语音会话已结束，已退出语音",
-                };
-                end_voice_session(&app, &voice, &channel_id, &lease_id, message, "voiceLeaseEnded");
-            }
-            Err(error) => {
-                let (message, kind) = match error.code.as_str() {
-                    "voice_revoked" => ("你已不在该群组中，语音连接已断开", "voiceLeaseEnded"),
-                    "muted" => ("你已被禁言，语音连接已断开", "voiceLeaseEnded"),
-                    "unauthorized" => ("登录状态已失效，请重新登录", "unauthorized"),
-                    _ => continue,
-                };
-                end_voice_session(&app, &voice, &channel_id, &lease_id, message, kind);
-            }
-        }
-    });
-}
-
-fn end_voice_session(
-    app: &AppHandle,
-    voice: &Arc<Mutex<Option<VoiceSession>>>,
-    channel_id: &str,
-    lease_id: &str,
-    message: &str,
-    kind: &str,
-) {
-    let previous = {
-        let Ok(mut guard) = voice.lock() else {
-            return;
-        };
-        match guard.as_ref() {
-            Some(session) if session.channel_id == channel_id && session.lease_id == lease_id => {
-                guard.take()
-            }
-            _ => None,
-        }
-    };
-    let Some(session) = previous else {
-        return;
-    };
-    let _ = session.engine.leave();
-    drop(session);
-    let payload = VoiceEventPayload {
-        kind: kind.to_owned(),
-        code: 0,
-        reason: 0,
-        elapsed_ms: 0,
-        uid: 0,
-        channel: None,
-        user_account: None,
-        message: Some(message.to_owned()),
-        channel_id: Some(channel_id.to_owned()),
-        expires_at: None,
-    };
-    let _ = app.emit("voice-event", payload);
+fn needs_credential_fallback(kind: AgoraEventKind, code: i32) -> bool {
+    match kind {
+        // 101 无效 AppID、102 无效频道名、109/110 Token 无效/过期、17 加入被拒（额度用尽时常见的拒绝）、114 无效 UserAccount
+        AgoraEventKind::Error => matches!(code, 17 | 101 | 102 | 109 | 110 | 114),
+        // CONNECTION_STATE_FAILED = 4
+        AgoraEventKind::ConnectionState => code == 4,
+        _ => false,
+    }
 }
 
 fn dispatch_voice_event(
@@ -1558,6 +861,13 @@ fn dispatch_voice_event(
     voice: &Arc<Mutex<Option<VoiceSession>>>,
     event: AgoraEvent,
 ) {
+    crate::voice_extras::handle_voice_event(app, &event);
+    crate::screen_share::handle_agora_event(app, &event);
+    // Android phone-call state is delivered to Vue as `voice-call-state` by
+    // voice_extras; it is not part of the general `voice-event` stream.
+    if event.kind == AgoraEventKind::CallState {
+        return;
+    }
     let event_kind = event.kind;
     let mut payload = VoiceEventPayload {
         kind: voice_event_kind(event_kind).to_owned(),
@@ -1565,17 +875,22 @@ fn dispatch_voice_event(
         reason: event.reason,
         elapsed_ms: event.elapsed_ms,
         uid: event.uid,
-        channel: event.channel,
-        user_account: event.user_account,
-        message: event.message,
-        channel_id: None,
+        channel: event.channel.clone(),
+        user_account: event.user_account.clone(),
+        message: event.message.clone(),
+        room_code: None,
         expires_at: None,
+        credential: None,
+        app_id: None,
     };
     let mut request_renewal = false;
+    let mut request_fallback = false;
     if let Ok(mut guard) = voice.lock() {
         if let Some(session) = guard.as_mut() {
-            payload.channel_id = Some(session.channel_id.clone());
+            payload.room_code = Some(session.room_code.clone());
             payload.expires_at = Some(session.expires_at);
+            payload.credential = Some(session.credential.clone());
+            payload.app_id = Some(session.app_id.clone());
             if event_kind == AgoraEventKind::JoinSuccess {
                 session.uid = Some(event.uid);
             }
@@ -1583,28 +898,43 @@ fn dispatch_voice_event(
                 session.renewing = true;
                 request_renewal = true;
             }
+            if needs_credential_fallback(event_kind, event.code)
+                && session.credential == "primary"
+                && !session.switching
+                && !request_renewal
+            {
+                session.switching = true;
+                request_fallback = true;
+            }
         }
     }
     let _ = app.emit("voice-event", payload);
     if request_renewal {
         spawn_token_renewal(app.clone(), Arc::clone(voice));
     }
+    if request_fallback {
+        // 主用声网凭据额度用尽 / 鉴权失败：自动切换到备用凭据。
+        spawn_credential_fallback(app.clone(), Arc::clone(voice));
+    }
 }
 
 fn spawn_token_renewal(app: AppHandle, voice: Arc<Mutex<Option<VoiceSession>>>) {
-    let (api, auth_token, channel_id) = match voice.lock() {
+    let (api, room_code, account, credential) = match voice.lock() {
         Ok(guard) => match guard.as_ref() {
             Some(session) => (
                 session.api.clone(),
-                session.auth_token.clone(),
-                session.channel_id.clone(),
+                session.room_code.clone(),
+                session.account.clone(),
+                session.credential.clone(),
             ),
             None => return,
         },
         Err(_) => return,
     };
     tauri::async_runtime::spawn(async move {
-        let result = api.create_rtc_token(&auth_token, &channel_id).await;
+        let result = api
+            .room_token(&room_code, &account, "app", Some(&credential))
+            .await;
         let mut active = false;
         let mut renewed_expires: Option<i64> = None;
         let mut failure: Option<String> = None;
@@ -1612,12 +942,11 @@ fn spawn_token_renewal(app: AppHandle, voice: Arc<Mutex<Option<VoiceSession>>>) 
             Ok(rtc) => {
                 if let Ok(mut guard) = voice.lock() {
                     if let Some(session) = guard.as_mut() {
-                        if session.channel_id == channel_id {
+                        if session.room_code == room_code && session.credential == rtc.credential {
                             active = true;
                             match session.engine.renew_token(&rtc.token) {
                                 Ok(()) => {
                                     session.expires_at = rtc.expires_at;
-                                    session.lease_id = rtc.lease_id.clone();
                                     renewed_expires = Some(rtc.expires_at);
                                 }
                                 Err(error) => {
@@ -1632,7 +961,7 @@ fn spawn_token_renewal(app: AppHandle, voice: Arc<Mutex<Option<VoiceSession>>>) 
             Err(error) => {
                 if let Ok(mut guard) = voice.lock() {
                     if let Some(session) = guard.as_mut() {
-                        if session.channel_id == channel_id {
+                        if session.room_code == room_code {
                             active = true;
                             session.renewing = false;
                         }
@@ -1657,92 +986,153 @@ fn spawn_token_renewal(app: AppHandle, voice: Arc<Mutex<Option<VoiceSession>>>) 
             channel: None,
             user_account: None,
             message: failure,
-            channel_id: Some(channel_id),
+            room_code: Some(room_code),
             expires_at: renewed_expires,
+            credential: Some(credential),
+            app_id: None,
         };
         let _ = app.emit("voice-event", payload);
     });
 }
 
-#[tauri::command]
-pub async fn dm_window_open(
-    app: AppHandle,
-    state: State<'_, AppState>,
-    peer_id: String,
-) -> Result<(), String> {
-    let peer_id = peer_id.trim().to_owned();
-    if peer_id.is_empty() {
-        return Err("缺少私聊对象".to_owned());
-    }
-    if let Ok(mut guard) = state.dm_peer.lock() {
-        *guard = Some(peer_id.clone());
-    }
-    #[cfg(desktop)]
-    {
-        use tauri::{Manager, WebviewUrl, WebviewWindowBuilder};
-        if let Some(window) = app.get_webview_window("dm") {
-            window
-                .emit("dm-peer-changed", &peer_id)
-                .map_err(|error| format!("切换私聊会话失败：{error}"))?;
-            let _ = window.unminimize();
-            let _ = window.show();
-            return Ok(());
+fn spawn_credential_fallback(app: AppHandle, voice: Arc<Mutex<Option<VoiceSession>>>) {
+    let (api, room_code, account) = match voice.lock() {
+        Ok(guard) => match guard.as_ref() {
+            Some(session) if session.credential == "primary" => (
+                session.api.clone(),
+                session.room_code.clone(),
+                session.account.clone(),
+            ),
+            _ => return,
+        },
+        Err(_) => return,
+    };
+    let _ = app.emit(
+        "voice-event",
+        VoiceEventPayload {
+            kind: "credentialFallback".to_owned(),
+            code: 0,
+            reason: 0,
+            elapsed_ms: 0,
+            uid: 0,
+            channel: None,
+            user_account: None,
+            message: Some("主用声网凭据不可用，正在切换到备用凭据".to_owned()),
+            room_code: Some(room_code.clone()),
+            expires_at: None,
+            credential: Some("backup".to_owned()),
+            app_id: None,
+        },
+    );
+    tauri::async_runtime::spawn(async move {
+        let result = async {
+            let rtc = api
+                .room_token(&room_code, &account, "app", Some("backup"))
+                .await?;
+            let engine = AgoraEngine::create(&rtc.app_id)
+                .map_err(|error| ApiError::new("agora_create", format!("创建备用声网引擎失败：{error}")))?;
+            if let Err(error) = engine.join(&rtc.token, &rtc.channel_name, &rtc.user_account) {
+                let _ = engine.leave();
+                return Err(ApiError::new(
+                    "agora_join",
+                    format!("加入备用声网频道失败：{error}"),
+                ));
+            }
+            let previous = {
+                let mut guard = voice
+                    .lock()
+                    .map_err(|_| ApiError::new("state", "语音状态异常"))?;
+                match guard.as_mut() {
+                    Some(session) if session.room_code == room_code => {
+                        let old = std::mem::replace(
+                            session,
+                            VoiceSession {
+                                engine: Arc::new(engine),
+                                room_code: room_code.clone(),
+                                app_id: rtc.app_id.clone(),
+                                credential: rtc.credential.clone(),
+                                channel_name: rtc.channel_name.clone(),
+                                account: rtc.user_account.clone(),
+                                uid: None,
+                                muted: false,
+                                renewing: false,
+                                switching: false,
+                                api,
+                                expires_at: rtc.expires_at,
+                                music: None,
+                            },
+                        );
+                        Some(old)
+                    }
+                    _ => {
+                        let _ = engine_ref_leave(&engine);
+                        None
+                    }
+                }
+            };
+            let Some(mut old) = previous else {
+                return Err(ApiError::new("not_in_voice", "语音会话已结束"));
+            };
+            if stop_session_music(&old.engine, &mut old.music) {
+                let _ = app.emit("voice-music-event", serde_json::json!({ "active": false }));
+            }
+            let _ = old.engine.leave();
+            if let Some(screen) = app.try_state::<Arc<ScreenShareManager>>() {
+                screen.reset();
+            }
+            Ok(rtc)
         }
-        let window = WebviewWindowBuilder::new(&app, "dm", WebviewUrl::App("index.html".into()))
-            .title("Lume · 私聊")
-            .inner_size(440.0, 700.0)
-            .min_inner_size(360.0, 520.0)
-            .build()
-            .map_err(|error| format!("打开私聊窗口失败：{error}"))?;
-        let _ = window.set_always_on_top(false);
-        Ok(())
-    }
-    #[cfg(not(desktop))]
-    {
-        let _ = app;
-        Err("独立私聊窗口仅支持桌面端".to_owned())
-    }
-}
-
-#[tauri::command]
-pub fn dm_window_peer(state: State<'_, AppState>) -> Option<String> {
-    state.dm_peer.lock().ok().and_then(|guard| guard.clone())
-}
-
-#[tauri::command]
-pub async fn dm_window_pin(app: AppHandle, pinned: bool) -> Result<(), String> {
-    #[cfg(desktop)]
-    {
-        use tauri::Manager;
-        let window = app
-            .get_webview_window("dm")
-            .ok_or_else(|| "私聊窗口尚未打开".to_owned())?;
-        window
-            .set_always_on_top(pinned)
-            .map_err(|error| format!("设置窗口置顶失败：{error}"))
-    }
-    #[cfg(not(desktop))]
-    {
-        let _ = (app, pinned);
-        Err("独立私聊窗口仅支持桌面端".to_owned())
-    }
-}
-
-#[tauri::command]
-pub async fn dm_window_close(app: AppHandle) -> Result<(), String> {
-    #[cfg(desktop)]
-    {
-        use tauri::Manager;
-        if let Some(window) = app.get_webview_window("dm") {
-            window
-                .close()
-                .map_err(|error| format!("关闭私聊窗口失败：{error}"))?;
+        .await;
+        match result {
+            Ok(rtc) => {
+                let _ = app.emit(
+                    "voice-event",
+                    VoiceEventPayload {
+                        kind: "credentialSwitched".to_owned(),
+                        code: 0,
+                        reason: 0,
+                        elapsed_ms: 0,
+                        uid: 0,
+                        channel: Some(rtc.channel_name),
+                        user_account: Some(rtc.user_account),
+                        message: Some("已切换到备用声网凭据".to_owned()),
+                        room_code: Some(room_code),
+                        expires_at: Some(rtc.expires_at),
+                        credential: Some(rtc.credential),
+                        app_id: Some(rtc.app_id),
+                    },
+                );
+            }
+            Err(error) => {
+                if let Ok(mut guard) = voice.lock() {
+                    if let Some(session) = guard.as_mut() {
+                        if session.room_code == room_code {
+                            session.switching = false;
+                        }
+                    }
+                }
+                let _ = app.emit(
+                    "voice-event",
+                    VoiceEventPayload {
+                        kind: "error".to_owned(),
+                        code: 0,
+                        reason: 0,
+                        elapsed_ms: 0,
+                        uid: 0,
+                        channel: None,
+                        user_account: None,
+                        message: Some(format!("备用声网凭据切换失败：{}", error.message)),
+                        room_code: Some(room_code),
+                        expires_at: None,
+                        credential: Some("backup".to_owned()),
+                        app_id: None,
+                    },
+                );
+            }
         }
-        Ok(())
-    }
-    #[cfg(not(desktop))]
-    {
-        let _ = app;
-        Ok(())
-    }
+    });
+}
+
+fn engine_ref_leave(engine: &AgoraEngine) -> Result<(), crate::agora::AgoraError> {
+    engine.leave()
 }

@@ -33,8 +33,21 @@ tauri = { version = "2.13.1", features = [] }
 tauri-plugin-log = "2"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "multipart"] }
 base64 = "0.22"
-tauri-plugin-notification = "2.8.1"
+percent-encoding = "2"
+futures-util = { version = "0.3", features = ["sink"] }
+tokio = { version = "1", features = ["sync", "time", "rt", "macros", "net"] }
+tokio-tungstenite = { version = "0.26", features = ["rustls-tls-webpki-roots"] }
+anyhow = "1"
+piik-native = { path = "../vendor/piik/crates/native", default-features = false, features = ["capture"] }
+str0m = { path = "../vendor/str0m", default-features = false, features = ["rust-crypto"] }
+netwatch = { path = "../vendor/net-tools/netwatch" }
+portmapper = { path = "../vendor/net-tools/portmapper" }
 
 [target.'cfg(target_os = "android")'.dependencies]
 jni = "0.21"
 ndk-context = "0.1"
+
+[patch.crates-io]
+hyper-util = { path = "../vendor/piik/native/third_party/hyper-util" }
+ndk = { path = "../vendor/piik/native/third_party/ndk" }
+rtc-turn = { path = "../vendor/piik/native/third_party/rtc-turn" }

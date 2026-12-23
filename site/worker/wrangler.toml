@@ -1,0 +1,20 @@
+name = "lume-dl"
+main = "src/index.js"
+compatibility_date = "2026-12-01"
+workers_dev = true
+
+# 流量走阿里云 ESA：dl.chimu-claw.xyz 的 CNAME 指向 ESA，ESA 回源到
+# cf-origin-dl.chimu-claw.xyz（Cloudflare 橙云 AAAA 100:: + Worker 路由）。
+# 不能在这里写 dl.chimu-claw.xyz 的 custom_domain：该主机名已有外部 CNAME 记录，
+# wrangler deploy 会报 100117 并让部署以非零码退出。
+routes = [
+  { pattern = "cf-origin-dl.chimu-claw.xyz/*", zone_name = "chimu-claw.xyz" },
+  { pattern = "dl.chimu-claw.xyz/*", zone_name = "chimu-claw.xyz" },
+]
+
+# 静态站与安装包都放在这个桶里：
+#   site/…      页面、图标、字体
+#   downloads/… 安装包（不进 Git）
+[[r2_buckets]]
+binding = "SITE"
+bucket_name = "lume-dl"

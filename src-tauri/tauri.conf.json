@@ -13,7 +13,7 @@
     "windows": [
       {
         "label": "main",
-        "title": "Lume",
+        "title": "天天开心！",
         "width": 1120,
         "height": 720,
         "minWidth": 860,
@@ -21,7 +21,8 @@
         "center": true,
         "resizable": true,
         "fullscreen": false,
-        "backgroundColor": "#0a0d12"
+        "decorations": false,
+        "transparent": true
       }
     ],
     "security": {

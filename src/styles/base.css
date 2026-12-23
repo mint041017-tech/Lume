@@ -1,0 +1,253 @@
+/* ==========================================================================
+   Lume Base — reset, typography, scrollbars, window frame helpers
+   ========================================================================== */
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+html,
+body {
+  width: 100%;
+  height: 100%;
+  margin: 0;
+  padding: 0;
+  overflow: hidden;
+  background: transparent;
+  -webkit-text-size-adjust: 100%;
+  text-rendering: optimizeLegibility;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
+
+body {
+  font-family: var(--font-sans);
+  font-size: var(--text-base);
+  line-height: 1.55;
+  color: var(--text);
+  font-feature-settings: "cv11", "ss01", "ss03";
+}
+
+#app {
+  position: fixed;
+  inset: 0;
+  overflow: hidden;
+  background: var(--bg);
+}
+
+html[data-desktop="true"] #app {
+  background: transparent;
+}
+
+h1,
+h2,
+h3,
+h4,
+h5,
+h6,
+p {
+  margin: 0;
+}
+
+h1,
+h2,
+h3,
+h4 {
+  font-family: var(--font-display);
+  letter-spacing: -0.015em;
+  line-height: 1.25;
+  font-weight: 650;
+}
+
+a {
+  color: var(--accent);
+  text-decoration: none;
+}
+
+a:hover {
+  text-decoration: underline;
+}
+
+button,
+input,
+textarea,
+select {
+  font: inherit;
+  color: inherit;
+}
+
+button {
+  cursor: pointer;
+  background: none;
+  border: 0;
+  padding: 0;
+  -webkit-tap-highlight-color: transparent;
+}
+
+button:disabled {
+  cursor: not-allowed;
+}
+
+input,
+textarea {
+  user-select: text;
+}
+
+img,
+svg {
+  display: block;
+}
+
+::selection {
+  background: var(--selection);
+}
+
+:focus {
+  outline: none;
+}
+
+:focus-visible {
+  outline: none;
+  box-shadow: var(--focus-ring);
+  border-radius: var(--r-sm);
+}
+
+/* Scrollbars stay fully hidden; scrolling still works by wheel/touch. */
+* {
+  scrollbar-width: none !important;
+  scrollbar-color: transparent transparent !important;
+  -ms-overflow-style: none;
+  scrollbar-gutter: auto !important;
+}
+
+*::-webkit-scrollbar {
+  display: none !important;
+  width: 0 !important;
+  height: 0 !important;
+}
+
+/* Utility helpers */
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}
+
+.truncate {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+
+.mono {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+.tabular {
+  font-variant-numeric: tabular-nums;
+}
+
+/* --------------------------------------------------------------------------
+   App frame: full-bleed on web/Android, floating rounded card on desktop
+   -------------------------------------------------------------------------- */
+.app-frame {
+  position: fixed;
+  inset: 0;
+  overflow: hidden;
+  background: var(--bg);
+}
+
+html[data-desktop="true"] .app-frame {
+  inset: var(--frame-inset);
+  border-radius: var(--frame-radius);
+  box-shadow: var(--frame-shadow);
+}
+
+html[data-desktop="true"] .app-frame.with-chrome {
+  padding-top: var(--chrome-h);
+}
+
+html[data-desktop="true"] .app-frame.with-chrome > .app-frame-inner {
+  height: 100%;
+}
+
+html[data-desktop="true"][data-maximized="true"] .app-frame {
+  inset: 0;
+  border-radius: 0;
+  box-shadow: none;
+}
+
+.app-frame-inner {
+  display: flex;
+  height: 100%;
+  min-height: 0;
+  position: relative;
+  overflow: hidden;
+  background: var(--bg);
+}
+
+html[data-desktop="true"] .app-frame-inner {
+  border-radius: var(--frame-radius);
+  overflow: hidden;
+}
+
+html[data-desktop="true"] .app-frame.with-chrome > .app-frame-inner {
+  border-radius: 0 0 var(--frame-radius) var(--frame-radius);
+}
+
+html[data-desktop="true"][data-maximized="true"] .app-frame-inner,
+html[data-desktop="true"][data-maximized="true"] .app-frame.with-chrome > .app-frame-inner {
+  border-radius: 0;
+}
+
+/* Theme switching: briefly soften transitions */
+html.theme-changing *,
+html.theme-changing *::before,
+html.theme-changing *::after {
+  transition:
+    background-color 260ms var(--ease-out),
+    border-color 260ms var(--ease-out),
+    color 260ms var(--ease-out),
+    fill 260ms var(--ease-out) !important;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}
+
+@media (max-width: 760px) {
+  /* Android 三键导航栏在使用透明导航栏时不会进入 env(safe-area-inset-bottom)，
+     用 40px 兜底，避免底部用户栏/输入区被系统导航键遮挡。 */
+  .app-frame {
+    padding-bottom: max(env(safe-area-inset-bottom, 0px), 40px);
+  }
+}
+
+/* Shipped logo artwork carries small colored dots; keep brand imagery
+   monochrome so it does not break the black-and-white system. The artwork is
+   a light wordmark plus a light tile with ink type, so each theme flips only
+   the layer it needs (see --logo-*-filter in tokens.css). */
+img[src*="lume-logo"] {
+  filter: var(--logo-brand-filter);
+}
+
+img[src*="lume-icon"] {
+  filter: var(--logo-tile-filter);
+}

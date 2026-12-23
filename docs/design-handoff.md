@@ -1,209 +1,286 @@
-# Lume 设计概览与实现交接
+# Lume 实现交接说明（重构后）
 
-> 完整决策见 `docs/project-memory.md`。本文面向接手实现的 Agent，只给出总体结构、模块边界与阅读顺序。
-> 当前状态：**实现阶段（2026-12-15）**。第 1 步工程骨架、第 2 步账号/群组闭环、在线状态（四种状态、隐身/勿扰、隐藏“语音中”）、账号注销（密码确认、群主前置校验、关联数据清理）、群组禁言（§2.4）、群组举报与处理记录（§2.4）、群组解散预告与本机完整归档（§2.4）、第 2.5 步好友与私聊（含桌面独立私聊窗口、拉黑/举报与管理员处理）、第 4 步语音会话租约（服务端 + 客户端）、第 7 步文字聊天与文件、头像与群组图标、群组消息提醒与未读红点（§2.6）、Android 后台系统通知（§2.6/§2.9）已完成并验证；第 3 步「Agora 语音闭环」进行中：Token 签发、Windows 与 Android 原生 Agora SDK 适配、Android 前台服务与 Discord 风格前端界面已落地，两端均通过测试向量端到端验证到 Agora 返回 110，真实双向通话等待真实 Agora 凭据。
->
-> **UI 与交互基线（2026-12-15 用户确认）**：界面布局和操作逻辑尽可能对齐 Discord：最左群组图标栏、频道侧栏、主内容区、右侧成员列表，语音频道下展示语音成员与加入入口，底部语音状态条提供静音/离开等控制。
+## 总体架构
 
-## 1. 产品一句话
-
-Lume 是一个面向**游戏开黑与朋友日常语音**的桌面/移动端应用：以固定群组和长期语音频道为主入口，提供完整文字聊天、多人语音、Windows 屏幕分享与 Android 观看，并支持不注入游戏的置顶悬浮层。
-
-## 2. 平台策略
-
-| 平台 | 首版角色 |
-|---|---|
-| Windows | 主端：语音、屏幕分享、悬浮层 |
-| Android | 语音 + 观看分享，前台服务保活与后台系统通知 |
-| macOS / Linux / iOS | 后续跟进，协议与接口需跨平台 |
-
-## 3. 系统结构
-
-```text
-Vue 3 (UI)
-  └─ 房间/成员/聊天/分享/悬浮层/设置
-         │ Tauri Commands & Events（只走状态，不走媒体数据）
-Rust 客户端核心
-  ├─ 账号会话、配置、日志
-  ├─ 房间状态合并（Cloudflare 事件 + Agora 事件）
-  ├─ Agora Token 续签、设备管理、回放确认
-  └─ 原生媒体桥
-         │ 窄 C ABI
-C++ 补充模块（仅 Agora 覆盖不足处）
-  └─ 指定窗口采集、系统/应用声音、音频前处理、诊断
-
-Cloudflare 后端
-  ├─ 账号、群组、频道、角色与权限
-  ├─ 聊天消息、附件、搜索、保留期限清理
-  ├─ 一次性入群链接、举报与处理记录
-  └─ 本地生成 Agora Token（App Certificate 只存此处）
-
-Agora RTC
-  └─ 语音、屏幕分享流、订阅、连接质量
+```
+┌──────────────────────────── Windows / Android 客户端（Tauri 2） ───────────────────────────┐
+│  Vue 3 前端（src/）                                                                       │
+│   App.vue → HomeView（创建/加入房间） / RoomView（房间、成员、语音、屏幕分享）              │
+│   ├─ room.ts      房间 REST + WS 命令封装（invoke → Rust）                                │
+│   ├─ p2pShare.ts  P2P 屏幕分享兜底：Piik 原生发送 + RTCPeerConnection 接收               │
+│   ├─ screenShare.ts 声网屏幕分享（默认）状态与命令                                        │
+│   └─ 通过 Tauri invoke 调 Rust；音视频帧不经过 Vue/IPC                                     │
+│  Rust 侧（src-tauri/src/）                                                                 │
+│   api.rs        Cloudflare API（config/identity/room/rtc token/fallback token）          │
+│   signaling.rs  WebSocket 连接房间 Durable Object（tokio-tungstenite）                    │
+│   commands.rs   暴露给前端的 Tauri 命令                                                   │
+│   voice_extras / agora  C++ 声网语音 SDK（Windows / Android）                              │
+│   screen_share.rs 原生声网屏幕分享（默认）                                                 │
+└───────────────────────────────────────────────────────────────────────────────────────────┘
+                 │ HTTPS / WSS
+                 ▼
+┌──────────────────────────── Cloudflare Worker `lume-api` ────────────────────────────────┐
+│ index.ts  /api/config /api/identity /api/rooms 等；静态资源（server/public-viewer）        │
+│ RoomDO（Durable Object，SQLite） room.ts：房间生命周期、成员、WS 广播、signal 转发、        │
+│                                          share-state、声网 token 轮换支持                   │
+│ agora_token.ts  AccessToken2 生成（RTC）                                                   │
+└───────────────────────────────────────────────────────────────────────────────────────────┘
+                 ▲ HTTPS / WSS / Agora
+┌──────────────────────────── Web 观看端 `viewer/` ────────────────────────────────────────┐
+│ App.vue：输入/URL 房间码 → WS → 声网 live 模式 host（听语音+看声网屏幕+开麦发言）           │
+│          声网按 agoraUid/sharerId 匹配屏幕流；声网不可用时 P2P recvonly 兜底；不可分享屏幕   │
+│ 静态部署：由 `lume-api` Worker assets 提供（public-viewer）                                │
+└───────────────────────────────────────────────────────────────────────────────────────────┘
 ```
 
-## 4. 职责边界（必须遵守）
+## 用户需求（已确认，m00002 / m00159）
 
-- 实时音视频帧**不能**经过 Vue 或 Tauri IPC。
-- **Agora 负责**真实媒体连接与流；**Cloudflare 负责**身份、权限、业务状态。
-- **合并只能发生在 Rust 客户端**，Vue 只消费一份完整房间状态。
-- 状态同步：首次或重连给全量快照，平时推增量事件。
-- Token 由 Cloudflare 本地生成，1 小时有效、到期前自动续签；续签失败进入“连接异常”。
-- C++ 只在验证确认 Agora 有缺口时介入，不重复实现 Agora 已有能力。
+1. 取消登录/注册/群组/好友等旧设计；打开应用直接显示创建房间或加入房间。
+2. 房间码自定义：中文/英文/数字任意组合，不限长度；留空随机 6 位字母数字。
+3. 语音走声网；屏幕分享声网优先，声网不可用时桌面端改用 P2P 直连（参考 Piik）兜底。
+4. 双声网凭据：新 AppID `ec034ce8ad904d82b2b3ea0c3c809c93` / 证书 `7ccd75999b9c4eabba36c986c3720d24` 优先；旧凭据备用；额度/鉴权类失败自动切换。
+5. 域名：`chimu-claw.xyz`、`dl.chimu-claw.xyz`、`watch.chimu-claw.xyz` 走阿里云 ESA（CNAME 接入），源站 Cloudflare（`cf-origin*` 主机）。ESA RAM 写权限待用户授予。
+6. Web 观看端：看屏幕 + 听语音 + 可开麦发言（2026-12-21 m00002 补齐语音沟通）；不可分享屏幕。
+7. 不明确处先询问用户。
 
-## 5. 建议从设计落到代码的模块拆分
+## 后端（server/）
 
-- `docs/project-memory.md`：需求与决策的唯一来源，改动前先读。
-- 客户端：房间状态机、语音会话、分享会话、聊天、好友/隐私、设备与音频设置、悬浮层、Android 前台服务。
-- 服务端：账号与会话、群组与频道、权限与禁言、一次性链接、聊天与附件、搜索与清理、Token 签发。
-- 当前工程目录：`src/`（Vue 3 + TS）、`src-tauri/`（Rust + Tauri 2）、`server/`（Cloudflare Worker + D1 后端）、`src-tauri/native/`（C++ 补充模块）、`src-tauri/gen/android/`（纳入版本控制的 Android 工程）、`branding/` 与 `scripts/branding/`（品牌资源与生成脚本）。命令与工具链说明见 `docs/project-memory.md` 第 1 节。
+- `src/index.ts`：Worker fetch 路由；`/api/config` 返回 `{ ok, product, stunServers, agoraCredentials: [{ credential, appId }] }`（primary/backup，不含证书）；`/api/identity`；`/api/rooms`（创建/查询）；token/fallback；WS upgrade → Durable Object；静态资源由 ASSETS 提供，`run_worker_first = ["/api/*"]`。
+- `src/room.ts`：RoomDO 管理房间状态（房间码、成员、屏幕分享状态 `shares[]` 含 `agoraUid`、信令转发）。
+  - 房间码校验规则见 `room_code.ts`（不限长度、支持中文英文数字；空 → 6 位随机 `[A-Za-z0-9]`）。
+  - 消息类型：join / room-state / peer-joined / peer-updated / peer-left / share-state / signal / signal-error / voice-*。
+  - `signal` 只做定向转发（to）；无效目标回 `signal-error`。
+- `src/agora_token.ts`：AccessToken2（RTC）本地生成，支持 `buildRtcToken({ appId, appCertificate, channelName, account, ttlSeconds, ... })`。
+- `wrangler.toml` 注意：`routes` 必须在 `[assets]`、`[[durable_objects.bindings]]` 之前。
+  - routes：`chimu-claw.xyz/api/*`、`cf-origin.chimu-claw.xyz/api/*`、`cf-origin-watch.chimu-claw.xyz/*`。
+  - DO：`ROOM` → `RoomDO`，migration v1 sqlite。
+  - assets：`./public-viewer`（viewer 构建产物）。
+- 本地：`cd server; pnpm dev`（wrangler dev 127.0.0.1:8787）；测试 `cd server; pnpm test`（7 项已通过）。
+- 部署：`cd server; pnpm exec wrangler deploy`；secrets 已设置 5 个（两套 Agora AppID/证书 + TTL）。
+- `.dev.vars` 保存主/备凭据；不提交、不外泄。
 
-### 第 2 步已落地模块（2026-12-15）
+## 客户端（src/ + src-tauri/）
 
-- 前端：`src/App.vue`（会话恢复、群组工作台、语音事件与租约事件处理、Toast）；`src/components/AuthScreen.vue`、`GroupRail.vue`（最左群组图标栏）、`ChannelSidebar.vue`（频道列表、语音参与者、底部语音/用户面板）、`GroupPanel.vue`（主内容区、语音舞台、成员列表与邀请/建群/退出/转让/管理弹窗）、`CreateGroupDialog.vue`、`JoinGroupDialog.vue`、`Modal.vue`、`Icon.vue`；`src/discord.css`（Discord 风格视觉与移动端单列/成员抽屉布局）；`src/lib/api.ts`（全部 Tauri Command 封装、类型与错误归一化）、`src/lib/voice.ts`（语音命令封装）。旧 `GroupSidebar.vue`、`VoiceDock.vue` 已移除。
-- 客户端核心：`src-tauri/src/api.rs`（reqwest API 客户端，按平台选择 `LUME_API_BASE`，Android 默认 `http://10.0.2.2:8787`）；`src-tauri/src/commands.rs`（会话持久化到 app data 的 `session.json`、全部命令与语音事件/续签）；`src-tauri/src/agora/{mod.rs,native.rs,android.rs}`（统一事件协议、Windows 与 Android 后端）、`src-tauri/native/{include/lume_agora.h,src/lume_agora.cpp}`（Agora Windows SDK 适配）；`src-tauri/src/lib.rs`（状态注入与命令注册）。
-- 后端：`server/src/index.ts`（Worker 路由）、`server/migrations/0001_init.sql`（users/sessions/groups/group_members/channels/invite_links/group_events/bans 等表）、`server/migrations/0002_voice_sessions.sql`（voice_sessions 表）、`server/migrations/0003_chat.sql`（messages 扩展 reply_to_id/expired_at 与游标索引、attachments 表）、`server/migrations/0006_moderation.sql`（group_members.muted_until 与索引）、`server/migrations/0007_reports.sql`（group_reports 与 group_moderation_log 表）、`server/migrations/0008_dissolution.sql`（groups.dissolve_at/dissolve_requested_at/dissolve_revoked 与 voice_history 表）、`server/migrations/0009_media.sql`（users.avatar_key/avatar_updated_at 与 groups.icon_key/icon_updated_at）、`server/migrations/0010_voice_invites.sql`（voice_invites 表）、`server/migrations/0011_dm_safety.sql`（dm_blocks、dm_reports 表与 users.dm_restricted_until/dm_restricted_at）、`server/test/api.test.mjs`（当前 31 步集成测试，含语音会话租约、聊天与附件、保留期限、好友/私聊、在线状态、群组禁言、举报处理记录、解散归档、账号注销、头像/群组图标、跨群组消息通知、好友语音房邀请与私聊拉黑/举报/管理员处理）。
-- 约定：API `/api` 前缀；错误体 `{ error: { code, message, ... } }`；群主不能直接退出，必须先转让；被移除成员进入黑名单；每用户最多加入 100 个群组，超限返回最不活跃群组列表；新建/加入群组弹窗中的 `GroupLimitList.vue` 会列出最不活跃的 5 个群组并提供直接「退出群组」按钮，群主需先转让或解散，退出后可重新操作；普通成员与管理员都可生成一次性入群链接。
+### 前端（Vue 3）
 
-### 第 2.5 步好友与私聊已落地部分（2026-12-15）
+- `src/main.ts`：挂载 App，`detectDesktopHost()`、`initTheme()`，引入样式与字体。
+- `src/App.vue`：启动并行加载 config/identity/apiBaseUrl；支持 `?room=` 自动验证并进入；`AppChrome` 仅桌面端；初始化/销毁屏幕分享模块；`HomeView`/`RoomView` 切换。
+- `src/components/HomeView.vue`：
+  - 创建房间：自定义房间码（可空）→ `api.roomCreate(code)`；错误码 `room_exists`、`invalid_room_code` 中文提示。
+  - 加入房间：`api.roomGet(code)`；错误码 `room_not_found`。
+  - 昵称编辑：`api.identitySetName`；主题切换 `useTheme()`。
+  - 显示 Web 观看链接（`https://watch.chimu-claw.xyz/?room=...` 或当前 API 主机 + `/?room=...`）。
+- `src/components/RoomView.vue`：
+  - 房间 WS：`wsConnect("app")`；事件 `room-event` / `ws-status` / `voice-event`；自动重连、手动重连按钮；心跳；离开时 teardown。
+  - 语音：`joinVoice()`（`voiceJoin` 命令）、`toggleMute`（麦克风按钮单击静音）、麦克风/扬声器音量悬浮面板、降噪等级悬浮切换、录音按钮、内嵌屏幕分享按钮；处理 `credentialFallback`、`credentialSwitched`、`tokenRenewed`、`tokenRenewFailed`、`error`、`left`。
+  - 提示统一为 `src/lib/toast.ts` 的 `toast()`（`ToastHost.vue` 渲染）；成员右键菜单可调该成员收听音量（`voice_set_user_volume`）。
+  - 屏幕分享：
+    - 声网默认：`startShare()` 打开 `ScreenShareDialog` 选源 → `startScreenShare(sourceId, options)` → `announceAgoraShare(name)`（`sendShareStart("agora", name, shareId, agoraUid)`，`agoraUid` 取自 `screen_share_state` 的本地 Agora uid）；本地预览与远端 ShareStage 通过 `agoraShares` 映射。
+    - P2P 兜底（多路，仅桌面 Windows）：声网启动/发布失败、语音未连接或观看端请求（`agora-unavailable`）时 `fallbackAgoraToP2P(reason, preferredTitle)` 停掉声网分享并按标题/主屏自动选源 → `P2PShareSender` → `sendShareStart("p2p", sourceName, shareId)`；`senders` + `senderByShareId` 管理多路；`togglePauseShare`（`p2p_share_pause` + `sendSharePause`）；`stopShareById`/`stopAllShares`。原生命令事件 `p2p-share-event`（含 `shareId`）在 `P2PShareSender` 中消费；`p2p_signal` 转发观看端 offer/ice/fallback-needed。
+    - P2P 接收（多路）：`syncShares()` 对比 `shares[]` 与 `remoteP2p`，为每路 `P2PShareReceiver(sharerId, shareId, ...)` 建立独立接收器（`receiverByKey`）；onStream → `remoteP2p` entry 的 `stream`，onFallbackNeeded → 该路 `fallback-needed`；`shareId` 用于信令路由（`senderByShareId` / 按 `shareId` 匹配 receiver）。
+    - 舞台：`stage-grid` 显示声网路（`ShareStage`，`.stage-item.agora-stage`，`ShareStage` 撑满格子）与 P2P 路（本地含暂停/恢复、停止、编码/硬件/码率/直连数标签；远端含暂停遮罩、连接中占位）。
+    - 状态对象使用 `shallowRef`/普通 `ref` 混合，避免 Vue 深层解包；离开时 `stopAllShares()` + 清理所有 receiver + `voice_leave`。
+  - 本地 P2P 预览：原生采集无 MediaStream，舞台显示占位文案（`local-capture-placeholder`）；远端 P2P 仍由 `setRemoteVideoEl`/`applyStream` 渲染。
+- `src/lib/room.ts`：所有 Tauri 命令封装与类型（AppConfig、LocalIdentity、RoomStatus、PeerInfo、ShareInfo、RoomEvent、VoiceJoinInfo 等）。
+- `src/lib/p2pShare.ts`：
+  - `P2PShareSender`：Tauri 原生命令封装（`p2p_share_start({sourceId,fps:30,bitrate:4000000,stunServers})` → `{shareId,sourceName,fps,bitrate,codec,hardware}`、`p2p_share_stop(shareId?)`、`p2p_share_pause(shareId,paused)`、`p2p_signal({from,data})`）+ `listen("p2p-share-event")`；`start(sourceId?)` 无参时通过 `p2p_sources` 选第一个可用源；`handleSignal(from,data)` 转给 Rust；回调 `onPeerState`、`onFallbackNeeded`、`onEnded`；状态含 `shareId`、`phase`、`sourceName`、`connected`、`totalPeers`、`paused`、`codec`、`hardware`、`bitrate`。
+  - `P2PShareReceiver`：`RTCPeerConnection` + `addTransceiver("video", { direction: "recvonly" })`，offer → 分享者（带 `shareId`），处理 answer/ICE/error；失败回调 `onFallbackNeeded`；每路独立实例。
+  - 信令 kinds：offer / answer / ice / fallback-needed / agora-unavailable / error，带 `session` 与 `shareId`。
+- `src/components/ScreenShareDialog.vue`：声网分享源选择（`screenSources`）与选项（fps、尺寸、游标、音频）；`:busy`、`:error`；emit `start(sourceId, options)` / `close`。
+- `src/components/ScreenView.vue`、`share/ShareStage.vue`、`share/SwitchSourceDialog.vue`：声网屏幕流窗口渲染与切换源/暂停等操作（沿用既有成熟实现）。
+- 样式 `src/styles/{tokens,base,components}.css`，主题 `lib/theme.ts`。
 
-- 后端：`server/migrations/0004_friends_dm.sql`（好友分组、好友关系、好友申请、拒绝记录、私聊会话/消息/已读等表）；`server/src/index.ts` 增加 `/api/friends*`（列表、申请、接受/拒绝/取消、删除、备注名/分组、拒绝记录解除）、`/api/friend-groups`（单层分组 CRUD）、`/api/dms*`（会话列表、消息列表/发送、已读）、`/api/users/search` 与公开资料、账号设置中的好友申请策略/陌生人私聊开关；`server/test/api.test.mjs` 扩展至 22 步并全部通过。
-- 客户端核心：`src-tauri/src/api.rs` 增加好友/私聊/用户搜索/公开资料/设置相关方法与类型；`src-tauri/src/commands.rs` 增加对应命令并注册到 `src-tauri/src/lib.rs`；桌面独立私聊窗口命令 `dm_window_open`（async，单例 `dm` 窗口，已存在时发送 `dm-peer-changed` 复用切换会话）、`dm_window_peer`、`dm_window_pin`、`dm_window_close`；`src-tauri/capabilities/default.json` 的 `windows` 增加 `dm` 以允许其 `event.listen`。窗口相关命令保持 `async fn`，避免同步命令在主线程创建 WebView 时死锁。
-- 前端：`src/lib/api.ts` 增加好友/私聊/窗口命令封装；`App.vue` 接入好友/私聊视图与事件（好友列表、待处理、添加好友、群组成员“发消息”、移动端内联私聊）；`FriendsSidebar.vue`、`FriendsHome.vue`、`DmChat.vue`、`ProfileDialog.vue`、`CreateGroupDialog.vue`、`Icon.vue`、`discord.css` 新增对应界面；`DmWindow.vue` 为独立私聊窗口根组件，`main.ts` 按 `getCurrentWindow().label` 区分挂载 `App` 或 `DmWindow`，窗口标题“Lume · 私聊”，`DmChat.vue` 的 `windowMode` 提供置顶/关闭按钮并移除对方语音状态标签。桌面端好友列表与群组成员菜单的“发消息”打开独立窗口；移动端与窄屏仍使用主界面内联私聊。
-- 验证：`pnpm build`、`cargo test`、服务端 22 步测试通过；Windows 桌面端经 CDP 实测单窗口复用切换会话（好友列表与群组成员入口）、置顶状态、关闭后重开、不显示对方语音状态；Android 端重新构建 debug APK 安装验证。
-- 已知限制：悬浮层消息通知入口（含点击打开独立私聊窗口）属于后续步骤；好友语音房邀请已于 2026-12-15 实现（见下）；用户搜索结果与任意他人资料卡均提供「发消息」入口，非好友默认允许陌生人私聊（可在资料设置关闭）；私聊拉黑/举报与管理员处理后台已于 2026-12-15 实现（见下）。
+### Rust（src-tauri/）
 
-### 私聊拉黑、举报与管理员处理（§2.5，2026-12-15）
+- `src/lib.rs`：初始化 Tauri、状态 `AppState { api, identity, voice, screen }`、注册新命令（无登录/群组命令）。
+- `src/api.rs`：`ApiClient`（base url、config、identity、room create/get、ws ticket、rtc token、fallback token）；REST 错误统一返回给前端。
+- `src/signaling.rs`：`SignalHandle`（tokio 任务 + 通道）；连接 WS、监听消息并 emit 到前端、发送、断开。
+- `src/commands.rs`：
+  - identity/room/ws/token commands。
+  - 屏幕分享（声网默认）：`screen_sources`、`screen_share_start`、`screen_share_stop`、`screen_share_state`、`screen_share_pause`、`screen_share_resume`、`screen_share_switch_source`、`screen_share_audio_suppress`、`screen_share_set_snapshot_allowed` 等，委托 `ScreenShareManager`。
+  - 语音：`voice_join` / `voice_leave` / `voice_toggle_mute` 等（使用 `voice_extras` + `agora`）。
+  - 凭据轮换在服务端/客户端逻辑：客户端拿主用 token 加入失败（额度/鉴权类错误）时调用 fallback token 命令切换；Token 到期自动续签。
+- `src/agora/`：Agora C++ native 引擎（Windows `native/src/lume_agora.cpp`，Android `AgoraVoice.kt` 与 C++）；语音是主路径。
+- `src/screen_share.rs`：声网屏幕分享（Windows/Android 源枚举、采集、发布）；作为默认分享路径，并暴露本地 Agora uid 供观看端匹配。
+- `src/p2p_share.rs`：Piik 原生采集/编码（`piik_native::capture`；H.264 硬件 Media Foundation 优先，回退软件 H.264/VP8，`capture/adaptation.rs` 自适应码率/丢帧）+ str0m SDP answer/ICE/DTLS/SRTP 发送端；`P2PShareManager` 多路 `ActiveShare`，事件 `p2p-share-event`；命令 `p2p_sources`/`p2p_preview`/`p2p_share_start`/`p2p_share_stop`/`p2p_share_pause`/`p2p_signal`；NAT 辅助：`preferred_local_ip`（netwatch）+ `portmapper`（UPnP/PCP/NAT-PMP）端口映射与 trickle 候选；已由 `lib.rs` 注册与托管，`main.rs` 入口处理 `capture::worker_entry()` 与 `Runtime::new()`。
+- 依赖与构建：`vendor/piik`、`vendor/str0m`、`vendor/net-tools`（来源见 project-memory 5.2）；Windows 构建需 vcpkg libvpx 与 `VPX_LIB_DIR`/`VPX_INCLUDE_DIR`/`VPX_VERSION`/`VPX_STATIC` 环境及 perl/nasm/cmake PATH。`cargo check`（lib+main）已通过；`cargo build` 进行中/待确认。
+- 未完成/注意：Piik 自有 `peer/preparation` 组网未并入，P2P 采用标准 WebRTC SDP 与浏览器观看端互通；接收端保持 WebView2/浏览器 `RTCPeerConnection`；Android 默认走声网分享，不支持 P2P 原生发送端。
+- 工具链：cargo/rustc 在 `C:\Users\Administrator\.cargo\bin`（1.100.1）；运行前设置 PATH。
+- 构建验证：`cargo check --manifest-path src-tauri\Cargo.toml` 已通过（含 lib+main，仅 warnings）；完整链接/打包与真机联调待验证。
 
-- 服务端：`server/migrations/0011_dm_safety.sql` 新增 `dm_blocks`、`dm_reports` 与 `users.dm_restricted_until/dm_restricted_at`；接口 `POST/DELETE /api/dms/:userId/block`、`POST /api/dms/:userId/reports`（分类 `spam/abuse/harassment/other`，必须填写说明，可附带消息）、`GET /api/dm/notices`、`POST /api/dm/notices/:id/read`、`GET /api/admin/dm-reports`、`POST /api/admin/dm-reports/:reportId/resolve`，`GET /api/channels/activity` 增加 `dmNotices`。拉黑后发送返回 403 `dm_blocked`（`blockedByMe/blockedMe`），被管理员限制期间返回 403 `dm_restricted` 并带 `restrictedUntil`；处理动作支持 `warning`/`dismiss`/`restrict_dm`（1 小时/1 天/7 天）；`users.is_admin` 由首个注册用户自动获得；举报只对管理员可见举报人，处理结果通知被举报人。账号注销与私聊清理同步清理新表。
-- 客户端：`src/lib/api.ts` 增加类型与接口；`src-tauri/src/api.rs`、`commands.rs`、`lib.rs` 新增拉黑/解除拉黑、举报、处理结果通知（列表/已读）、管理员举报列表/处理及动作标签等命令。`DmChat.vue` 增加安全菜单（拉黑/解除拉黑、举报弹窗、消息级举报、陌生人/拉黑/管理员限制提示、输入和发送禁用）；`AdminModerationDialog.vue` 提供管理员后台（风险关注用户、待处理/已处理举报、警告/限制私聊 1 小时/1 天/7 天/忽略、处理备注）；`ProfileDialog.vue` 在自己的资料设置中提供“打开私聊安全后台”入口；`App.vue` 轮询 `dmNotices` 并在顶部显示处理结果横幅（知道了/关闭），`discord.css` 增加对应样式。
-- 验证：服务端集成测试 31 步全部通过；`pnpm build`、`cargo check`、`cargo test`（6 项）通过；Windows 桌面端 CDP 实测举报提交、拉黑/解除拉黑、管理员后台“限制私聊 1 小时”处理、受限用户横幅与私聊输入禁用、API 403 `dm_restricted`；Android x86_64 模拟器实测受限提示与输入禁用、安全菜单与举报弹窗布局、系统返回键关闭弹窗并停留在私聊。
-- 已知限制：Android 后台系统通知已于 2026-12-15 实现（见「Android 后台系统通知」）；管理员后台当前只取最近的待处理/已处理举报，无分页；处理结果横幅“知道了”仅将通知标记已读并隐藏横幅，不会解除管理员限制。
+## Web 观看端（viewer/）
 
-### 第 3 步已落地部分（2026-12-15，进行中）
+- `viewer/src/App.vue`：
+  - 大厅：输入房间码或 URL `?room=`/`/room/<code>`；检查房间存在（`/api/rooms`）；校验后可进入。
+  - 连接房间 WS（role "viewer"），接收房间状态；成员列表用 `otherPeers` 排除自己避免重复显示。**信令主机回退（2026-12-21 m00898）**：`viewer/src/api.ts` 的 `roomWsUrls()` 在同源之外，对 `watch.<apex>` 追加 `cf-origin-watch.<apex>` / `cf-origin.<apex>` 候选（阿里云 ESA 会丢弃 WebSocket Upgrade 头，源站返回 426）；`App.vue` 的 `connectSocket()` 按候选重试（6s 连接超时）、成功后用 `wsPreferredUrl` 记住可用地址，失败切换下一个。
+  - 声网：`AgoraRTC.createClient({ mode: "live", codec: "vp8" })` + `setClientRole("host")`（live 模式 host 才能订阅 host 发布方的屏幕视频；重连/重新入会时重设角色），用主凭据 token 入会（join 失败按错误切换备用凭据）；订阅远端音频并播放（`setupAudio`，处理 autoplay 限制 `soundBlocked`、静音按钮）；订阅屏幕视频（`setupVideo`，按分享项 `agoraUid` **或** `sharerId` 匹配远端 uid，`agoraTrackKeyFor`/`entryMatchesAgoraUid` 兼容原生端数字 uid 与 Web 端字符串账号 uid）。
+  - 语音沟通（2026-12-21 m00002）：语音面板支持「开启麦克风 / 麦克风静音 / 关闭麦克风」；`enableMic` 用 `AgoraRTC.createMicrophoneAudioTrack()` 采集并 `publish` 到频道，`toggleMic` 切换 `setEnabled`，`stopMic`/`closeLocalMic` 取消发布并释放；权限被拒/无设备/被占用等错误提示；WS 重连重新入会时自动重新发布本地麦克风。服务端观看端 token privileges 为 `{1:3600, 2:3600}`（允许发布音频、禁止视频）。
+  - P2P 兜底（多路）：`syncShares()` 处理 `shares[]`，声网分享直接订阅屏幕流；`mode === "p2p"` 时每路 `ShareEntry` + `P2PRuntime`（独立 `RTCPeerConnection`、`shareId`）；向 `sharerId` 发带 `shareId` 的 offer，处理 answer/ICE 按 `shareId` 分发；9 秒未 connected → 该路 `fallbackToAgora()`；`signal-error` 也触发 fallback；暂停态显示“分享已暂停”。网格舞台同时显示多路。
+  - 仍不可分享屏幕（无屏幕采集逻辑）；网页端音频与视频均由声网房间承载。
+- 构建/部署：`cd viewer; pnpm build`（`vite.config.ts` 的 `outDir` 为 `../server/public-viewer`，直接写入 Worker 静态资源目录）；`cd server; pnpm exec wrangler deploy`。
+- 观看端 URL：`https://watch.chimu-claw.xyz/?room=<编码后的房间码>`（当前 ESA 未切换时可用 `https://cf-origin-watch.chimu-claw.xyz/?room=...` 验证）。注意：watch 经 ESA 时不支持 WebSocket Upgrade（HTTP 426 `expected_websocket`，HTTP API 正常），观看端通过 `roomWsUrls()` 自动回退到 `cf-origin-watch.chimu-claw.xyz` / `cf-origin.chimu-claw.xyz` 建立信令；桌面端信令用 apex `chimu-claw.xyz`（WS 正常）。
 
-- `server/src/agora_token.ts`：纯 Web API 的 Agora AccessToken2（Token007）签发，默认授予加入/发布音频/发布视频/发布数据四类权限，TTL 默认 3600 秒、上限 86400 秒；`validateAgoraCredentials` 校验 32 位十六进制 App ID / App Certificate。
-- `server/test/agora-token.test.mjs`：与官方 `agora-token` 的 `AccessToken2` 在相同参数下逐字节比对，并用官方库解析、校验签名与权限；`pnpm test:unit`。
-- `server/src/index.ts`：`POST /api/channels/:id/token`（需登录且为频道所属群组成员；返回 `{ rtc: { appId, channelName, userAccount, token, issuedAt, expiresAt, ttlSeconds, leaseId, replaced, leftChannelId } }`；未配置或凭据格式错误返回 503 `agora_not_configured`）。频道名直接使用频道 ID，`userAccount` 使用用户 ID。另新增 `GET /api/channels/:id/voice/state?leaseId=...` 与 `POST /api/channels/:id/voice/leave`（body `{ leaseId }`）：租约绑定频道 + 用户 + 当前登录设备会话（`session_hash`），同一设备续签复用 `leaseId`，新登录设备替换旧租约，同账号切换频道自动删除旧频道租约；权限被撤销（退出/被移出群组）后 `voice/state` 返回 403 `voice_revoked`，`expires_at` 过期返回 `{ active: false, reason: "expired" }`。
-- Rust：`src-tauri/src/api.rs` 增加 `RtcToken` 与 `create_rtc_token`；`src-tauri/src/commands.rs` 增加 `channel_rtc_token` 并注册到 `src-tauri/src/lib.rs`；前端 `src/lib/api.ts` 增加 `RtcToken` 类型与 `api.channelRtcToken(channelId)`。
-- 服务端配置：`AGORA_APP_ID`、`AGORA_APP_CERTIFICATE`（仅存 Cloudflare / 本地 `.dev.vars`），可选 `AGORA_TOKEN_TTL_SECONDS`；`.dev.vars` 不应提交到仓库。当前本地环境没有真实凭据；Windows 侧 SDK 适配已落地（见下），真实凭据下的双向通话验证尚未进行。
+## 域名 / 阿里云 ESA
 
-### 第 3 步新增（2026-12-15，Windows 适配完成）
+- ESA 站点已创建并验证：SiteId `195308166361200`，SiteName `chimu-claw.xyz`，CnameZone `floatweed.com`，InstanceId `esa-site-c0yo2ouel7nk`，active。
+- 验证 TXT：`_esaauth` = `verify_c2c62bc27841b22c8fb6103bda492baf`（CF 已添加）。
+- 配置已完成（2026-12-20）：
+  - ESA 记录（通过 OpenAPI 创建，使用用户提供的新 AccessKey）：`chimu-claw.xyz` → `cf-origin.chimu-claw.xyz`，`dl.chimu-claw.xyz` → `cf-origin-dl.chimu-claw.xyz`，`watch.chimu-claw.xyz` → `cf-origin-watch.chimu-claw.xyz`；均代理，RecordCname 为 `<host>.floatweed.com`。
+  - Cloudflare DNS：`@`、`dl`、`watch` 均为 DNS-only CNAME 指向对应 ESA RecordCname；`cf-origin.chimu-claw.xyz`（id `656b99e135dd43e64c8183de9923fee6`）、`cf-origin-dl.chimu-claw.xyz`（id `610dd888606d32e6581f687e97c87afd`）、`cf-origin-watch.chimu-claw.xyz`（id `964c10fcc2cd021e69a9bdbc4d1bef24`）为 AAAA `100::` proxied；`_esaauth` TXT；`_acme-challenge.<host>` DNS-only CNAME → `<host>.195308166361200.dcv.aliyun-esa.com`（ESA 托管 DCV，续签必需）。
+  - CF Worker routes：`chimu-claw.xyz/*` → chimu-blog；`chimu-claw.xyz/api/*`、`cf-origin.chimu-claw.xyz/api/*`、`cf-origin-watch.chimu-claw.xyz/*`、`watch.chimu-claw.xyz/*` → lume-api；`cf-origin.chimu-claw.xyz/*` → chimu-blog；`cf-origin-dl.chimu-claw.xyz/*`、`dl.chimu-claw.xyz/*` → lume-dl。无 CF custom domain 绑定。
+  - 证书：Let's Encrypt 免费证书（SAN 覆盖三域，到期 2027-03-19）。
+  - 验证：`https://chimu-claw.xyz/`、`https://chimu-claw.xyz/api/config`、`https://dl.chimu-claw.xyz/`、`https://watch.chimu-claw.xyz/`（含 JS/CSS 资源与 `/api/config`）全部 200。
+  - 注意：ESA 回源保留客户端 Host，因此 dl/watch 必须在 CF 有对应 Worker routes，否则 CF 返回 1000（DNS points to prohibited IP）。
+- 相关脚本：`%TEMP%\esa-debug.ps1`（签名调用 ESA OpenAPI）、`%TEMP%\esa-api.ps1`、`%TEMP%\esa-call.ps1`。
 
-- 原生媒体：`scripts/setup-agora-windows.ps1` 下载官方 Agora Native SDK for Windows v4.4.0 并解压到 git 忽略的 `src-tauri/vendor/agora/windows-x64`，复制 `agora_rtc_sdk.dll` 等 5 个核心 DLL 到 `src-tauri/resources/agora/windows-x64`；`src-tauri/tauri.conf.json` 的 `bundle.resources` 将 DLL 随安装包发布。`src-tauri/native/include/lume_agora.h` 定义仅含 C 类型/函数指针的窄 ABI；`src-tauri/native/src/lume_agora.cpp` 动态加载 SDK（不参与链接期导入），创建/加入/离开/静音/续签/音量回调并转换成统一事件；`src-tauri/native/build.rs` 对 SDK 适配层放宽头文件警告（现有 `lume_native.cpp` 仍保持 `/WX`）。
-- Rust：`src-tauri/src/agora/{mod.rs,native.rs,android.rs}`（`AgoraEngine`、统一事件类型与各平台后端）、`src-tauri/src/commands.rs`（`VoiceSession`（含 `lease_id` / `replaced` / `left_channel_id`）、`voice_join/voice_leave/voice_set_muted/voice_current`、`voice-event` 事件、后台事件监控线程、Token 到期前自动向 Worker 重新申请并 `renew_token`、后台语音租约监控 `spawn_voice_lease_monitor`（每 5 秒查询 `voice/state`，在 `replaced` / `expired` / `voice_revoked` / `unauthorized` 时清理本地状态并推送 `voiceLeaseEnded` 或 `unauthorized`））；`src-tauri/src/lib.rs` 启动监控线程并注册命令。
-- 前端：`src/lib/voice.ts`（语音 command 封装与事件类型，含 `VoiceParticipantView`）、`ChannelSidebar.vue`（频道列表的加入语音/语音中标记、底部语音状态面板：静音/离开/断线提示与音量条，用户面板）、`GroupPanel.vue`（主内容区语音舞台、加入语音入口与成员列表）、`App.vue`（`voice-event` 监听、加入/离开/静音、失败清理与提示，新增 `voiceLeaseEnded` / `unauthorized` 事件处理）。
-- 验证：`pnpm build` 通过；`cargo test` 6 项通过；`cargo build` 通过。Agora 冒烟工具 `agora_smoke` 与桌面端联调确认：Cloudflare 生成 Token → Rust 调用 DLL → Agora 返回错误 110（测试向量凭据无效）→ 前端提示“语音令牌失效，请重新加入语音”并清理语音状态；无 Agora 凭据的本地 8787 服务返回 503，界面提示“语音服务尚未配置，请联系管理员”；Discord 改版后的桌面端经 CDP 实测登录/登出、群组界面、邀请弹窗、加入语音失败提示均正常。测试向量凭据仅用于验证失败路径，不代表真实项目可用。
-- 已知限制：真实 Agora 凭据缺失，Windows 双向通话、延迟/音质与重连未能验收。
+## 待办清单（按优先级）
 
-### 第 3 步新增（2026-12-15，Android 适配完成）
+1. ~~前端 `pnpm build` 类型检查/构建~~ 已通过。
+2. Rust `cargo check` 确认（后台任务）；后续完整 `cargo tauri build` 与真机联调。
+3. 更新 `docs/project-memory.md`、`docs/design-handoff.md`（本文件已完成）。
+4. ~~ESA 记录、CNAME 切换与证书；验证 apex/dl/watch 通过 ESA~~ 已完成（2026-12-20）。
+5. 真机验证：
+   - 桌面 Windows：创建/加入房间（含中文长房间码）、声网语音、声网屏幕分享（默认）、声网失败切 P2P 直连兜底（Piik 原生采集 + str0m 发送）、备用凭据切换。
+   - Android：同上（声网屏幕分享；不支持 P2P 原生发送端；房间码完整显示）。
+   - Web 观看端：`watch` 域名进入，声网听语音 + 按 `agoraUid` 看声网屏幕，声网不可用时 P2P 观看兜底。
+6. ~~把 P2P 发送端替换为 Piik 原生 Rust 采集/str0m~~ 已按 m01427 集成（待真机联调）。
+7. 清理旧的 `.dev.vars` 无关项，并在 README/部署说明记录新域名与证书续签依赖（`_acme-challenge` CNAME 勿删）。
 
-- Android 原生：`src-tauri/gen/android/app/build.gradle.kts` 增加 `io.agora.rtc:voice-rtc-basic:4.6.4`；`src-tauri/gen/android/app/src/main/java/com/lume/client/AgoraVoice.kt` 创建 `RtcEngine`（`CHANNEL_PROFILE_LIVE_BROADCASTING`、`AUDIO_SCENARIO_GAME_STREAMING`、广播者角色、发布麦克风）并实现加入/离开/静音/扬声器/续签/事件队列；回调映射为与 Windows 相同的事件码（1 加入、2 重连、3 成员加入、4 成员离开、5 离开、6 错误、7 Token 将过期/请求、8 连接状态、9 本地音频、10 远程音频、11 音量、12 用户信息、13 发布状态）。
-- Rust：`src-tauri/src/agora/android.rs` 用 `jni` 0.21 + `ndk-context` 0.1 轮询 Kotlin 事件 JSON 并推入统一队列；通过 `Application.getClassLoader().loadClass("com.lume.client.AgoraVoice")` 获取应用类（避免原生线程 `FindClass` 失败），并将挂起的 Java 异常转成可读错误；`src-tauri/Cargo.toml` 增加 Android 专属 `jni`/`ndk-context` 依赖，`src-tauri/src/bin/agora_smoke.rs` 仅在非 Android 构建；C++ 适配层在无 SDK 的 Android 构建下不执行 `delete handle`。
-- 保活与权限：`LumeVoiceService.kt` 为 `microphone` 类型前台服务，语音期间常驻通知、离开时停止；`AgoraVoice.kt` 在 join 时启动、离开/失败时停止。`AndroidManifest.xml` 增加 `RECORD_AUDIO`（已有）、`FOREGROUND_SERVICE`、`FOREGROUND_SERVICE_MICROPHONE`、`POST_NOTIFICATIONS`、`MODIFY_AUDIO_SETTINGS` 等权限与 service 声明；`MainActivity.kt` 一次性请求麦克风与通知权限（Android 13+）。`AuthScreen.vue` 文案更新为“第 3 步 · 语音闭环”。
-- 验证：`pnpm tauri android build --debug --apk -t x86_64` 通过（APK `src-tauri/gen/android/app/build/outputs/apk/universal/debug/app-universal-debug.apk`）；`citro_test` x86_64 模拟器安装登录（测试账号）并点击“加入语音”：签发 Token → Agora Android SDK 初始化 → 返回错误 110 → 前端提示“语音令牌失效，请重新加入语音”，前台服务已停止；Discord 改版后的移动端验证了登录、频道单列切换、成员抽屉、返回按钮，并修复了 Android 三键导航栏覆盖底部区域的问题（`.dc-app`、弹窗底栏与 Toast 均加入底部安全区兜底 48px，已实机验证退出登录 Toast 位于导航栏上方）。Windows 桌面构建与 `cargo test` 6 项仍通过。真实 Agora 凭据缺失，双向通话/音质/延迟/重连与 Android 长时后台保活尚未验证。
+## 2026-12-20 第三轮改动（m02829 / m02830）
 
-### 第 7 步已落地部分（2026-12-15）
+- 语音模块 Discord 风重构：`RoomView.vue` 语音卡片改为连接状态头（`.voice-hero`）+ 6 键控制坞（`.voice-dock`：麦克风、扬声器、降噪、音乐、共享屏幕、录音）；麦克风单击静音、hover 出音量条；扬声器/降噪/音乐 hover 出面板。
+- 悬浮面板置顶：所有 hover 面板与成员右键菜单通过 `<Teleport to="body">` + `position: fixed` + z-index 900/950 渲染，不再被侧栏 overflow 裁剪。
+- 成员收听音量 0–300%：成员右键滑块 `max=300 step=5`；`commands.rs` 的 `voice_set_user_volume` clamp 为 0..=300。
+- 音乐共享：Rust 命令 `voice_music_apps` / `voice_music_status` / `voice_music_start` / `voice_music_stop`，事件 `voice-music-event`；Piik `AudioCapture::application(pid)` 采集单应用 loopback 或系统 loopback → PCM16 → Agora 自定义音轨（`lume_agora.cpp` 新 C API）。前端在音乐 hover 面板选择“系统音频”或某个应用。
+- 屏幕分享预览：Rust 命令 `p2p_preview(source_id)` 调用 Piik `capture::preview` 返回 JPEG data URL；`P2PSourceDialog.vue` 串行/双并发加载 16:9 缩略图。
+- 构建：`pnpm build`、`cargo build --release` 通过；旧 `target/release/lume.exe` 被运行中进程占用，新产物在 `target-alt/release/lume.exe` 并复制为 `target/release/lume-new.exe`。
+- Piik 可继续引入的候选（后续）：快捷键与按键说话（`windows_hotkeys.rs`）、远程控制/手柄（`input/`）、摄像头/OBS WHIP。
 
-- 数据：`server/migrations/0003_chat.sql` 为 `messages` 增加 `reply_to_id`（`REFERENCES messages(id)`）、`expired_at` 与 `idx_messages_channel_cursor`、`idx_messages_reply`，新增 `attachments` 表；`server/wrangler.toml` 增加 R2 绑定 `FILES`（桶 `lume-files`）。
-- 服务端 `server/src/index.ts`：`GET /api/config` 返回 `{ messageMaxBytes, messageMaxChars, retentionOptions }`（默认 25 MiB / 4000 字符 / `[30, 90]`，`MESSAGE_MAX_BYTES` 可覆盖）；`GET /api/channels/:id/messages` 支持 `before/after/limit` 游标分页、`q` 关键词（`content LIKE`）、`authorId`、`from/to` 时间范围与 `hasFile` 筛选，返回 `{ messages, hasMore }`（消息 DTO 含 `replyTo` 摘要，过期引用 `expired: true`，附件列表含 `id/fileName/contentType/sizeBytes/url`）；`POST /api/channels/:id/messages` 同时接受 JSON（`content`、`replyToId` 可选）与 `multipart/form-data`（`content` + 多个 `files`，消息与附件合计大小默认上限 25 MiB，0 字节文件拒绝，文本或附件至少一项），群内禁言/权限校验后写入 D1 与 R2；`GET /api/attachments/:id` 按群成员权限从 R2 返回附件；`POST /api/groups/:id/retention`（群主/管理员，body `{ retentionDays: number | null }`，仅允许 30/90/`null`）立即调用 `cleanupGroupMessages` 清理过期消息并写群事件 `retention_changed`；`scheduled` 定时任务遍历设置了保留期限的群组执行清理。`cleanupGroupMessages` 分批 200 条：删除 R2 对象与附件记录、将过期消息 `content` 置空并写 `expired_at`，保留行以支撑引用占位；过期消息不可再被回复（404 `reply_not_found`），`GET /api/groups/:id/events` 过滤过期消息事件。
-- 客户端 Rust：`src-tauri/src/api.rs` 新增 `get_app_config`、`set_group_retention`、`list_messages`（`MessageQuery`：`before/after/limit/q/authorId/from/to`）、`send_message`（无附件 JSON，有附件 multipart，用 `MessageDraft` 描述待上传文件）、`download_attachment`；`src-tauri/src/commands.rs` 新增 `AppConfig`、`AttachmentDownload` 以及 `app_config`、`group_set_retention`、`chat_messages`、`chat_send_message`、`chat_download_attachment` 命令（下载经 Tauri 保存对话框写入用户选择路径），并注册到 `src-tauri/src/lib.rs`；`Cargo.toml` 为 reqwest 开启 `multipart`、新增 `base64`。
-- 客户端 Vue：`src/components/ChatPanel.vue`（消息列表与按日期分隔、4 秒轮询同步（`after` 游标）、新消息悬浮提示与点击回底、加载更早消息保持滚动位置、搜索面板含关键词/发送者/日期、筛选提示条、回复预览与点击定位、附件待发送列表与上传进度/错误、附件下载、Enter 发送与 Shift+Enter 换行、`expose` 的 `reload`/`refresh`）；`src/components/GroupPanel.vue` 接入 `ChatPanel`（作为主内容滚动区的 `chat` 插槽）、群顶部保留期限入口与弹窗、`CreateGroupDialog.vue` 支持建群时选择保留期限（默认永久）、`src/lib/api.ts` 增加聊天/配置/保留期限命令封装与类型、`Icon.vue` 增加图标、`src/discord.css` 增加聊天与保留期限样式并改为引用 `src/assets/lume-icon.png` 作为群组栏 Logo；`src/discord.css` 移动端单列下聊天视图复用现有布局。
-- 验证：`server/test/api.test.mjs` 扩展至 18 步并全部通过（含私聊/权限、回复、附件上传下载、搜索与保留期限、过期引用）；另有专项验证脚本（`.qa/chat-retention-check.mjs`，未入库）覆盖到期清理；`pnpm build`、`cargo test`（6 项）通过；Windows 桌面端经 CDP 实测发送/回复/附件上传下载/搜索/轮询同步与未读提示/历史分页/保留期限切换，移动宽度（390×844）布局正常；Android x86_64 模拟器安装 APK 并实测登录、进入频道查看历史消息、输入并发送文本消息，修复了软键盘弹出时输入区被遮挡的问题（`MainActivity.kt` 在 `android.R.id.content` 上监听 `WindowInsetsCompat.Type.ime()`，按 `max(0, ime.bottom - navigationBars.bottom)` 设置底部 padding，WebView 随键盘缩小且输入区紧贴键盘上方；移动端隐藏“Enter 发送”提示）。
-- 已知限制与待确认：单条消息大小上限暂定默认 25 MiB（`MESSAGE_MAX_BYTES` 可覆盖），保留期限默认永久、可选 30/90 天，大小上限数值待用户确认；聊天实时同步当前采用 4 秒轮询 `after` 游标而非 WebSocket；当前系统事件（邀请加入、公开加入、转让群主、角色调整、解散预告/撤销）均已在群组动态与聊天流展示。
+## 2026-12-20 第四轮改动（m03739）
 
-### 在线状态（§2.2，2026-12-15）
+- 硬件 H.264 + 自适应：P2P 发送端编码顺序 H.264 硬件（Media Foundation）→ H.264 软件 → VP8 软件；`capture/adaptation.rs` 做码率/丢帧自适应；`P2PShareStart` 返回 `shareId/sourceName/fps/bitrate/codec/hardware`；`p2p-share-event` 含 `bitrate`/`share` 事件。
+- 暂停/恢复 + 多路：Rust `P2PShareManager.shares: HashMap<shareId, ActiveShare>`，每路独立 `stop_tx/pause_tx/control`；命令 `p2p_share_pause(shareId?, paused)`；服务端 `room.ts` 改为 `shares[]`（最多 8 路，`shareId` 全局唯一、`share-pause`），兼容旧 `share` 字段；桌面端 `RoomView.vue` 与 Web 观看端 `viewer/src/App.vue` 支持多路网格舞台与暂停/恢复/单路停止。
+- NAT 辅助：`p2p_share.rs` 用 netwatch 取默认路由网卡局域网 IP 作 host candidate；`portmapper::Client` + `netwatch::interfaces::HomeRouter` 做 UPnP/PCP/NAT-PMP 端口映射，映射地址晚到/变化时以 trickle ICE 追加候选。
+- 部署：Worker `lume-api` version `e6f6b3c1-cd77-471b-89f1-299a2f5f01c9`（含多路房间逻辑与新版观看端资源）；`wrangler.toml` 补上 `watch.chimu-claw.xyz/*` 路由（之前仅通过 API 添加，`wrangler deploy` 会覆盖掉）；生产验证 `https://watch.chimu-claw.xyz/` 与 `/api/config` 200。
+- 验证：viewer `pnpm build`、根目录 `pnpm run build`、`cargo check --lib`、server `pnpm test` 全部通过；`cargo build --release` 与真机联调待做。
 
-- 服务端：`server/migrations/0005_presence.sql` 新增 `user_presence`（`status` 取值 `online/idle/dnd/invisible`、`voice_visible`、`last_seen_at`）；`server/src/index.ts` 新增 `GET/PUT /api/auth/presence`（`PUT` 仅接受合法 `status`/`voiceVisible`/`heartbeat`），登录、注册、me 与状态接口都会刷新 `last_seen_at`；`PRESENCE_ONLINE_WINDOW_MS = 5 * 60 * 1000`，超过 5 分钟无心跳对外显示离线；`visiblePresenceStatus` 将隐身映射为离线；群成员、好友列表/搜索与公开资料 DTO 返回 `status`，成员/好友 DTO 的 `inVoice` 仅在对方 `voice_visible` 开启时返回；不暴露所在群组/频道。
-- 客户端 Rust：`api.rs` 增加 `PresenceSettings`/`PresenceStatus` 与 `get_presence`、`update_presence`、`presence_heartbeat`；`commands.rs` 新增同名 Tauri 命令并注册在 `lib.rs`；`MeResponse`/`PublicUser`/`Member` 类型携带 presence 与 `inVoice`。
-- 前端：新增 `src/components/PresenceMenu.vue`（底部用户面板，弹出在线/空闲/勿扰/隐身与“向他人显示‘语音中’”开关）；`ChannelSidebar.vue`、`FriendsSidebar.vue` 底部用户面板接入；`App.vue` 维护 `presence` 状态、每 60 秒心跳、8 秒好友/当前群详情轮询，状态变更后刷新好友与群详情；`DmWindow.vue` 也维持心跳；`FriendsHome.vue`、`ProfileDialog.vue`、`DmChat.vue`、`GroupPanel.vue` 及侧栏私信行显示状态点与文本（`presenceDot`/`presenceLabel`）；`discord.css` 追加对应样式。
-- 验证：`server/test/api.test.mjs` 扩展至 23 步通过；`pnpm build`、`cargo test`（6 项）、`cargo check` 通过；Windows 桌面端经 CDP 实测在线→空闲→隐身切换、语音可见性开关、好友列表显示对方“勿扰”、私聊窗口头部显示对方状态；Android x86_64 模拟器安装 debug APK 实测用户面板状态显示、状态菜单弹出与切换空闲正常。
-- 已知限制：勿扰已用于屏蔽群组消息/私聊/好友申请的应用内提醒（见「群组消息提醒与未读红点」）；按设备本地关闭勿扰同步已于 2026-12-15 落地（`PresenceMenu.vue` 的「在此设备关闭勿扰同步」开关，`lume:ignore-dnd-sync`，开启后状态仍同步但本设备照常提醒）；空闲目前为手动状态，无操作超时自动判定未实现；在线超时判定依赖 5 分钟窗口。
+## 2026-12-20 第五轮修复（m04536）
 
-### 群组禁言（§2.4，2026-12-15）
+- toast：全局 `.toast-region` 定位改为顶部居中（`top: 18px; left: 50%; transform: translateX(-50%)`），`.toast` 改为胶囊（`border-radius: 999px`、横向 inline-flex 居中、`padding: 9px 18px`）；入场动画从上方滑入；移动端同步为顶部居中。
+- 音乐应用识别：修复 `src-tauri/native/src/lume_share_ext.cpp` 的 `lume_share_ext_list_audio_apps` 计数调用提前返回导致 `voice_music_apps` 永远为空的问题；现始终枚举默认渲染设备的音频会话，按 pid/进程名去重并排除自身进程。
+- 扬声器静音：`RoomView.vue` 扬声器按钮单击 `toggleSpeakerMute()`（静音存上次音量并设为 0，再点恢复；手动滑块 >0 取消静音、=0 进入静音），按钮图标/标签/危险色与 `aria-pressed` 同步。
 
-- 服务端：`server/migrations/0006_moderation.sql` 为 `group_members` 增加 `muted_until`（毫秒时间戳，空为未禁言）与 `idx_group_members_muted`；`POST /api/groups/:id/members/:userId/mute`（body `{ durationSeconds }`，仅接受数字 3600/86400/604800）与 `DELETE` 同路径解除禁言，要求操作者为群主/管理员且按角色校验（管理员不可禁言群主，群主不可被禁言，管理员只能管理普通成员）；成员 DTO 返回 `mutedUntil`。禁言期间发送消息、申请语音 Token、带租约查询 `voice/state` 均返回 403 `muted`（含 `mutedUntil`）；带租约查询被禁言时同时删除该语音租约。
-- 客户端 Rust：`api.rs` 的 `Member.muted_until`、`mute_member` / `unmute_member`；`commands.rs` 与 `lib.rs` 注册 `member_mute` / `member_unmute`；语音租约监控把 `muted` 映射为 `voiceLeaseEnded`（“你已被禁言，语音连接已断开”）。
-- 前端：`GroupPanel.vue` 成员状态行展示“禁言中 · 剩余 …”，成员操作菜单提供“禁言 1 小时 / 24 小时 / 7 天”或“解除禁言”，本人被禁言时“加入语音”按钮禁用并显示“禁言中”；`ChatPanel.vue` 在输入区上方显示禁言横幅与剩余时间并禁用附件、输入框和发送；`App.vue` 在进入被禁言状态或禁言到期时弹出私下 Toast 并静默刷新群组详情；`discord.css` 增加对应样式，无悬停设备常显成员操作入口。
-- 验证：服务端 24 步集成测试、`pnpm build`、`cargo check`、`cargo test`（6 项）通过；Windows 桌面端 CDP 实测群主禁言/解除禁言与被禁言成员视图，Android x86_64 模拟器实测成员禁言标记、成员操作菜单、被禁言成员登录提示、语音按钮禁用与输入区禁言提示。
-- 已知未完成：角色权限/禁言完整规则见 `docs/project-memory.md` 第 2.4 节；群组解散预告与本机归档已实现，见下一节。
+## 2026-12-20 第六轮改动（m09220）
 
-### 群组举报与处理记录（§2.4，2026-12-15）
+- 移除房间语音卡片中的「空闲 / P2P 优先，失败自动切声网」提示行（删除 `.voice-share-row` 模板与样式、`remoteShare`/`shareActiveLabel` computed）；P2P 失败自动切换声网的逻辑不变。
+- 移除首页创建/加入房间表单下的小字注释。
+- 开屏动画：
+  - 发版前端 `src/components/SplashScreen.vue`：深色极光背景 + 光点上升 + 呼吸/扩散光环 + logo 模糊缩放进入 + 光扫 shimmer + 进度条；`App.vue` 用 `splashVisible` + `SPLASH_MIN_MS = 1750` 控制最短展示时长，`boot()` 完成后平滑淡出（缩放+模糊），5 秒兜底隐藏；`prefers-reduced-motion` 降级。
+  - `index.html` 内联 `#initial-splash` 作为 WebView 首帧静态开屏（深色背景 + `lume-logo-light.png` + 「语音 · 屏幕分享」），`main.ts` 挂载后移除。
+  - Android 原生层：`res/drawable/launch_screen.xml`（`@color/launch_background` + 居中应用图标）、`values-v31/themes.xml` 配置 `windowSplashScreenBackground` / `windowSplashScreenAnimatedIcon` / `windowSplashScreenAnimationDuration`，`values/themes.xml` 与 `values-night/themes.xml` 的 `Theme.lume` 设置 `android:windowBackground`。
+- 构建：`pnpm exec vue-tsc --noEmit`、`pnpm run build` 通过；旧 `target/release/lume.exe` 被运行中的 Lume 进程占用（os error 5），使用 `CARGO_TARGET_DIR=src-tauri/target-alt` 执行 `pnpm tauri build --no-bundle` 生成 `src-tauri/target-alt/release/lume.exe`（46,441,472 bytes），并复制为 `src-tauri/target/release/lume-new.exe`。
+- Android：`pnpm tauri android build --apk --target aarch64` 需 `ANDROID_HOME`/`NDK_HOME`/`JAVA_HOME` 与 Rust Android targets；Android 不启用 `p2p_share.rs`（经 `p2p_share_android.rs` 桩模块注册同名空/占位命令），`voice_music_apps` 在 Android 返回空列表。本地 release 签名位于 `.qa/release/lume-release.jks`（`keystore.properties` 已指向并重新生成，均被 gitignore）。产物：`src-tauri/gen/android/app/build/outputs/apk/universal/release/app-universal-release.apk`（59,984,526 bytes，2026-12-20 10:59，V2 已签名）。
 
-- 服务端：`server/migrations/0007_reports.sql` 新建 `group_reports`（举报：分类 `spam/abuse/harassment/other`、说明、可选 `message_id`、状态 `open/resolved`、处理决定 `warning/mute/remove/no_action`、处理说明、处理人与时间）与 `group_moderation_log`（动作 `warning/mute/unmute/remove/no_action/note`、备注、禁言时长、操作者、目标与时间）。路由：`POST /api/groups/:id/reports`（`requireMember`，目标不可为自己，`other` 必须填说明，可选 `messageId` 必须属于本群且作者为目标）；`GET /api/groups/:id/moderation`（`requireManager`，返回 `{ reports, log }`，举报含举报人/目标/引用消息摘要）；`POST /api/groups/:id/reports/:reportId/resolve`（`requireManager`，校验角色权限；`mute` 按固定时长 3600/86400/604800 写入 `muted_until` 并返回 `mutedUntil`；`remove` 复用移出成员逻辑并清理黑名单与 open 举报；写日志）；`POST /api/groups/:id/moderation-notes`（`requireManager`，目标不可为自己，写 `note` 日志）。成员的 open 举报在目标被移除/退出时清理，处理时未决举报批量写入 resolved。
-- 客户端 Rust：`api.rs` 新增 `ReportCreated`、`GroupModeration`、`GroupReport`、`ModerationLogEntry` 等类型与 `create_report` / `group_moderation` / `resolve_report` / `add_moderation_note`；`commands.rs` 与 `lib.rs` 注册 `member_report` / `group_moderation` / `report_resolve` / `moderation_note`。
-- 前端：`ChatPanel.vue` 非本人消息操作区新增“举报”；`GroupPanel.vue` 顶栏群主/管理员显示“处理记录”，成员操作菜单新增“举报”与“添加处理备注”，实现举报弹窗（分类 chips、补充说明）、处理备注弹窗与处理记录宽弹窗（待处理/已处理举报、决定与禁言时长、处理说明、处理日志，含刷新）；`src/lib/api.ts` 增加类型、方法与标签函数；`Icon.vue` 增加 `flag`/`shield`/`note`；`discord.css` 追加举报/处理记录样式及移动端 `.modal-backdrop` 底部安全区（`calc(12px + max(env(safe-area-inset-bottom, 0px), 48px))`）。
-- 验证：`server/test/api.test.mjs` 25 步全部通过；`pnpm build`、`cargo check`、`cargo test`（6 项）通过；Windows 桌面端 CDP 实测成员举报、群主添加处理备注、群主从消息举报成员、处理记录面板、以“禁言 1 小时”处理举报并解除禁言、被禁言成员视图；Android x86_64 模拟器实测成员端举报弹窗提交与群主端处理记录面板/“无需处理”流程。
+## 2026-12-20 第七轮改动（m09481）
 
-### 群组解散预告与本机完整归档（§2.4，2026-12-15）
+- 可爱字体与糖果 UI：`package.json` 加 `@fontsource-variable/baloo-2` / `@fontsource/zcool-kuaile`（`main.ts` import），`tokens.css` 的 `--font-sans`/`--font-display` 优先这两套并补齐 `--candy-*`；浅/暗主题重做为糖果色；HomeView 加彩球/星星、渐变边框、大号标题；首屏按钮「创建房间/加入房间」字号放大。
+- 开屏动画重写：`SplashScreen.vue` 奶油糖果风（彩色 blob、字符气泡、双环、`lume-logo-color.png`、渐变条），`index.html` 的 `#initial-splash` 首帧同步；`App.vue` 的 `.app-frame-inner` 加模糊+位移+缩放过渡动画。
+- 屏幕共享实时预览：`RoomView.vue` 对本地发送端每 ~1.2s `invoke("p2p_preview")` 更新 `localPreviews`（暂停时显示暂停态）。
+- 画质/帧率选项恢复：`P2PSourceDialog.vue` 加 QUALITY_PRESETS / FPS_PRESETS，`p2p_share_start` 增加 `width`/`height` 参数（默认 1920×1080）并传给 `capture::Settings`；`p2pShare.ts` 的 start options 扩为 `{fps,bitrate,width,height}`。
+- 修复 Web 观看端加入房间：`viewer/src/App.vue` 删掉 `await client.setClientRole("audience")`（RTC 模式不支持，会抛 INVALID_OPERATION）；viewer 重建并 deploy 到 Worker（version `fa60d3d5-4ca8-41c0-82bb-5cf490a9209b`）。
+- 构建：`pnpm exec vue-tsc --noEmit`、`pnpm run build`、`cd viewer && pnpm build`、`cargo check --lib` 通过。
 
-- 服务端：`server/migrations/0008_dissolution.sql` 为 `groups` 增加 `dissolve_at`、`dissolve_requested_at`、`dissolve_revoked`，并新建 `voice_history`（`action` 为 `joined/left/replaced`，随群组删除级联清理），在语音加入/离开/替换时记录历史。路由：`POST /api/groups/:id/dissolve`（仅群主，`{ durationSeconds }` 仅 3600/86400/604800，已排期返回 409 `dissolve_already_scheduled`，写 `dissolve_scheduled` 群事件）、`POST /api/groups/:id/dissolve/cancel`（仅群主；未排期或已撤销过返回 409；撤销后 `dissolve_revoked` 永久为真，可重新排期但不能再撤销，写 `dissolve_revoked` 事件）、`GET /api/groups/:id/archive`（仅群主，返回群组、频道、成员、消息（含已移除成员历史消息与过期占位）、角色记录、系统事件与语音历史的完整清单，供客户端在本机生成归档；服务端不保存归档）。解散预告期间创建邀请、兑换邀请与公开加入返回 409 `group_dissolving`，成员仍可退出。到期后由 `requireMember` 惰性触发 `purgeGroup`（删除 R2 附件并删除 `groups` 行，外键级联清空成员/频道/消息/举报/语音历史）或 `scheduled` 调用 `purgeDueGroups` 清理；`handleGetGroup` 等接口返回 404 `group_not_found`。
-- 客户端 Rust：`api.rs` 新增 `schedule_group_dissolve`、`cancel_group_dissolve`、`export_group_archive` 与 `GroupDissolveResult`、`GroupArchive` 等类型；`commands.rs` 与 `lib.rs` 注册 `group_schedule_dissolve`、`group_cancel_dissolve`、`group_archive_export`。`group_archive_export` 请求归档清单后在客户端本机生成目录 `Downloads/Lume-Archive-<群名>-<时间戳>/`（`download_dir` 不可用时回退 app data 目录），写入 `lume-group-archive.json`（`formatVersion`、`exportedAt`、`group`、`channels`、`members`、`messages`、`roleHistory`、`systemEvents`、`voice`）并保存所有附件到 `attachments/`；归档仅保存在本机，群组删除后客户端本地缓存与消息随界面状态清空。
-- 前端：`GroupPanel.vue` 顶栏新增“群组”按钮打开群组管理弹窗（仅群主可用），展示当前解散预告倒计时与历史，提供发起解散预告（1 小时/24 小时/7 天，需二次确认勾选）、撤销解散预告、导出完整归档到本机（显示保存路径与附件成功数）并说明本机归档边界；`Group` 类型新增 `dissolveAt/dissolveRevoked/canRevokeDissolve`。群组详情顶部新增解散预告横幅（倒计时、无撤销入口或按权限显示撤销按钮），到期后自动刷新并离开该群组。`ChannelSidebar.vue` 在群名旁显示“待解散”，群组菜单与顶栏“邀请”在预告期间禁用；`App.vue` 在群组到期刷新时切回可用群组或空状态。
-- 验证：`server/test/api.test.mjs` 26 步全部通过；`pnpm build`、`cargo test`（6 项）通过；Windows 桌面端经 CDP 实测群主发起 1 小时预告（二次确认、群组事件）、撤销预告并验证仅可撤销一次、重新排期后普通成员视角无撤销按钮、成员随时退出群组、群组管理弹窗导出归档（`lume-group-archive.json` 含消息/系统事件/成员/频道/角色记录/语音历史与 `attachments/`）、倒计时到点后界面自动移除该群组且 D1/R2 清理完成。Android x86_64 模拟器手工复验通过：群组管理弹窗、预告横幅、归档导出（`Android/data/com.lume.client.debug/files/Download/Lume-Archive-<群名>-<时间戳>/`）与撤销预告后群组恢复；并修复 Android 状态栏覆盖页头的问题（`MainActivity.kt` 根布局按 `systemBars()` 设置上/左/右 padding）。已知限制：归档中系统事件保留原始 JSON 载荷，前端文案解码留待后续优化；归档暂不支持在应用内重新导入/回放。
+## 2026-12-20 第八轮改动（m09916/m09917）
 
-### 账号注销（§2.2，2026-12-15）
+- UI 取色与 logo 对齐：主色 navy `#374254`、sky `#80d8e8`、mint `#80e4c7`、coral `#fca084`。`src/styles/tokens.css` 浅/暗主题与 `--candy-*` 变量重写；`base.css` 的 logo 滤镜改用 `--logo-brand-filter`；HomeView 背景/卡片/标题与 SplashScreen、`index.html` 首帧同步换色。
+- Web 观看端与客户端视觉统一：`viewer/src/styles.css` 重写，`viewer/src/tokens.css` 复制桌面 tokens，`viewer/src/main.ts` 引入相同字体（MiSans + Baloo 2 + ZCOOL KuaiLe）与共享样式，`viewer/index.html` 使用同款首帧 splash 与 `lume-logo-color.png`；`viewer/src/App.vue` 加入主题切换（localStorage `lume:theme`，同桌面），大厅与房间模板/样式按客户端风格重写。
+- 构建与部署：桌面 `pnpm run build` 通过；Windows release 构建（`CARGO_TARGET_DIR=src-tauri/target-alt`，旧 `lume.exe` 被运行中进程占用）复制到 `src-tauri/target/release/lume-new.exe`；Android release（`aarch64` → universal APK，62,442,126 bytes，12:06）通过；viewer 构建后 `wrangler deploy`（version `4f027802-64bf-4fcd-a02a-1615997b0c05`），生产 `https://watch.chimu-claw.xyz/` 200。
 
-- 服务端：`server/src/index.ts` 新增 `POST /api/auth/account/delete`（需登录，body `{ password }`）。密码错误或为空返回 400/403 `invalid_password`；用户仍拥有群组时返回 409 `delete_owned_groups` 并在 `error.groups` 中列出群名，要求先转让或解散；成功后删除该用户的群成员关系、黑名单、入群邀请、语音租约与语音历史、消息与附件（含 R2 对象）、好友关系/分组/申请/拒绝记录/私聊会话与已读、在线状态/角色记录/举报与处理记录、会话及用户行，并利用外键级联兜底。
-- 客户端 Rust：`api.rs` 新增 `delete_account` 请求；`commands.rs` / `lib.rs` 注册 `delete_account` 命令，成功时清除 `session.json` 与内存会话态。
-- 前端：`src/lib/api.ts` 增加 `deleteAccount` 与错误详情类型；`ProfileDialog.vue` 个人资料抽屉底部新增“注销账号”危险区（说明、展开二次确认、当前密码输入、取消/确认、行内错误）；`App.vue` 监听 `account-deleted` 事件，清理会话并回到登录页，提示“账号已注销，你的数据已从服务器删除”；`discord.css` 追加危险区样式。
-- 验证：`server/test/api.test.mjs` 扩展至 27 步全部通过；`pnpm build`、`cargo check`、`cargo test`（6 项）通过；Windows 桌面端 CDP 实测错误密码/空密码、群主未转让时的群组列表提示、转让后注销成功、旧令牌与旧账号登录均 401、群成员/好友关系清理；Android x86_64 模拟器实测打开个人资料弹窗、滚动展开确认、输入密码注销成功、返回登录页并显示 toast，API 验证登录与旧令牌均 401。
+### 第九轮：降饱和、简化 UI（m10237）
 
-### 头像与群组图标（§2.6，2026-12-15）
+- 视觉方向：用户反馈“UI 设计还是简单一些好，色彩太浓了”。整体改为中性灰白底 + 低饱和青灰单一强调色，装饰元素大幅精简。
+- `src/styles/tokens.css`：浅色 bg `#f6f8fa`、accent `#4c8a99`；暗色 bg `#1f252d`、accent `#8db6c2`；`--candy-*` 与所有 `*-soft`/`--stage-*` 变量同步降低饱和度；legacy accent 阶梯更新为低饱和 rgba。
+- `src/components/HomeView.vue`：删除 `.candy-blobs` 模板与全部 blob/spark CSS 和关键帧；背景改纯色 `var(--bg)`；eyebrow 改为纯文字；删除 `.hero-pop`、卡片 `::before` 彩色顶条与彩色边框，卡片改 1px 边框、14px 圆角、`--shadow-sm/md`，hover 只变边框/阴影；action-icon 改中性方块；watch-note 改 1px 边框纯 surface。
+- `src/components/SplashScreen.vue`、`index.html`、`viewer/index.html`：删除 blob/字符气泡/双环/点阵/渐变条/三维阴影，只保留 logo 卡片（1px 边框、20px 圆角）+ Lume 字标 + “语音 · 屏幕分享” + 3px 进度条（单色 accent）。
+- `viewer/src/tokens.css`：从桌面 `tokens.css` 复制同步；`viewer/src/styles.css`：body 纯色背景，按钮/输入/icon-btn 改 1px 边框 + `--r-md`，去掉硬阴影/渐变；`viewer/src/App.vue`：删除 candy-blobs 模板与 CSS，eyebrow 纯文字、hero 去 `.hero-pop`，card/panel/stage 改 1px 边框 + 小圆角 + 轻阴影，stage-cell/stage-empty 去径向渐变，avatar 去渐变改中性/accent-soft。
+- 构建部署：`pnpm run build`、viewer `pnpm run build` 通过；`wrangler deploy` version `29e7bf85-f5dd-4498-babc-ddfdf8b057cc`；`https://watch.chimu-claw.xyz/` 返回 200 并引用新 bundle；Windows release（target-alt）通过，复制为 `src-tauri/target/release/lume-simple.exe`（48,878,080 bytes，12:18），因 `lume-new.exe` 也被运行中进程占用；Android universal APK 重新构建通过（62,442,126 bytes，12:22）。
 
-- 服务端：`server/migrations/0009_media.sql` 为 `users` 增加 `avatar_key/avatar_updated_at`、为 `groups` 增加 `icon_key/icon_updated_at`。`POST /api/auth/me/avatar`、`DELETE /api/auth/me/avatar` 处理当前用户头像（multipart `file`，仅 PNG/JPEG/WebP，≤2 MB，旧文件从 R2 删除）；`GET /api/users/:id/avatar` 需鉴权返回图片；`GET/POST/DELETE /api/groups/:id/icon` 处理群组图标（群主/管理员可写，成员可读，旧文件删除）。用户/群组/好友/成员/消息/私聊等 DTO 返回对应的 `avatarUpdatedAt`/`iconUpdatedAt` 时间戳，客户端据此失效缓存。
-- 客户端 Rust：`api.rs` 增加媒体上传/删除/读取方法；`commands.rs` 与 `lib.rs` 注册 `avatar_upload`、`avatar_delete`、`avatar_get`、`group_icon_upload`、`group_icon_delete`、`group_icon_get`。
-- 前端：`src/lib/avatarCache.ts` 按对象 key 缓存 blob URL；`src/components/UserAvatar.vue` 与 `GroupIcon.vue` 统一渲染图片或首字/文字占位，并用于群组栏、频道栏、聊天消息、成员列表、好友/私聊、个人资料与群组管理；`ProfileDialog.vue` 支持更换/移除头像，`GroupPanel.vue` 群组管理弹窗支持更换/移除图标；`discord.css` 增加对应样式并修复移动端私聊窗口显示；`ChatPanel.vue` 补全解散相关系统事件文案。
-- 验证：`server/test/api.test.mjs` 扩展至 28 步全部通过；`pnpm build`、`cargo test`（6 项）通过；Windows 桌面端 CDP 实测头像上传/移除/非法格式提示、群组图标上传并同步到群组栏与聊天消息；Android x86_64 模拟器实测群组栏、个人资料头像渲染与群组管理图标区布局。
+### 第十轮：标题、观看端修复与低延迟优化（m10379 / m10468）
 
-### 群组消息提醒与未读红点（§2.6，2026-12-15）
+- 标题/品牌字样改为「天天开心！」：`AppChrome.vue` 窗口标题、`HomeView.vue` 与 `viewer/src/App.vue` 品牌字标、`tauri.conf.json` 窗口标题、`index.html` 与 `viewer/index.html` 的 `<title>`。
+- 修复观看端成员列表被拉伸：`viewer/src/App.vue` 中成员头像/标签上的角色修饰类 `app` 与根容器 `.app { min-height: 100vh }` 冲突，改为 `is-app`（模板与 `.avatar.is-app` / `.tag.is-app` CSS 同步）。
+- Web 观看端新增全屏：舞台 `.stage-header` 右侧加全屏按钮（`stageRef.requestFullscreen()`、`fullscreenchange` 同步状态、`:fullscreen` 样式铺满）。
+- 屏幕分享延迟优化（参考 Piik）：`p2p_share.rs` 的 str0m 配置增加 `.set_bwe_smoothing(false)`、`.set_rtcp_report_interval_audio(1s)`，并在 `Event::MediaAdded` 视频流上调用 `direct_api().stream_tx_by_mid(mid, None).set_unpaced(true)`（类似 Piik 的 unpaced display）；`viewer/src/App.vue` 与 `src/lib/p2pShare.ts` 接收端 `ontrack` 对视频 receiver 设置 `jitterBufferTarget = 0` / `playoutDelayHint = 0`。
+- 构建：viewer `pnpm build` 并将 `server/public-viewer` 部署到 Worker（version `1016362b-7ce2-411f-87c2-e899cf03981d`）；桌面 `vue-tsc` / `pnpm build` / `cargo check --lib` 通过。
 
-- 服务端：`GET /api/channels/activity`（`handleChannelActivity`）返回 `messages`（跨群最近消息，带群名/频道名/作者名/附件标记）、`channels`（当前所选群组的频道最新时间与作者，用于未读红点）与 `cursor`；排除本人消息、仅返回成员所在群组、支持 `since`/`limit` 参数校验与游标推进。`server/test/api.test.mjs` 扩展至 29 步。
-- Rust：`api.rs` 新增 `ChannelActivityMessage/ChannelActivityChannel/ChannelActivityResponse` 与 `channel_activity(since, limit)`；`commands.rs`/`lib.rs` 注册 `channel_activity` 命令。
-- 前端：`src/lib/api.ts` 增加类型与 `channelActivity`；`App.vue` 登录后启动通知会话，每 4 秒轮询（聚焦时立即轮询），维护 `channelLatest`、`channelSeen`（localStorage `lume:channel-seen:<uid>`）、通知游标（`lume:notify-cursor:<uid>`）、DM 最后消息指纹与好友申请集合；`pushNotice` 显示可点击 Toast（标题+摘要，最多 4 条提醒，6.5 秒消失），频道提醒点击跳转对应群组/频道，私聊提醒调用独立私聊窗口入口，好友申请提醒切到待处理页；`ChannelSidebar.vue` 接收 `unreadChannelIds` 并在频道行显示红点；窗口在前台且正在查看的频道/私聊不提醒并标记已看；勿扰状态屏蔽所有提醒但保留未读。
-- Windows 系统级通知：接入 `@tauri-apps/plugin-notification`（2.8.1）与 `tauri-plugin-notification`（2.8.1），`src-tauri/src/lib.rs` 注册插件、`src-tauri/capabilities/default.json` 授予 `notification:default`；`App.vue` 的 `setupSystemNotifications()` 在登录后初始化通知权限（仅 Tauri 桌面环境；Android 端后台通知由原生服务实现，见「Android 后台系统通知」），`sendSystemNotification()` 在 `document.hidden || !document.hasFocus()` 时随 `pushNotice` 发送标题/摘要一致的系统通知，`onAction` 恢复并聚焦主窗口；勿扰（含本机忽略勿扰）、前台查看同一频道/私聊不提醒等规则与 Toast 保持一致。Windows 上需通过已安装的 NSIS 应用身份发送，系统通知注册表项 `HKCU\Software\Microsoft\Windows\CurrentVersion\Notifications\Settings\com.lume.client\LastNotificationAddedTime` 可验证送达。
-- 验证：`server/test/api.test.mjs` 29 步通过、`pnpm build`、`cargo test`（6 项）通过；Windows 桌面端 CDP 实测频道提醒与红点、同群/跨群 Toast 点击跳转并清除红点、正在查看频道不提醒、勿扰屏蔽提醒但保留红点、私聊提醒与好友申请提醒；Android x86_64 模拟器安装 debug APK 实测跨群 Toast 与频道红点正常、Toast 位于底部安全区上方。
-- 验证（系统通知）：`pnpm build`、`cargo check`、`cargo test`（6 项）通过，Android x86_64 debug APK 重新构建通过；Windows 安装版（NSIS `Lume_0.1.0_x64-setup.exe`，18.64 MiB）最小化且状态在线时由另一账号发消息，`LastNotificationAddedTime` 更新时间，确认系统通知送达；窗口聚焦时不触发系统通知（时间戳不变），勿扰时最小化也不触发，切回在线并最小化后恢复触发。
-- 边界：应用内 Toast、Windows 桌面系统级通知与 Android 后台系统通知（见下）均已支持；悬浮层通知入口与空闲自动判定留待后续。勿扰通知屏蔽与本机忽略勿扰同步均已落地并验证。
+### 第十一轮：真全屏与 Android 横屏（m10634）
 
-### 好友语音房邀请（§2.5，2026-12-15）
+- 桌面端全屏：`src/components/share/ShareStage.vue` 的 `setNativeFullscreen(on)` 调用 `getCurrentWindow().setFullscreen(on)`（Tauri 窗口层 OS 全屏），在 `enterFullscreen`/`exitFullscreen`/`onBeforeUnmount` 中切换；`isAndroidRuntime()` 时跳过（Android 窗口本身已全屏、Tauri 调用无效）。全屏舞台样式改为 `inset: 0`，删除桌面端为标题栏/窗口圆角预留的 `top` 偏移。`src-tauri/capabilities/default.json` 增加 `core:window:allow-set-fullscreen` 权限。
+- Android 横屏：`enterFullscreen` 中调用 `applyViewerOrientation("landscape")`（经 `MainActivity.setScreenOrientation`，`landscape=2` 为 sensorLandscape）；`exitFullscreen` 时若仍有分享保持横屏，否则恢复 `auto`；原有「有分享即横屏」的 watch 逻辑保留。
+- 构建：`pnpm exec vue-tsc --noEmit`、`pnpm run build`、`pnpm tauri build --no-bundle` 通过。
+- 已知限制：Android WebView 原生 `<video>` 全屏仍被 wry `RustWebChromeClient.onShowCustomView` 立即 `onCustomViewHidden` 拦截，P2P 远端视频控件自带的原生全屏按钮在 Android 无效。
 
-- 服务端：新增 `server/migrations/0010_voice_invites.sql`（`voice_invites` 表：id/group_id/channel_id/from_user_id/to_user_id/accepted_at/created_at/expires_at 及索引）与 `handleCreateVoiceInvite` / `handleAcceptVoiceInvite` / `handleDeclineVoiceInvite`；路由 `POST /api/friends/:friendId/voice-invite`（仅好友且邀请者正在该语音频道、10 分钟有效、同好友+频道复用待处理邀请）、`POST /api/voice-invites/:id/accept`（仅被邀请人，校验好友/群成员/禁言/邀请者仍在语音；404 `invite_not_found`、409 `invite_handled`/`inviter_not_in_voice`、410 `invite_expired`、403 `not_friends`）、`DELETE /api/voice-invites/:id`（忽略/删除自己的待处理邀请）；`GET /api/channels/activity` 返回 `voiceInvites`（仅好友关系存在、邀请者仍在语音、被邀请人仍在群且群未解散、未过期未处理且未接受）。修复 `voice_sessions.expires_at` 以秒存储但多个查询用毫秒 `Date.now()` 比较的问题（统一 `Math.floor(now / 1000)`）；`server/test/api.test.mjs` 扩至 30 步通过。
-- 客户端：Rust `api.rs`/`commands.rs`/`lib.rs` 新增 `invite_friend_to_voice`、`accept_voice_invite`、`decline_voice_invite` 命令；`src/lib/api.ts` 增加 `VoiceInvite`/`VoiceInviteAccepted` 类型与封装；`ChannelSidebar.vue` 语音面板新增「邀请好友」按钮；新增 `src/components/VoiceInviteDialog.vue`（搜索好友、邀请成功置为「已邀请」）；`App.vue` 顶部 `voice-invite-stack` 展示邀请卡片（邀请人、群组/频道、加入/忽略），接受后调用 `joinVoice` 并在成功后跳转到对应群组频道；`discord.css` 增加弹窗、卡片与移动端样式。
-- 验证：`pnpm build`、`cargo check`、`cargo test`（6 项）、`node server/test/api.test.mjs` 30 步通过；Windows 桌面端 CDP 验证收到邀请卡片并忽略（服务端删除）、重新邀请后接受（卡片消失、按既有测试凭据失败 110 提示）、注入当前语音会话状态打开「邀请好友」弹窗并发送邀请（好友收到）；Android x86_64 模拟器安装 debug APK 验证邀请卡片显示、加入与忽略并更新服务端，接受后跳转到对应频道。
-- 边界：真实 Agora 凭据仍缺失，接受邀请后的真实语音加入仍会以测试凭据失败（110）提示；Android 端邀请弹窗未单独截图复测（复用 Modal 组件）。
+### 第十二轮：下载站改版与重新发布（m10840）
 
-### 本机设置与数据（§2.10，2026-12-15）
+- `site/index.html` 整页重写：浅色默认 + 暗色切换（localStorage `lume:theme`，与客户端同一套 token）；字体自托管（`site/assets/fonts.css` + `site/assets/fonts/`，Baloo 2 Variable + ZCOOL KuaiLe，由 `.qa/prep-site-fonts.cjs` 从 `node_modules` 生成）；暗色主题下字标切换为 `lume-logo-light.png`；hero 用纯 CSS 模拟房间界面；`[id] { scroll-margin-top: 76px }`。
+- 只发布两个包：`Lume-0.1.0-win-x64-setup.exe`（NSIS 安装包，33,705,420 bytes）与 `Lume-0.1.0-android-arm64.apk`（62,442,158 bytes）；`site/downloads/SHA256SUMS.txt` 与页面 `data-sha` 同步；旧截图、旧 x86_64 APK、旧 portable exe 从 R2 删除。
+- 部署：R2 桶 `lume-dl` 上传页面/字体（97 个 woff2）/安装包/清单共 105 个对象；`site/worker/src/index.js` 增加 `woff2`/`woff` MIME；`site/worker/wrangler.toml` 改为 routes（`cf-origin-dl.chimu-claw.xyz/*`、`dl.chimu-claw.xyz/*`），避免 `custom_domain` 与 ESA CNAME 冲突导致的 100117；`wrangler deploy` 成功（version `84a3a5ff-d556-44ad-92ab-0e93ac9f3fc7`）。
+- 线上验证：`https://dl.chimu-claw.xyz/`、`/assets/fonts.css`、`/assets/lume-logo*.png`、`/downloads/SHA256SUMS.txt`、两个安装包（HEAD，带 `attachment` 与 immutable）全部 200；旧 portable/x86_64 地址 404。
 
-- 前端：`ProfileDialog.vue` 自己的资料设置内新增「本机设置与数据」区（`GroupPanel`/`ChannelSidebar`/`FriendsSidebar` 所在视图的底部齿轮均可打开）；「清除本机设置…」展开确认面板，固定清除本地偏好与缓存（`localStorage` 中所有 `lume:` 前缀键，包括勿扰本机同步与未读/通知游标，以及后续回放确认记录；`avatarCache.ts` 的 `clearMediaCache()` 清空头像/图标内存图片缓存），「同时退出登录」默认不勾选，勾选后需二次确认。`App.vue` 新增 `handleClearLocalSettings(logoutAfter)`：清理 `lume:*` 键与 `clearMediaCache()`、重置 `ignoreDndSync`；未退出登录时 Toast 后 `window.location.reload()`，勾选退出登录时调用现有 `logout()`。保留云端文字消息/附件，不删除用户主动保存的文件。
-- 验证：`pnpm build`、`cargo test`（6 项）、`node server/test/api.test.mjs` 30 步通过；Windows 桌面端 CDP 实测清除后仍登录且勿扰本机开关被清除、文字消息保留；勾选退出登录后先出现二次确认、取消勾选复位确认态、再次确认后退出到登录页且本地 `lume:` 键为空，重新登录后历史消息仍在；Android x86_64 模拟器安装 debug APK 实测本机设置面板布局与清除后仍登录。
-- 群组系统事件展示补全（2026-12-15）：`ChatPanel.vue` 的 `systemText` 与 `GroupPanel.vue` 的 `eventViews` 补齐 `ownership_transfer` 与 `member_role` 中文文案；未知类型或 JSON 内容回退为「群组设置发生了变更」，修复聊天流与群组动态直接显示 `member_role` / `ownership_transfer` 原始字符串的问题；桌面端 CDP 验证通过。
-- 边界：当前本地偏好仅有勿扰本机同步与未读/通知游标，回放确认（§2.7）尚未实现；附件下载为临时 Blob（不落盘），悬浮层通知入口、录音/截图等仍待后续。
+### 第十三轮：声网优先、Android 房间码、观看端声网匹配、弃用清理与性能（2026-12-20）
 
-### Android 硬件返回键与通知权限边界（2026-12-15）
+- 屏幕分享优先级改为**声网优先、P2P 兜底**：`RoomView.startShare()` 直接打开声网选源；声网启动/发布失败、语音未连接或观看端发来 `agora-unavailable` 时由 `fallbackAgoraToP2P()` 自动改用 P2P 直连（桌面 Windows，Piik 原生发送）。`isP2PCaptureSupported()` 改为仅桌面 Windows 返回 true（Android 不再误判为可 P2P 发送）。
+- 观看端声网共享不显示修复：服务端 `ShareState` 新增 `agoraUid`（`share-start` 携带，`room.ts` 校验并随 `shares[]` 广播，移除旧 `share` 单对象兼容字段）；`RoomView.announceAgoraShare()` 从 `screen_share_state` 取本地 Agora uid 并上报；`viewer/src/App.vue` 的 `setupVideo`/`tryPlayAgora` 按 `entry.agoraUid` 匹配远端 uid（未登记时退回 `sharerId`）。
+- Windows 声网舞台 UI 修复：`ShareStage.vue` 的 `.share-stage` 补 `flex: 1 1 auto; height: 100%; min-height: 0`，在 `.stage-item.agora-stage` 中撑满舞台格。
+- Android 房间码显示不全修复：`RoomView.vue` 与 `viewer/src/App.vue` 移动端媒体查询中 `.room-code` 取消 `max-width` 截断、允许换行（`white-space: normal; word-break: break-all`）；桌面端保持单行省略。
+- 弃用清理：删除 `tauri-plugin-notification` 插件（Rust/JS/Cargo/package/capabilities `notification:default` 与旧窗口 `dm`/`voice-overlay`）；删除 Android `LumeNotificationService.kt` 及 Manifest 中对应 service/权限；`MainActivity.kt` 重写，去掉旧通知/旧聊天跳转（`__lumeNativeOpen`/`__lumeNativeVoiceAction`）与 `EXTRA_*` 常量；`LumeVoiceService.kt` 移除通知 action 按钮；`api.rs` 移除旧 `{error:{code,message}}` 兼容；`Icon.vue` 移除未使用图标。
+- 性能：降低 `RoomView` 本地 P2P 预览调用频率/可见性门控、`ScreenView` 轮询降频、`viewer` 定时器与重连退避清理（详见源码）。
+- 文档：`docs/project-memory.md` 与 `docs/design-handoff.md` 同步声网优先/`agoraUid`/清理记录。
+- 构建与部署：
+  - Windows `pnpm tauri build` 通过，NSIS `src-tauri/target/release/bundle/nsis/Lume_0.1.0_x64-setup.exe` 33,551,647 bytes；Android `pnpm tauri android build --apk --target aarch64 --split-per-abi` 通过，arm64 APK 61,982,442 bytes（universal/x86_64 APK 为旧产物未重建）。
+  - `server/` 下使用 `CLOUDFLARE_API_TOKEN`（来自 `C:\webflu\.qa\cf-token.txt`）并**显式**设置 `CLOUDFLARE_ACCOUNT_ID=87d323d3afb0d96f5f14b84afe02497c` 后 `wrangler deploy` 成功（不显式设置时 wrangler 会请求 `526fc44a...` 账号并报 10000）；Worker `lume-api` 新 version `4c6c322d-6c04-465c-b8ff-12c43d1d6083`，viewer 静态资源新 bundle `assets/index-C2E3TUq5.js`（1,657,163 bytes）、`assets/index-CiKf7VK1.css`。
+  - 线上验证：`https://watch.chimu-claw.xyz/` 200 且引用新 bundle；`https://chimu-claw.xyz/api/health` ok；`POST /api/rooms` 创建成功，`GET /api/rooms/<code>` 返回 `{"peers":[],"shares":[]}`（无旧 `share` 字段）。
+  - 下载站：`site/downloads/`、`SHA256SUMS.txt`、`site/index.html` 的大小/`data-sha`/下载链接同步并上传 R2（`lume-dl`）；因旧包在 ESA 边缘缓存且带 immutable，链接加 `?v=<hash 前 8 位>`（Windows `36b220d8`、Android `4dc95fe0`）后 HEAD 返回新长度 33,551,647 / 61,982,442。
+  - ESA 检查：apex/watch/dl 均返回 `Server: ESA` 与 `via: ens-cache...`（dl 由 ESA 回源到 `lume-dl` Worker 并返回 `x-site-cache-status`），ESA 加速已生效；`watch.chimu-claw.xyz` 的 HTML 为 `CF-Cache-Status: MISS`（ESA 层返回动态），`assets` 正常缓存。
+### 第十四轮：重新构建并发布 Windows / Android / Web / 下载站（2026-12-20 19:14–19:26）
 
-- 返回键：`src/lib/backGuard.ts` 提供 `registerBackDismiss(close)` / `dismissTopBack()`；`Modal.vue`、`ProfileDialog.vue`、`FriendsHome.vue`（好友分组弹窗）在挂载时注册关闭回调并在卸载时释放。`App.vue` 挂载时设置 `window.__lumeHandleBack = handleHardwareBack`（卸载时删除）：先调用 `dismissTopBack()` 关闭顶层弹窗；若当前为移动端 `mobileView === "chat"` 则切回 `mobileView = "channels"` 并返回 `true`；其余情况返回 `false` 交回原生退出。
-- 原生：`MainActivity.kt` 在 `onCreate` 注册 `OnBackPressedCallback`，通过递归查找到的 `WebView.evaluateJavascript` 调用 `window.__lumeHandleBack()`，返回字符串 `true` 时拦截返回键，否则调用 `finish()`。
-- 权限：Android 暂不提供系统级通知的旧边界已于 2026-12-15 随「Android 后台系统通知」实现调整——`AndroidManifest.xml` 重新加入 `POST_NOTIFICATIONS` 并增加 `FOREGROUND_SERVICE_DATA_SYNC` 与 `LumeNotificationService` 声明，`MainActivity.kt` 启动时请求麦克风与通知权限（Android 13+）；Windows 系统级通知不受影响。
-- 验证：`pnpm build` 与 Android x86_64 debug APK 通过；模拟器实测群组管理弹窗、个人资料弹窗返回关闭且应用存活；聊天视图返回频道/好友列表；根页面返回退出应用；根页面返回后进程退出。
+- 前端 `pnpm run build` 通过（`dist/assets/index-7uwXFSzL.js` 248.72 kB、`index-BkryNQ95.css` 302.73 kB）；viewer 重新构建后内容未变（`wrangler deploy` 提示无新静态资源）；`server/` 重新部署 `lume-api` 新 version `8859265a-d2c6-470b-a8bc-89fc22820a9a`（需显式 `CLOUDFLARE_ACCOUNT_ID=87d323d3afb0d96f5f14b84afe02497c`）。
+- Windows `pnpm tauri build` 通过：NSIS `Lume_0.1.0_x64-setup.exe` 33,554,731 bytes，SHA256 `374d1b6c890a241bea3f011338daf2d3e3d495cf84a9db9c6216d6a23a5c79e8`；`lume.exe` 47,973,376 bytes。注意 Windows 与 Android 构建不能并行（两者都执行 `pnpm build`，Vite 会报 "Found another Vite build process"）。
+- Android `pnpm tauri android build --apk --target aarch64 --split-per-abi` 通过；Gradle 曾判定 up-to-date，删除 arm64 APK 后重打包，产物 61,982,442 bytes（与上一轮字节一致，SHA256 `4dc95fe0...`）。
+- 下载站：新包覆盖 `site/downloads/`，更新 `SHA256SUMS.txt`、`site/index.html`（Windows 链接 `?v=374d1b6c`、大小 32 MB；Android `?v=4dc95fe0`、59.1 MB），上传 R2 `lume-dl` 4 个对象并重新部署 `site/worker`（version `af3c8f4d-786c-4ff0-af5b-ba95f43ac0c8`）。
+- 线上验证：`https://dl.chimu-claw.xyz/` 链接/哈希为最新，两个安装包 HEAD 长度 33,554,731 / 61,982,442；`SHA256SUMS.txt` 一致；`watch.chimu-claw.xyz` 仍为 `index-C2E3TUq5.js`；`/api/health` ok。
 
-### Android 后台系统通知（§2.6/§2.9，2026-12-15）
+### 第十五轮：Android 观看声网共享修复（m04798，2026-12-20 19:48–19:59）
+- 现象：Android 端进入房间后看不到 Windows 端发布的声网屏幕共享。
+- 根因：`src/App.vue` 的 `onMounted` 用 `if (desktop)` 守卫 `initScreenShare()`，而 `desktop = dataset.desktop === "true"` 在 Android 上恒为 false（`src/lib/theme.ts` `detectDesktopHost()` 以 `tauri && !android` 判定），导致 Android 端从未注册 `screen-event` / `screen-metrics` 监听：`src/lib/screenShare.ts` 的 `remoteShares` 永远为空 → `RoomView` 的 `agoraShares` 为空 → `ShareStage`/`ScreenView` 不挂载 → 原生 `ScreenShareOverlay` 收不到 `screen_view_sync`，因此无声网共享画面。Android 原生侧（`AgoraVoice.kt` 加入频道用 `joinChannelWithUserAccount`、`autoSubscribeVideo=true`；`screen_share.rs` Android `handle_agora_event` 的 `UserInfo`/`RemoteVideoState`/`FirstRemoteVideoFrame` → `publish_remote`；`screen_view_sync` → `ScreenShareOverlay`）链路本身完整。
+- 修复：`src/App.vue` 增加 `const embedded = "__TAURI_INTERNALS__" in window;`，`onMounted` 中 `if (embedded) { await initScreenShare(); ... }`（桌面端与 Android 均初始化；桌面行为不变，Android 仅观看、仍不本地发起共享）。
+- 构建与发布：`pnpm run build` 通过（`dist/assets/index-CCERR7Xn.js`、`index-DG06otKr.css`）；`pnpm tauri android build --apk --target aarch64 --split-per-abi` 通过，arm64 APK 61,982,442 bytes，SHA256 `b04d6ba09a88d7247cdb21a2e6c3357f7d450ade04dc3f0ca74c0be42bb27876`；`site/downloads/` 覆盖并更新 `SHA256SUMS.txt`、`site/index.html`（Android `?v=b04d6ba0`、`data-sha`），上传 R2 `lume-dl` 后重新部署 `site/worker`（version `96f08838-ad43-4c09-8400-cbea78cba434`）；线上验证下载页哈希、APK HEAD 长度 61,982,442、`SHA256SUMS.txt` 一致。Windows 安装包本轮未重新构建（该改动在 Windows 上等价无变化）。
 
-- 原生：新增 `LumeNotificationService.kt`（`dataSync` 前台服务，常驻通知 id 1002 与消息通知 id 2100+；每 5 秒读取 `session.json`/`lume-notify.json`，轮询 `/api/channels/activity`、`/api/dms`、`/api/friends`、`/api/auth/presence`，按游标/基线去重后发送频道、私聊、好友申请、语音邀请与管理通知；勿扰时按 `ignoreDnd` 决定是否提醒；通知附带 `lume_target_type`/`lume_group_id`/`lume_channel_id`/`lume_peer_id` extra 供点击跳转）。`LumeVoiceService.kt` 前台通知显示群组名与频道名并复用 `ic_stat_lume`；`AgoraVoice.kt` 增加 `updateForeground`；`MainActivity.kt` 的 `onNewIntent`/`handleIntent` 将通知点击转成 `window.__lumeNativeOpen(JSON)`、语音通知操作转成 `window.__lumeNativeVoiceAction(...)`，`onPause` 启动服务、`onResume` 停止服务并取消消息通知；`AndroidManifest.xml` 恢复 `POST_NOTIFICATIONS`、增加 `FOREGROUND_SERVICE_DATA_SYNC` 与新服务声明。
-- Rust：`commands.rs` 新增 `background_notify_sync(ignore_dnd, cursor)` 原子写入 app data 的 `lume-notify.json`；`voice_join` 增加可选 `groupName`，语音加入/静音/离开时同步更新前台通知；`native.rs`/`android.rs` 的 `AgoraEngine` 增加 `update_foreground`；`lib.rs` 注册新命令。
-- 前端：`src/lib/api.ts` 增加 `backgroundNotifySync`；`src/lib/voice.ts` 传递 `groupName`；`App.vue` 启动/恢复通知会话时同步后台通知配置，Android 回前台/进后台时重置基线（`resetBackgroundBaselines`/`prepareAndroidResume`）避免重复 Toast；`isWindowActive()` 在 Android 改用 `visibilityState === "visible"`（规避 WebView 未触摸时 `hasFocus()===false` 导致正在查看频道仍弹提醒），`isViewingChannel()` 在移动端要求 `mobileView === "chat"`；`handleNativeOpen`/`handleNativeVoiceAction` 处理原生跳转与语音通知操作。
-- 验证：`pnpm build`、`cargo check`、`cargo test`（6 项）通过；Android x86_64 模拟器实测后台频道/私聊/好友申请/语音邀请通知、点击通知跳转到对应频道/私聊/待处理页且不重复 Toast、勿扰屏蔽与忽略勿扰、前台查看频道/私聊不提醒、非查看页面 Toast、通知权限请求与语音通知静音/离开操作。
-- 边界：后台轮询 `/api/auth/presence` 会刷新 `last_seen_at`，服务存活期间账号显示在线/勿扰；`dataSync` 前台服务在 Android 14+ 受系统 6 小时限制；从最近任务划掉应用不会停止常驻通知服务（需通过通知或应用内退出登录停止）；真实 Agora 凭据下的后台语音持续通话未验证。
+### 第十六轮：ESA 不缓存 HTML、悬浮面板层级、全屏/画中画、房间号复制、移动端头部、稳定性与自定义房码复用（m05372、m05497，2026-12-20）
 
-## 6. 实现前必须先读
+- ESA HTML 缓存：删除 ESA 站点 `195308166361200` 的 3 条缓存规则（`html-root-watch`、`html-root-dl`、`html-root-apex`，原 `BypassCache: cache_all`），`ListCacheRules` 归零；`site/worker/src/index.js` 对 html/txt/json 返回 `cache-control: no-cache`（安装包保持 `public, max-age=31536000, immutable`）；重新部署 `lume-dl`（version `a064453b-0eb7-4c4e-bf07-6385ac23b797`）。线上：dl HTML `Cache-Control: no-cache` + `x-site-cache-status: DYNAMIC`，watch HTML `DYNAMIC` / `CF-Cache-Status: MISS`，安装包仍 `HIT` + immutable。ESA 写操作使用 `%TEMP%\esa-post.ps1`（POST + Action/ExtraJson + 严格 RFC3986 签名）。
+- Windows 悬浮面板（音量条等）被原生视频盖住：`RoomView.shareOverlaySuspended`（`openPop`/`peerMenu`/`sourcePickerOpen`/`agoraDialogMode` 打开时）传 `ShareStage :suspended`，`ScreenView` 隐藏原生叠加层；`ShareStage` 自身「更多」菜单打开时也 suspend。
+- 屏幕分享按钮：`RoomView.startShare()` 在 `iAmSharing` 时改为 `stopAllShares()`（关闭自己的全部声网/P2P 分享），控制坞图标与文案切换为「停止屏幕分享/停止共享」。
+- 全屏与画中画：`ShareStage` 全屏时顶栏浮层化、视频区铺满，视频下方 HUD 提供麦克风/扬声器/画中画/退出快捷控制（HUD 在原生叠加层之外，因 Windows 原生视频窗口会盖住 HTML）；`ShareStage` 新增 `micMuted`/`speakerMuted`/`voiceJoined`/`pipSupported`/`pipActive` props 与 `toggle-mute`/`toggle-speaker-mute`/`toggle-pip` emits；桌面画中画用 `WebviewWindow("lume-pip", watchUrl + "&pip=1", alwaysOnTop)`，Android 画中画用 `MainActivity.enterPictureInPicture()` + `lume-pip-change` 事件；Android 沉浸全屏用 `screen_view_fullscreen` → `MainActivity.setImmersiveFullscreen`（WindowInsetsControllerCompat 隐藏/恢复系统栏）；viewer 增加画中画（`video.requestPictureInPicture`，声网 track 转 video）与 `pip=1` 紧凑模式、全屏隐藏 header。
+- 房间号：去掉独立复制按钮，`<button class="room-code" @click="copyRoomCode">` 单击复制；移动端头部换行/排版调整（房间码不截断、状态/主题/离开按钮重新排布，`share-link` 文案在窄屏隐藏）。
+- 稳定性：`signaling.rs` 增加 12s 连接超时、55s 无消息心跳超时重连；viewer WS 55s 无消息主动重连、`online`/`visibilitychange` 立即重连并修复重连定时器在未 open 时不再重试的问题；声网 `connection-state-change` DISCONNECTED 时指数退避重新 `joinAgora`。
+- 自定义房码复用：`RoomDO` `/internal/create` 仅当 `peers().length > 0` 才 409，否则覆盖重建（重写 meta、清空 `shares`、10 分钟 alarm）；`/ws` 连接清 alarm，最后成员断开后 10 分钟清理；`index.ts` 409 文案「该房间码正在使用中，请换一个或直接加入」。
+- 构建部署：root `pnpm build` 通过（`dist/assets/index-DIEpj6ry.js` 257.30 kB、`index-CLStum2k.css` 304.36 kB）；viewer `pnpm build` 通过（`index-Bj8XVqyM.js`、`index-BGP3ujEJ.css`）；`cargo check` 与 server 测试通过。`lume-api` version `bc0ec337-a113-4d3c-b842-88f7d4e54c5f`；Windows NSIS 33,570,515 bytes（SHA256 `d607fe29d0045616742376d6d3a5d3438dc0f855cf96a8a9811c6b1e79379593`）；Android arm64 APK 61,982,466 bytes（SHA256 `6a9725207b78a165199caf14592c8d1726d87d81f817997e07068bd56e2a212a`）；下载页 `?v=d607fe29` / `?v=6a972520`、`SHA256SUMS.txt`、R2 对象已更新并验证线上长度与哈希一致。
 
-1. `docs/project-memory.md` 第 2 节（已确认产品决策）。
-2. `docs/project-memory.md` 第 3 节（架构与职责边界）。
-3. `docs/project-memory.md` 第 4 节（待验证项）。
-4. `docs/project-memory.md` 第 5 节（逐项验证顺序）。
+### 第十七轮：ESA HTML 缓存恢复、Android 全屏横屏/操作栏、双指缩放、浮层挖洞、画中画、深色 logo（m06317，2026-12-20）
 
-## 7. 第一件事
+- **ESA HTML 缓存恢复（取代第十六轮）**：站点 `195308166361200` 重建 3 条缓存规则 `html-root-watch`、`html-root-dl`、`html-root-apex`（`EdgeCacheMode: override_origin`、`EdgeCacheTtl: 300`、`BrowserCacheMode: follow_origin`、`QueryStringMode: ignore_all`、`BypassCache: cache_all`）。线上验证 HTML `X-Site-Cache-Status: MISS → HIT`（Age 0-1，`X-Site-Cache-Time: 300`）。发版流程：上传 R2/部署 Worker → `PurgeCaches`（`%TEMP%\esa-post.ps1`，POST）→ 预热新 `?v=` 安装包 URL（首次回源 ~100 KB/s）。
+- **Android 仅全屏横屏**：`ShareStage.vue` 进入全屏 `applyViewerOrientation("landscape")`，退出全屏 / 卸载恢复 `auto`；不再因存在分享而自动横屏。
+- **双指缩放**：`ScreenView.vue` 增加两指 pinch 缩放与中点平移（pointer events、`applyPinch`、pointer capture），鼠标滚轮/双击/拖拽缩放保留；`touch-action: none` 仅在有缩放能力且放大时启用。
+- **浮层不再隐藏视频（原生层挖洞）**：`RoomView.shareOverlaySuspended` 只保留 `sourcePickerOpen || agoraDialogMode !== null`；音量/降噪/音乐/成员菜单不再触发隐藏。`ShareStage` 的 `.share-hud` 与悬浮控件标记 `data-screen-hole`；`ScreenView.measureHoles()` 采集其视口矩形并随 `screen_view_sync` 发送 `holes`；Rust `screen_share.rs` 换算为覆盖层局部矩形（`OverlayGeom.holes`），Windows `lume_share_ext_set_overlay_region` 用 `CombineRgn(RGN_DIFF)` 从原生视频窗口区域挖洞，Android `ScreenShareOverlay.HoleFrameLayout` 用 `clipOutRect` / `clipRect(DIFFERENCE)` 裁剪。HUD 显隐/全屏切换后 `refresh()` 立即重同步。
+- **Android 全屏单击显隐操作栏**：`ShareStage.onStageTap(pointerType)` 对非鼠标点击视频区切换 `barVisible`，`.share-chrome`/`.share-hud` 加 `is-idle` 自动隐藏；进入全屏自动开始隐藏计时。
+- **画中画有画面**：viewer `.is-pip` 与 `.stage:fullscreen` 舞台单格占满（grid 行高/宽高修正），`pip=1` 连接前显示加载态；桌面画中画仍为 `WebviewWindow("lume-pip", watchUrl + "&pip=1", alwaysOnTop)`。
+- **深色模式白色 logo**：`src/assets/lume-logo-light.png`（白色字标 + 彩色点）；`HomeView`、`SplashScreen`、`App`、`viewer/App.vue` 在 `html[data-theme="dark"]` 下切换为 logo-light。
+- **构建发布**：root `pnpm build` 通过；viewer `index-CIYjwfSW.js` / `index-DDoPGVMh.css`；`lume-api` version `9617f573-5e07-4ff5-86ec-909bae05e246`；Windows NSIS 33,610,871 bytes（SHA256 `2665c61f...`）；Android arm64 APK 62,031,618 bytes（SHA256 `ee8a55fc...`）；下载页 `?v=2665c61f` / `?v=ee8a55fc` 与 `SHA256SUMS.txt` 已更新；`lume-dl` version `27caa76c-fe7f-4777-ac06-a2b54f09cd49`；线上长度/哈希/内容验证通过（HTML 缓存 MISS→HIT）。
 
-**Android 后台系统通知**（§2.6/§2.9，2026-12-15）已完成并在 Android x86_64 模拟器验证：原生前台服务轮询频道/私聊/好友申请/语音邀请/管理通知、通知点击跳转、勿扰与本机忽略勿扰、前台查看不提醒与回前台基线去重、语音前台通知显示群组/频道与静音/离开操作；**Android 硬件返回键与通知权限清理**保持通过（通知权限边界已随后台通知调整，见上）；**Windows 系统级通知**（§2.6 最小化/未聚焦时通过 Tauri 通知插件发送系统通知、点击恢复主窗口、沿用勿扰与正在查看不提醒规则）已完成并在 Windows 安装版验证；**本机设置与数据**（§2.10 清除本机偏好与内存图片缓存、保留文字消息与附件、不删除用户主动保存文件，退出登录需二次确认）已在 Windows 桌面端与 Android 模拟器验证；此前完成的**好友语音房邀请**（§2.5 邀请/接受/忽略接口、活动接口 `voiceInvites`、语音面板入口、邀请弹窗与顶部邀请卡片）、**群组消息提醒与未读红点**（§2.6）、**头像与群组图标**（§2.6）、**账号注销**（§2.2）、**群组解散预告与本机完整归档**（§2.4）保持通过。下一步按第 5 节顺序继续：第 2.4 剩余实时主持能力（语音内移出、服务器静音、共享权限、录制规则等，需结合真实 Agora 凭据）；第 3 步仍受真实 Agora App ID 与 App Certificate 阻塞，凭据到位后验证 Windows↔Android 同频道双向通话、延迟/音质与掉线重连，以及 Android 后台保活与真实语音会话中的租约替换/权限撤销推送；不依赖 Agora 的候选改进：入群上限与“最不活跃群组”提示（§2.3）已在 `GroupLimitList.vue` 补齐并完成桌面端验证，按设备本地关闭勿扰同步也已在 `PresenceMenu.vue` 补齐；随后推进第 5 步屏幕分享闭环、§2.7 录音/设备/回放确认、§2.8 悬浮层通知入口与空闲自动判定（Android 后台通知已补齐）。
+### 第十八轮：语音浮层恢复、Android 点击交互、静音按钮变红（m07524，2026-12-20）
 
-第 3 步需要真实的 Agora App ID 与 App Certificate（用于 Cloudflare 本地签发 Token）。当前工程与文档中未提供凭据，开始前需由用户提供或确认测试项目；不要用占位凭据假装完成语音验证。
+- **浮层恢复原悬浮样式**：`RoomView.vue` 重新使用 `Teleport to="body"` + `.voice-popover`（fixed、z-index 900、宽 220 / 音乐 280、`pop-top` 向上展开、圆角 14、阴影），由 `showPop(key, event)` 按按钮 `getBoundingClientRect()` 定位并做视口左右 clamp；保留 `data-screen-hole` 供原生视频层挖洞；删除内嵌 `.voice-panel` / `#voice-panel-slot`。
+- **Android 点击交互**：`touchPopMode = isAndroidRuntime()`；触摸端忽略 hover/focus 开合与 mouseleave 延时关闭；dock 按钮点击由 `onDockButton(key, event)` 处理——第一次点击打开浮层，再次点击麦克风/扬声器执行静音切换（浮层保持打开），降噪/音乐再次点击收起；点击页面其他位置由 `onWindowClick` 关闭浮层。桌面端仍为 hover 打开、点击麦克风/扬声器直接切换静音。
+- **静音按钮变红**：`.dock-btn.is-danger` 改为实心红底（`var(--danger)` + `var(--accent-contrast)`），补 hover / focus-within / active 覆盖；`ShareStage.vue` 的 `.share-btn.hud-btn.is-off` 同步红底白字（`#c8564c`）。
+- **构建发布**：root `pnpm build` 通过（`index-BH_z7Db1.js` 260.23 kB / `index-kYEnq0wZ.css` 305.23 kB）；Windows NSIS 33,610,650 bytes（SHA256 `9f1bdf3574a8c5fe7723a656644d00d1d765bfbe525c7f60fca350a210287cca`）；Android arm64 APK 62,031,618 bytes（SHA256 `8d697dddcec33175ab838bf1b63c625a8c8803085e2ee4f2d87d189af4eab085`，`liblume_lib.so` 已确认内嵌新 bundle）；下载页 `?v=9f1bdf35` / `?v=8d697ddd`、`SHA256SUMS.txt`、R2 对象已更新并 purge（TaskId `1784873201172488`）；线上验证页面哈希、HEAD 长度、文件 SHA256 与 ESA 缓存 HIT 均一致。
